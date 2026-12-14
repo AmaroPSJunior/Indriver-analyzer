@@ -6,12 +6,9 @@ import android.graphics.Rect
 import android.os.Build
 import android.util.Log
 import android.view.Display
-import androidx.annotation.RequiresApi
 import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
-import com.uberanalyzer.parser.RideParser
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 
@@ -19,7 +16,7 @@ import java.util.concurrent.Executors
  * Engine responsável por capturar o bitmap diretamente dos pixels da tela (Screenshot)
  * e processar localmente usando Google ML Kit Text Recognition (OCR).
  * 
- * Permite contornar completamente restrições de acessibilidade no aplicativo inDrive.
+ * A captura respeita as permissões de Acessibilidade e as restrições de tela do Android.
  */
 object MlKitScreenOcrEngine {
 
@@ -58,6 +55,7 @@ object MlKitScreenOcrEngine {
      */
     fun captureAndProcessScreen(
         service: AccessibilityService,
+        window: Rect,
         callback: OcrResultCallback
     ) {
         val now = System.currentTimeMillis()
@@ -80,14 +78,19 @@ object MlKitScreenOcrEngine {
                             try {
                                 val hardwareBuffer = screenshotResult.hardwareBuffer
                                 val colorSpace = screenshotResult.colorSpace
-                                val hwBitmap = Bitmap.wrapHardwareBuffer(hardwareBuffer, colorSpace)
-                                
-                                softwareBitmap = hwBitmap?.copy(Bitmap.Config.ARGB_8888, false)
-                                try { hwBitmap?.recycle() } catch (_: Exception) {}
-                                try { hardwareBuffer.close() } catch (_: Exception) {}
+                                try {
+                                    val hwBitmap = Bitmap.wrapHardwareBuffer(hardwareBuffer, colorSpace)
+                                    try {
+                                        softwareBitmap = hwBitmap?.copy(Bitmap.Config.ARGB_8888, false)
+                                    } finally {
+                                        hwBitmap?.recycle()
+                                    }
+                                } finally {
+                                    hardwareBuffer.close()
+                                }
 
                                 if (softwareBitmap != null) {
-                                    processBitmapWithMlKit(softwareBitmap, callback)
+                                    processBitmapWithMlKit(softwareBitmap, window, callback)
                                 } else {
                                     isProcessing = false
                                     callback.onError(IllegalStateException("Falha ao converter bitmap da tela."))
@@ -117,79 +120,54 @@ object MlKitScreenOcrEngine {
         }
     }
 
-    /**
-     * Processa qualquer Bitmap diretamente com o Google ML Kit Vision Text Recognizer localmente.
-     */
-    fun processBitmapWithMlKit(
-        bitmap: Bitmap,
+    /** Crop before running ML Kit; never recognize/log text from the other split-screen pane. */
+    private fun processBitmapWithMlKit(
+        fullBitmap: Bitmap,
+        window: Rect,
         callback: OcrResultCallback
     ) {
+        val clip = RideWindowCapture.Box(window.left, window.top, window.right, window.bottom)
+            .clip(fullBitmap.width, fullBitmap.height)
+        var region: Bitmap? = null
+        fun recycle() {
+            if (region !== fullBitmap) region?.recycle()
+            if (!fullBitmap.isRecycled) fullBitmap.recycle()
+        }
+        fun screenBox(rect: Rect?): Rect? = rect?.let {
+            val box = clip!!.toScreen(RideWindowCapture.Box(it.left, it.top, it.right, it.bottom))
+            Rect(box.left, box.top, box.right, box.bottom)
+        }
         try {
-            val inputImage = InputImage.fromBitmap(bitmap, 0)
-
-            recognizer.process(inputImage)
+            requireNotNull(clip) { "Janela de corridas fora da captura." }
+            val cropped = Bitmap.createBitmap(fullBitmap, clip.left, clip.top,
+                clip.right - clip.left, clip.bottom - clip.top)
+            region = cropped
+            recognizer.process(InputImage.fromBitmap(cropped, 0))
                 .addOnSuccessListener { visionText ->
                     try {
-                        val fullExtractedText = buildFormattedOcrText(visionText)
-                        val blocks = visionText.textBlocks.map { block ->
-                            OcrBlock(
-                                text = block.text,
-                                boundingBox = block.boundingBox
-                            )
-                        }
-
-                        val allLines = visionText.textBlocks
-                            .flatMap { block -> block.lines }
-                            .map { line ->
-                                OcrLine(
-                                    text = line.text,
-                                    boundingBox = line.boundingBox
-                                )
-                            }
+                        val blocks = visionText.textBlocks.map { OcrBlock(it.text, screenBox(it.boundingBox)) }
+                        val lines = visionText.textBlocks.flatMap { block -> block.lines }
+                            .map { OcrLine(it.text, screenBox(it.boundingBox)) }
                             .sortedWith(compareBy<OcrLine> { it.boundingBox?.top ?: 0 }.thenBy { it.boundingBox?.left ?: 0 })
-
-                        Log.d(TAG, "⚡ ML Kit OCR concluído com sucesso! Texto extraído:\n$fullExtractedText")
-                        callback.onOcrCompleted(fullExtractedText, bitmap, blocks, allLines)
+                        callback.onOcrCompleted(lines.joinToString(" | ") { it.text }, fullBitmap, blocks, lines)
                     } catch (e: Exception) {
-                        Log.e(TAG, "Erro ao processar resultado do OCR: ${e.message}", e)
+                        Log.e(TAG, "Erro ao processar resultado do OCR (${e.javaClass.simpleName}).")
                         callback.onError(e)
                     } finally {
                         isProcessing = false
-                        try { bitmap.recycle() } catch (_: Exception) {}
+                        recycle()
                     }
                 }
                 .addOnFailureListener { e ->
                     isProcessing = false
-                    try { bitmap.recycle() } catch (_: Exception) {}
-                    Log.e(TAG, "Erro no reconhecimento de texto pelo ML Kit: ${e.message}", e)
+                    recycle()
+                    Log.e(TAG, "Falha do ML Kit (${e.javaClass.simpleName}).")
                     callback.onError(e)
                 }
         } catch (e: Exception) {
             isProcessing = false
-            try { bitmap.recycle() } catch (_: Exception) {}
+            recycle()
             callback.onError(e)
         }
-    }
-
-    /**
-     * Formata o texto retornado pelo ML Kit ordenado por posição vertical (Y) na tela
-     * para manter a ordem exata da listagem do inDrive.
-     */
-    private fun buildFormattedOcrText(visionText: Text): String {
-        val sb = StringBuilder()
-        
-        // Ordena linhas de texto de cima para baixo (Y) e da esquerda para a direita (X)
-        val lines = visionText.textBlocks
-            .flatMap { it.lines }
-            .sortedWith(compareBy<Text.Line> { it.boundingBox?.top ?: 0 }.thenBy { it.boundingBox?.left ?: 0 })
-
-        for (line in lines) {
-            val text = line.text.trim()
-            if (text.isNotBlank()) {
-                sb.append(text).append(" | ")
-            }
-        }
-
-        return sb.toString()
     }
 }

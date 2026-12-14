@@ -37,4 +37,13 @@ class RideSelectionTest {
         assertNull(RideSelection.findUnique(ride(pickup = ""), listOf(ride(pickup = ""))))
         assertNull(RideSelection.findUnique(ride(price = Double.NaN), listOf(ride())))
     }
+    @Test fun evenASingleCandidateMustHaveTheSameDestination() {
+        assertNull(RideSelection.findUnique(ride(), listOf(ride(destination = "Rua C, 41"))))
+        assertNull(RideSelection.findUnique(ride(), listOf(ride(destination = ""))))
+        assertNull(RideSelection.findUnique(ride(destination = ""), listOf(ride())))
+    }
+
+    @Test fun unreadableDestinationInAnotherMatchingRowMakesSelectionAmbiguous() {
+        assertNull(RideSelection.findUnique(ride(), listOf(ride(), ride(destination = ""))))
+    }
 }

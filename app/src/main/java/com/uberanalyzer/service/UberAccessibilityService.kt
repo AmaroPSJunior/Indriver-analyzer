@@ -2,6 +2,9 @@ package com.uberanalyzer.service
 
 import android.accessibilityservice.AccessibilityService
 import android.content.Intent
+import android.graphics.Rect
+import com.uberanalyzer.model.InDriverRide
+import com.uberanalyzer.ocr.MlKitScreenOcrEngine
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -157,77 +160,61 @@ class UberAccessibilityService : AccessibilityService() {
     }
 
     private fun performInDriverScan() {
-        val targetBounds = findRideWindowBounds()
+        val targetBounds = findRideWindowBounds(inDriveOnly = true)
         if (targetBounds == null) {
-            try { performFallbackAccessibilityScan() } finally { isTaskPending = false }
+            try { processInDriverRides(emptyList(), isOcrSource = false) } finally { isTaskPending = false }
             return
         }
         // Step 1: Attempt direct ML Kit OCR screen capture if Android 11+
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-            com.uberanalyzer.ocr.MlKitScreenOcrEngine.captureAndProcessScreen(
+            MlKitScreenOcrEngine.captureAndProcessScreen(
                 this,
-                object : com.uberanalyzer.ocr.MlKitScreenOcrEngine.OcrResultCallback {
+                targetBounds,
+                object : MlKitScreenOcrEngine.OcrResultCallback {
                     override fun onOcrCompleted(
-                        extractedText: String,
-                        fullImage: android.graphics.Bitmap?,
-                        textBlocks: List<com.uberanalyzer.ocr.MlKitScreenOcrEngine.OcrBlock>,
-                        lines: List<com.uberanalyzer.ocr.MlKitScreenOcrEngine.OcrLine>
+                        extractedText: String, fullImage: android.graphics.Bitmap?,
+                        textBlocks: List<MlKitScreenOcrEngine.OcrBlock>,
+                        lines: List<MlKitScreenOcrEngine.OcrLine>
                     ) {
                         try {
                             if (destroyed) return
-                            val rideLines = lines.filter { it.boundingBox?.let(targetBounds::contains) == true }
-                            val rideText = rideLines.joinToString(" | ") { it.text }
-                            var processed = false
-
-                            // 1. Tenta parsing por agrupamento espacial de Bounding Boxes (ML Kit Lines)
-                            run {
-                                val spatialRides = RideParser.parseInDriverSpatialLines(
-                                    rideLines,
-                                    fullImage,
-                                    com.uberanalyzer.settings.SettingsManager(this@UberAccessibilityService)
-                                        .getDestinationDirectionFilterEnabled()
-                                )
-                                // Shadow trial: explicitly calibrated debug builds only; never changes live rides.
-                                if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0 && fullImage != null) {
-                                    try {
-                                        val trialLines = lines.map { line ->
-                                            com.uberanalyzer.parser.StrictSpatialRideParser.Line(line.text, line.boundingBox?.let {
-                                                com.uberanalyzer.parser.StrictSpatialRideParser.Box(
-                                                    it.left.toDouble(), it.top.toDouble(), it.right.toDouble(), it.bottom.toDouble()
-                                                )
-                                            })
-                                        }
-                                        com.uberanalyzer.parser.SpatialParserTrial.compare(
-                                            trialLines, fullImage.width, fullImage.height, spatialRides.size
-                                        )?.let { report ->
-                                            Log.d("SpatialParserTrial", "legacy=${report.legacyRideCount}, strict=${report.strict.rides.size}, rejected=${report.strict.rejectedCards}, unusedLines=${report.strict.unusedLines}")
-                                        }
-                                    } catch (e: Exception) {
-                                        Log.w("SpatialParserTrial", "Trial failed; production parser is unchanged", e)
-                                    }
-                                }
-                                if (spatialRides.isNotEmpty()) {
-                                    processed = processInDriverRides(spatialRides, isOcrSource = true, capturedWindow = targetBounds)
-                                }
-                            }
-
-                            // 2. Se espacial não gerou resultados, tenta parsing por texto corrido
-                            if (!processed && rideText.isNotBlank()) {
-                                val lowerText = rideText.lowercase(java.util.Locale.getDefault())
-                                if (lowerText.contains("r$") || lowerText.contains("oferecer") || lowerText.contains("aceitar") || lowerText.contains("recusar")) {
-                                    processed = processInDriverQueue(rideText, isOcrSource = true)
-                                }
-                            }
-
-                            // 3. Fallback para leitura de nós se OCR não capturou nenhuma corrida
-                            if (!processed) {
+                            if (targetBounds != findRideWindowBounds(inDriveOnly = true)) {
                                 performFallbackAccessibilityScan()
+                                return
                             }
+                            val rideLines = lines.filter { it.boundingBox?.let(targetBounds::contains) == true }
+                            val spatial = RideParser.parseInDriverSpatialLines(
+                                rideLines, fullImage, includeAddresslessCards = true
+                            )
+                            // Keep the calibrated experimental parser observational and inside the same window.
+                            if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0 && fullImage != null) {
+                                runCatching {
+                                    val trialLines = rideLines.map { line ->
+                                        com.uberanalyzer.parser.StrictSpatialRideParser.Line(line.text, line.boundingBox?.let {
+                                            com.uberanalyzer.parser.StrictSpatialRideParser.Box(
+                                                it.left.toDouble(), it.top.toDouble(), it.right.toDouble(), it.bottom.toDouble()
+                                            )
+                                        })
+                                    }
+                                    com.uberanalyzer.parser.SpatialParserTrial.compare(
+                                        trialLines, fullImage.width, fullImage.height, spatial.size
+                                    )?.let { report ->
+                                        Log.d("SpatialParserTrial", "legacy=${report.legacyRideCount}, strict=${report.strict.rides.size}, rejected=${report.strict.rejectedCards}")
+                                    }
+                                }.onFailure { Log.w("SpatialParserTrial", "Trial failed without changing the production parser.") }
+                            }
+                            val fallback = if (spatial.isEmpty() || spatial.any { !RideCaptureRecovery.hasBothAddresses(it) }) {
+                                readPositionedAccessibilityRides(targetBounds)
+                            } else emptyList()
+                            val rides = RideCaptureRecovery.resolve(spatial, fallback) {
+                                RideParser.parseInDriverList(rideLines.joinToString(" | ") { it.text })
+                            }
+                            val sourceIsOcr = spatial.isNotEmpty() || fallback.isEmpty()
+                            processInDriverRides(rides, isOcrSource = sourceIsOcr, capturedWindow = targetBounds)
                         } finally { isTaskPending = false }
                     }
 
                     override fun onError(error: Exception) {
-                        // Fallback to accessibility nodes on OCR error or cooldown
                         try { if (!destroyed) performFallbackAccessibilityScan() } finally { isTaskPending = false }
                     }
                 }
@@ -265,57 +252,30 @@ class UberAccessibilityService : AccessibilityService() {
     }
 
     private fun performFallbackAccessibilityScan() {
-        try {
-            val capturedLines = mutableListOf<com.uberanalyzer.ocr.MlKitScreenOcrEngine.OcrLine>()
-            
-            // In split-screen / multi-window mode, iterate through all interactive windows to find inDrive
-            val activeWindows = try { windows } catch (e: Exception) { null }
-            if (!activeWindows.isNullOrEmpty()) {
-                for (window in activeWindows) {
-                    val root = window.root ?: continue
-                    val pkg = root.packageName?.toString()?.lowercase(java.util.Locale.getDefault()) ?: ""
-                    if (!isRidePackage(pkg) || (pendingSelection != null && pkg.contains("ubercab"))) {
-                        try { root.recycle() } catch (_: Exception) {}
-                        continue
-                    }
-                    collectPositionedText(root, capturedLines)
-                    try { root.recycle() } catch (_: Exception) {}
-                }
-            }
-
-            // Fallback to active window if windows list was empty
-            if (capturedLines.isEmpty()) {
-                val rootNode = rootInActiveWindow
-                if (rootNode != null) {
-                    val pkg = rootNode.packageName?.toString()?.lowercase(java.util.Locale.getDefault()) ?: ""
-                    if (isRidePackage(pkg) && (pendingSelection == null || !pkg.contains("ubercab"))) {
-                        try {
-                            collectPositionedText(rootNode, capturedLines)
-                        } finally {
-                            try { rootNode.recycle() } catch (_: Exception) {}
-                        }
-                    }
-                }
-            }
-
-            // Preserve positions: flattening the list loses both card boundaries and swipe targets.
-            val bounds = findRideWindowBounds() ?: return
-            val visible = capturedLines.filter { it.boundingBox?.let(bounds::contains) == true }
-                .distinctBy { "${it.text}:${it.boundingBox}" }
-            val rides = RideParser.parseInDriverSpatialLines(
-                visible,
-                includeAddresslessCards = com.uberanalyzer.settings.SettingsManager(this).getDestinationDirectionFilterEnabled()
-            )
-            processInDriverRides(rides, isOcrSource = false, capturedWindow = bounds)
-
-        } catch (e: Exception) {
-            Log.e("UberAccessibility", "Erro no scan de nós: ${e.message}")
-        }
+        val bounds = findRideWindowBounds(inDriveOnly = true)
+        val rides = bounds?.let(::readPositionedAccessibilityRides).orEmpty()
+        processInDriverRides(rides, isOcrSource = false, capturedWindow = bounds)
     }
 
-    private fun processInDriverQueue(text: String, isOcrSource: Boolean = false): Boolean {
-        val rides = RideParser.parseInDriverList(text)
-        return processInDriverRides(rides, isOcrSource)
+    private fun readPositionedAccessibilityRides(bounds: Rect): List<InDriverRide> {
+        val lines = mutableListOf<MlKitScreenOcrEngine.OcrLine>()
+        fun readRoot(root: AccessibilityNodeInfo) {
+            try {
+                val pkg = root.packageName?.toString().orEmpty()
+                if (isRidePackage(pkg) && !pkg.contains("ubercab", true)) collectPositionedText(root, lines)
+            } finally { root.recycle() }
+        }
+        return try {
+            val target = windows?.firstOrNull { window -> Rect().also(window::getBoundsInScreen) == bounds }
+            target?.root?.let(::readRoot)
+            if (lines.isEmpty()) rootInActiveWindow?.let(::readRoot)
+            val visible = lines.filter { it.boundingBox?.let(bounds::contains) == true }
+                .distinctBy { it.text to it.boundingBox }
+            RideParser.parseInDriverSpatialLines(visible, includeAddresslessCards = true)
+        } catch (e: Exception) {
+            Log.w("UberAccessibility", "Leitura dos elementos da tela falhou (${e.javaClass.simpleName}).")
+            emptyList()
+        }
     }
 
     private fun processInDriverRides(
@@ -355,7 +315,8 @@ class UberAccessibilityService : AccessibilityService() {
                 val snapshot = rides
                 val targetAddress = settings.getSelectedDestinationFilterAddress()
                 destinationFilterExecutor.execute {
-                    val check = resolveDirectionCandidates(snapshot, targetAddress)
+                    val check = runCatching { resolveDirectionCandidates(snapshot, targetAddress) }
+                        .getOrElse { DestinationDirectionCheck(null, emptyList()) }
                     scanHandler.post {
                         destinationFilterCheckPending = false
                         if (destroyed) return@post
@@ -391,7 +352,11 @@ class UberAccessibilityService : AccessibilityService() {
                             }
                         }
                         if (!DirectionFilterPolicy.usable(location, nowMs)) {
-                            sendDebugLog("📍 Aguardando GPS preciso para filtrar; nenhuma oferta foi dispensada.")
+                            sendDebugLog("Leitor: ${snapshot.size} oferta(s) detectada(s). Filtro aguardando GPS preciso.")
+                        } else if (check.target == null) {
+                            sendDebugLog("Leitor: ${snapshot.size} oferta(s) detectada(s). O endereço-alvo do filtro não foi localizado.")
+                        } else if (visibleIds.isEmpty()) {
+                            sendDebugLog("Leitor: ${snapshot.size} oferta(s) detectada(s), nenhuma confirmada na direção do alvo.")
                         }
                         dismissedIndex?.let { index ->
                             if (performSwipeHideItem(index, automatic = true, addressFilter = true)) {
@@ -648,6 +613,14 @@ class UberAccessibilityService : AccessibilityService() {
         if (automatic && !RideSelection.isFresh(capturedAt, android.os.SystemClock.elapsedRealtime(), selectionInvalidatedAt)) return false
         val ride = if (automatic) recentRides.singleOrNull { it.screenListIndex == itemIndex }
                    else recentRides.getOrNull(itemIndex)
+        if (automatic) {
+            if (ride == null || !RideCaptureRecovery.hasBothAddresses(ride)) return false
+            val identities = recentRides.map { RideSelection.Identity(it.pickupAddress, it.dropoffAddress, it.price) }
+            val index = RideSelection.findUnique(
+                RideSelection.Identity(ride.pickupAddress, ride.dropoffAddress, ride.price), identities
+            ) ?: return false
+            if (recentRides.getOrNull(index) !== ride) return false
+        }
         val target = SwipeTarget.plan(
             SwipeTarget.Window(rideWindow.left, rideWindow.top, rideWindow.right, rideWindow.bottom),
             ride?.screenRowY, capturedAt, android.os.SystemClock.elapsedRealtime()
