@@ -11,7 +11,11 @@ const compiled = new vm.Script(js); // Catch syntax errors in the actual Kotlin 
 let ready = 0;
 const layers = new Set();
 const status = {style: {}, textContent: ''};
-const map = {setView() { return this; }, removeLayer(layer) { layers.delete(layer); }, invalidateSize() {}, flyTo() {}, fitBounds() {}};
+const mapEvents = {};
+const mapContainer = {style: {}};
+const pins = [];
+const map = {setView() { return this; }, removeLayer(layer) { layers.delete(layer); }, invalidateSize() {}, flyTo() {},
+    fitBounds() {}, getContainer() { return mapContainer; }, on(type, handler) { mapEvents[type] = handler; }};
 const created = [];
 const overlays = [];
 const selections = [];
@@ -25,7 +29,8 @@ function overlay(kind, options) {
 const context = {
     console, setTimeout() { return 0; }, clearTimeout() {}, Promise,
     document: {head: {appendChild() {}}, createElement() { return {}; }, getElementById() { return status; }},
-    AndroidBridge: {onMapReady() { ready++; }, openRide(payload) { selections.push(JSON.parse(payload)); }},
+    AndroidBridge: {onMapReady() { ready++; }, openRide(payload) { selections.push(JSON.parse(payload)); },
+        proposeDirectionPin(lat, lng) { pins.push([lat, lng]); }},
     fetch() {
         return failRoute ? Promise.reject(new Error('offline')) :
             Promise.resolve({json() { return Promise.resolve({routes: [{geometry: {coordinates: [[-46,-23],[-47,-24]]}}]}); }});
@@ -48,6 +53,21 @@ compiled.runInContext(context);
 assert.equal(ready, 0, 'document load is not map readiness');
 context.initializeMap();
 assert.equal(ready, 1);
+const click = latlng => mapEvents.click({latlng});
+click({lat: -23.53, lng: -46.53});
+assert.equal(pins.length, 0, 'ordinary map taps cannot choose a direction pin');
+context.setDirectionPin(true, null);
+assert.equal(mapContainer.style.cursor, 'crosshair');
+click({lat: NaN, lng: -46.53});
+assert.equal(pins.length, 0);
+click({lat: -23.53, lng: -46.53});
+click({lat: -23.54, lng: -46.55});
+assert.deepEqual(pins, [[-23.53, -46.53]], 'each selection sends only one request to the native confirmation');
+context.setDirectionPin(false, [-23.53, -46.53]);
+assert.equal(mapContainer.style.cursor, '');
+assert.equal(overlays.length, 1, 'a confirmed target draws a separate marker');
+context.setDirectionPin(false, null);
+overlays.length = 0; // Only record subsequent ride overlays for the existing suite.
 context.setMapProvider('carto', '', true);
 assert.match(created.at(-1).url, /\.com\/dark_all\//);
 const route = {}; layers.add(route);
