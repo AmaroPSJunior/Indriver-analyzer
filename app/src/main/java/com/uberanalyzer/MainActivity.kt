@@ -47,6 +47,7 @@ import android.accessibilityservice.AccessibilityService
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import com.uberanalyzer.parser.RideAddressParser
 import com.uberanalyzer.service.DirectionFilterPolicy
 import com.uberanalyzer.service.DirectionLocation
 import com.uberanalyzer.service.DirectionPoint
@@ -155,7 +156,8 @@ class MainActivity : ThemedActivity() {
                         val isValidPickup = com.uberanalyzer.parser.RideParser.isRealAddress(pickup)
                         val isValidDropoff = com.uberanalyzer.parser.RideParser.isRealAddress(dropoff)
 
-                        val hasAnyAddress = isValidPickup || isValidDropoff
+                        val hasAnyAddress = isValidPickup || isValidDropoff ||
+                            RideAddressParser.isArea(pickup) || RideAddressParser.isArea(dropoff)
 
                         if (price > 0.0 && dist >= 0.0 && dist.isFinite() && hasAnyAddress) {
                             routesList.add(RouteData(pickup, dropoff, price, dist, time, earningsKm, score, displayPassenger, passPhoto))
@@ -185,7 +187,8 @@ class MainActivity : ThemedActivity() {
 
                 val isValidPickup = com.uberanalyzer.parser.RideParser.isRealAddress(pickup)
                 val isValidDropoff = com.uberanalyzer.parser.RideParser.isRealAddress(dropoff)
-                val hasAnyAddress = isValidPickup || isValidDropoff
+                val hasAnyAddress = isValidPickup || isValidDropoff ||
+                    RideAddressParser.isArea(pickup) || RideAddressParser.isArea(dropoff)
 
                 if (hasAnyAddress) {
                     val price = intent.getDoubleExtra("price", 0.0)
@@ -349,6 +352,8 @@ class MainActivity : ThemedActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        routeRenderGeneration++
+        mapGeocoder.shutdownNow()
         if (::webView.isInitialized) { webView.removeJavascriptInterface("AndroidBridge"); webView.destroy() }
         try { currentLocationListener?.let { locationManager?.removeUpdates(it) } } catch (_: Exception) {}
         try { unregisterReceiver(routeReceiver) } catch (e: Exception) {}
@@ -582,6 +587,7 @@ class MainActivity : ThemedActivity() {
                 runOnUiThread {
                     if (isDestroyed || isFinishing) return@runOnUiThread
                     isMapLoaded = true
+                    lastMapInputs = null
                     applyMapProvider()
                     userLat?.let { uLat ->
                         userLng?.let { uLng ->
@@ -796,7 +802,38 @@ class MainActivity : ThemedActivity() {
                                 }
 
 
+                    var streetRequests = new Map();
+                    function streetGeometry(url) {
+                        if (streetRequests.has(url)) return streetRequests.get(url);
+                        var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+                        var timeout = controller ? setTimeout(function() { controller.abort(); }, 7000) : null;
+                        var request = fetch(url, controller ? {signal: controller.signal} : undefined)
+                            .then(function(res) { return res.json(); })
+                            .then(function(data) {
+                                if (timeout !== null) clearTimeout(timeout);
+                                if (!data || !data.routes || !data.routes.length) {
+                                    streetRequests.delete(url);
+                                    return [];
+                                }
+                                return data.routes[0].geometry.coordinates.map(function(c) { return [c[1], c[0]]; });
+                            }).catch(function() {
+                                if (timeout !== null) clearTimeout(timeout);
+                                streetRequests.delete(url);
+                                return [];
+                            });
+                        if (streetRequests.size >= 48) streetRequests.delete(streetRequests.keys().next().value);
+                        streetRequests.set(url, request);
+                        return request;
+                    }
+
+                    var lastRouteJson = '[]';
+                    var needsStreetRetry = false;
+                    window.addEventListener('online', function() {
+                        if (needsStreetRetry) updateMultiRouteMap(lastRouteJson);
+                    });
                     function updateMultiRouteMap(routesJsonStr) {
+                        lastRouteJson = routesJsonStr;
+                        needsStreetRetry = false;
                         var generation = ++mapGeneration;
                         var routes = [];
                         try {
@@ -817,10 +854,9 @@ class MainActivity : ThemedActivity() {
                         var groupLayers = [];
                         var nextRouteLayers = [];
                         var nextRouteLinesMap = {};
-                        var pendingGeometry = 0;
                         var committed = false;
                         function commitRoutes() {
-                            if (committed || pendingGeometry > 0 || generation !== mapGeneration) return;
+                            if (committed || generation !== mapGeneration) return;
                             committed = true;
                             routeLayers.forEach(function(layer) { map.removeLayer(layer); });
                             routeLayers = nextRouteLayers;
@@ -845,7 +881,8 @@ class MainActivity : ThemedActivity() {
                                 var color = ROUTE_COLORS[idx % ROUTE_COLORS.length];
 
                                 var fare = Number(r.price).toLocaleString('pt-BR', {style: 'currency', currency: 'BRL'});
-                                var nameHtml = '<div class="ride-price-pill" style="border-color: ' + color + ';">' + escapeHtml(fare) + '</div>';
+                                var nameHtml = '<div class="ride-price-pill" style="border-color: ' + color + ';">' +
+                                    escapeHtml(fare) + (r.pApprox ? ' · aproximado' : '') + '</div>';
                                 function selectOriginalRide(event) {
                                     if (event && event.originalEvent && event.originalEvent.preventDefault) {
                                         event.originalEvent.preventDefault();
@@ -853,14 +890,14 @@ class MainActivity : ThemedActivity() {
                                     if (generation !== mapGeneration) return;
                                     // Send the native open request first. Focusing the map is secondary and
                                     // must never delay opening the original inDrive ride.
-                                    if (window.AndroidBridge && AndroidBridge.openRide) {
+                                    if (!r.pApprox && !r.dApprox && r.pLat && r.pLng && r.dLat && r.dLng && window.AndroidBridge && AndroidBridge.openRide) {
                                         AndroidBridge.openRide(JSON.stringify({pickup: r.pickup, dropoff: r.dropoff, price: r.price}));
                                     }
                                     window.focusRouteByIdx(idx);
                                 }
 
-                                var pickupArrow = '&#8593;';
-                                var dropoffArrow = '&#8595;';
+                                var pickupArrow = r.pApprox ? '~' : '&#8593;';
+                                var dropoffArrow = r.dApprox ? '~' : '&#8595;';
 
                                 var pickupHtml = '<div class="ride-marker-container">' + 
                                     nameHtml +
@@ -887,20 +924,20 @@ class MainActivity : ThemedActivity() {
 
                                 if (hasPickup) {
                                     var pMarker = L.marker([r.pLat, r.pLng], {icon: pickupIcon})
-                                        .bindTooltip('<b>🟢 EMBARQUE • ' + escapeHtml(fare) + '</b><br>📍 ' + escapeHtml(r.pickup), {sticky: true}).on('click', selectOriginalRide);
+                                        .bindTooltip('<b>🟢 EMBARQUE • ' + escapeHtml(fare) + '</b><br>📍 ' + escapeHtml(r.pickup) + (r.pApprox ? (r.pScope === 'rua' ? '<br>Ponto na rua · aproximado, sem número' : '<br>Centro do bairro · aproximado') : ''), {sticky: true}).on('click', selectOriginalRide);
                                     nextRouteLayers.push(pMarker);
                                     groupLayers.push(pMarker);
                                 }
 
                                 if (hasDropoff) {
                                     var dMarker = L.marker([r.dLat, r.dLng], {icon: dropoffIcon})
-                                        .bindTooltip('<b>🔴 DESEMBARQUE • ' + escapeHtml(fare) + '</b><br>🏁 ' + escapeHtml(r.dropoff), {sticky: true}).on('click', selectOriginalRide);
+                                        .bindTooltip('<b>🔴 DESEMBARQUE • ' + escapeHtml(fare) + '</b><br>🏁 ' + escapeHtml(r.dropoff) + (r.dApprox ? (r.dScope === 'rua' ? '<br>Ponto na rua · aproximado, sem número' : '<br>Centro do bairro · aproximado') : ''), {sticky: true}).on('click', selectOriginalRide);
                                     nextRouteLayers.push(dMarker);
                                     groupLayers.push(dMarker);
                                 }
 
-                                // Draw polyline route ONLY if both pickup and dropoff locations are valid
-                                if (hasPickup && hasDropoff) {
+                                // A neighborhood center is a hint, not an endpoint for a street route.
+                                if (hasPickup && hasDropoff && !r.pApprox && !r.dApprox) {
                                     var osrmUrl = 'https://router.project-osrm.org/route/v1/driving/' + r.pLng + ',' + r.pLat + ';' + r.dLng + ',' + r.dLat + '?overview=full&geometries=geojson';
                                     // Keep a hit target available immediately, but do not draw a
                                     // misleading straight route while the street geometry is loading.
@@ -914,29 +951,12 @@ class MainActivity : ThemedActivity() {
                                     nextRouteLayers.push(line);
                                     groupLayers.push(line);
                                     nextRouteLinesMap[idx] = line;
-                                    pendingGeometry++;
-                                    fetch(osrmUrl)
-                                        .then(function(res) { return res.json(); })
-                                        .then(function(data) {
-                                            if (generation !== mapGeneration) return;
-                                            var latlngs;
-                                            if (data && data.routes && data.routes.length > 0) {
-                                                latlngs = data.routes[0].geometry.coordinates.map(function(c) { return [c[1], c[0]]; });
-                                            } else {
-                                                latlngs = [];
-                                            }
+                                    streetGeometry(osrmUrl).then(function(latlngs) {
+                                        if (generation === mapGeneration) {
                                             line.setLatLngs(latlngs);
-                                            pendingGeometry--;
-                                            commitRoutes();
-                                        })
-                                        .catch(function(err) {
-                                            if (generation !== mapGeneration) return;
-                                            // Keep the route hidden when routing is unavailable. A straight
-                                            // segment would suggest a road that was never calculated.
-                                            line.setLatLngs([]);
-                                            pendingGeometry--;
-                                            commitRoutes();
-                                        });
+                                            if (!latlngs.length) needsStreetRetry = true;
+                                        }
+                                    });
                                 }
                             })(idx);
                         }
@@ -1121,9 +1141,18 @@ class MainActivity : ThemedActivity() {
         }
     }
 
-    private val geocodeCache = ConcurrentHashMap<String, Pair<Double, Double>>()
-
-    private var routeRenderGeneration = 0L
+    private data class MapPoint(val lat: Double, val lng: Double, val approximate: Boolean = false)
+    private data class MapInput(val pickup: String, val dropoff: String, val price: Double)
+    private val geocodeCache = ConcurrentHashMap<String, MapPoint>()
+    private val mapGeocoder = java.util.concurrent.ThreadPoolExecutor(
+        3, 3, 0L, java.util.concurrent.TimeUnit.MILLISECONDS,
+        java.util.concurrent.LinkedBlockingQueue<Runnable>()
+    )
+    private var lastMapInputs: List<MapInput>? = null
+    private var nextMapRetryAt = Long.MAX_VALUE
+    private val publicGeocoderLock = Any()
+    private var lastPublicGeocodeAt = 0L
+    @Volatile private var routeRenderGeneration = 0L
     private var pendingInterestPointFocus: String? = null
 
     private fun updateInterestPointsOnMap(focusAddress: String? = null) {
@@ -1294,64 +1323,88 @@ class MainActivity : ThemedActivity() {
     }
 
     private fun displayRoutesOnMap(routes: List<RouteData>, allowCached: Boolean = true) {
-        val generation = ++routeRenderGeneration
         if (routes.isNotEmpty() || !allowCached) latestCapturedRoutes = routes.toList()
-        val routesToDisplay = if (routes.isNotEmpty() || !allowCached) routes else latestCapturedRoutes
-        val maxRoutesConfig = settingsManager.getMaxRoutes()
-        val limitedRoutes = routesToDisplay.take(maxRoutesConfig)
-        if (!isMapLoaded) {
-            pendingRoutes = limitedRoutes
-            return
-        }
-
-        val dp = { v: Int -> TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt() }
-        val directionFilterEnabled = settingsManager.getDestinationDirectionFilterEnabled()
+        val limited = (if (routes.isNotEmpty() || !allowCached) routes else latestCapturedRoutes)
+            .take(settingsManager.getMaxRoutes())
+        val directionEnabled = settingsManager.getDestinationDirectionFilterEnabled()
         val selectedAddress = settingsManager.getSelectedDestinationFilterAddress()
-        val directionAlreadyVerified = directionFilterEnabled &&
-            selectedAddress.isNotBlank() && latestRoutesDirectionFilterAddress == selectedAddress
-        currentActiveRoutes = if (directionFilterEnabled) mutableListOf() else limitedRoutes.toMutableList()
-        titleText.text = getAppVersionName()
-
-        if (limitedRoutes.isEmpty() || (directionFilterEnabled && !directionAlreadyVerified)) {
-            renderNoActiveRoutesState(showingAddressFilterResults = directionFilterEnabled)
+        val allowed = limited.isNotEmpty() && (!directionEnabled ||
+            (selectedAddress.isNotBlank() && latestRoutesDirectionFilterAddress == selectedAddress))
+        if (!allowed) {
+            routeRenderGeneration++
+            mapGeocoder.queue.clear()
+            lastMapInputs = null
+            pendingRoutes = null
+            renderNoActiveRoutesState(showingAddressFilterResults = directionEnabled)
             return
         }
 
-        // The service owns the direction decision: cards and map display exactly its verified list.
-        Thread {
-            val jsRoutesArray = JSONArray()
-            val visibleRoutes = limitedRoutes
-            visibleRoutes.forEachIndexed { index, route ->
-                val (pLat, pLng) = resolveCoordinates(route.pickup, true, route.distanceKm, index)
-                val (dLat, dLng) = resolveCoordinates(route.dropoff, false, route.distanceKm, index)
+        // The queue reflects the reader. Slow/offline maps never delay the price or the cards.
+        currentActiveRoutes = limited.toMutableList()
+        titleText.text = getAppVersionName()
+        renderCardsUi(limited)
+        if (!isMapLoaded) {
+            pendingRoutes = limited
+            return
+        }
 
-                val jsObj = JSONObject().apply {
-                    put("pickup", route.pickup)
-                    put("dropoff", route.dropoff)
-                    put("price", route.price)
-                    put("distanceKm", route.distanceKm)
-                    put("pLat", pLat)
-                    put("pLng", pLng)
-                    put("dLat", dLat)
-                    put("dLng", dLng)
-
-
-
-
-                }
-                if (pLat != 0.0 && pLng != 0.0 && dLat != 0.0 && dLng != 0.0) {
-                    jsRoutesArray.put(jsObj)
+        val inputs = limited.map { MapInput(it.pickup, it.dropoff, it.price) }
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (inputs == lastMapInputs && now < nextMapRetryAt) return
+        lastMapInputs = inputs
+        nextMapRetryAt = Long.MAX_VALUE
+        val generation = ++routeRenderGeneration
+        mapGeocoder.queue.clear()
+        val pickups = arrayOfNulls<MapPoint>(inputs.size)
+        val dropoffs = arrayOfNulls<MapPoint>(inputs.size)
+        fun showMap() {
+            // Preserve holes so the third offer stays orange even when the second has no pin.
+            val payload = JSONArray()
+            inputs.forEachIndexed { index, item ->
+                val pickup = pickups[index]
+                val dropoff = dropoffs[index]
+                payload.put(JSONObject().apply {
+                    put("pickup", item.pickup)
+                    put("dropoff", item.dropoff)
+                    put("price", item.price)
+                    put("pLat", pickup?.lat ?: 0.0)
+                    put("pLng", pickup?.lng ?: 0.0)
+                    put("dLat", dropoff?.lat ?: 0.0)
+                    put("dLng", dropoff?.lng ?: 0.0)
+                    put("pApprox", pickup?.approximate == true || RideAddressParser.isApproximate(item.pickup))
+                    put("pScope", if (RideAddressParser.isStreetWithoutNumber(item.pickup)) "rua" else "bairro")
+                    put("dApprox", dropoff?.approximate == true || RideAddressParser.isApproximate(item.dropoff))
+                    put("dScope", if (RideAddressParser.isStreetWithoutNumber(item.dropoff)) "rua" else "bairro")
+                })
+            }
+            pushMapRoutes(payload)
+        }
+        inputs.forEachIndexed { index, item ->
+            pickups[index] = geocodeCache[item.pickup]
+            dropoffs[index] = geocodeCache[item.dropoff]
+        }
+        showMap()
+        fun queue(index: Int, address: String, points: Array<MapPoint?>) {
+            if (points[index] != null || address.isBlank()) return
+            mapGeocoder.execute {
+                if (generation != routeRenderGeneration) return@execute
+                val point = resolveCoordinates(address)
+                runOnUiThread {
+                    if (generation != routeRenderGeneration || !isMapLoaded || isDestroyed) return@runOnUiThread
+                    if (point == null) {
+                        nextMapRetryAt = minOf(nextMapRetryAt, android.os.SystemClock.elapsedRealtime() + 20_000L)
+                    } else {
+                        points[index] = point
+                        showMap()
+                    }
                 }
             }
-
-            runOnUiThread {
-                if (generation == routeRenderGeneration) {
-                    currentActiveRoutes = visibleRoutes.toMutableList()
-                    if (visibleRoutes.isEmpty()) renderNoActiveRoutesState(showingAddressFilterResults = directionFilterEnabled)
-                    else renderCardsAndMapUi(visibleRoutes, jsRoutesArray)
-                }
-            }
-        }.start()
+        }
+        // Queue each ride's pickup and dropoff independently; a slow lookup cannot delay other pins.
+        inputs.forEachIndexed { index, item ->
+            queue(index, item.pickup, pickups)
+            queue(index, item.dropoff, dropoffs)
+        }
     }
 
     private fun renderNoActiveRoutesState(showingAddressFilterResults: Boolean) {
@@ -1366,11 +1419,7 @@ class MainActivity : ThemedActivity() {
             })
         }
         refreshLayoutMetrics(emptyList())
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
-            webView.evaluateJavascript("updateMultiRouteMap('[]')", null)
-        } else {
-            webView.loadUrl("javascript:updateMultiRouteMap('[]');")
-        }
+        if (isMapLoaded) pushMapRoutes(JSONArray())
     }
 
     fun hideTopRideAndCascade(rideIndex: Int = 0) {
@@ -1458,7 +1507,7 @@ class MainActivity : ThemedActivity() {
         }
     }
 
-    private fun renderCardsAndMapUi(limitedRoutes: List<RouteData>, jsRoutesArray: JSONArray) {
+    private fun renderCardsUi(limitedRoutes: List<RouteData>) {
         val dp = { v: Int -> TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt() }
         val visual = UiDesign.palette(this@MainActivity)
         routesCardsContainer.removeAllViews()
@@ -1504,12 +1553,12 @@ class MainActivity : ThemedActivity() {
                 })
                 routeInfo.addView(TextView(this).apply {
                     tag = "flow_pickup"
-                    text = "Origem · ${route.pickup.ifBlank { "Não identificada" }}"
+                    text = "Origem · ${placeDisplay(route.pickup, "Não identificada")}"
                     setTextColor(visual.text); textSize = 10f; setPadding(0, dp(3), 0, 0)
                 })
                 routeInfo.addView(TextView(this).apply {
                     tag = "flow_dropoff"
-                    text = "Destino · ${route.dropoff.ifBlank { "Não identificado" }}"
+                    text = "Destino · ${placeDisplay(route.dropoff, "Não identificado")}"
                     setTextColor(visual.text); textSize = 10f
                 })
                 val metrics = TextView(this).apply {
@@ -1541,7 +1590,7 @@ class MainActivity : ThemedActivity() {
                 })
                 offer.addView(TextView(this).apply {
                     text = String.format(Locale.getDefault(), "R$ %.2f", route.price)
-                    setTextColor(visual.text); textSize = if (index == 0) 30f else 23f; typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(visual.text); textSize = 23f; typeface = Typeface.DEFAULT_BOLD
                 })
                 header.addView(offer)
                 header.addView(LinearLayout(this).apply {
@@ -1578,11 +1627,11 @@ class MainActivity : ThemedActivity() {
                 val itinerary = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL; setPadding(0, dp(8), 0, dp(5))
                     addView(TextView(context).apply {
-                        text = "ORIGEM  ·  ${route.pickup.ifBlank { "Não identificada" }}"
+                        text = "ORIGEM  ·  ${placeDisplay(route.pickup, "Não identificada")}"
                         setTextColor(visual.secondary); textSize = 11f; maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END
                     })
                     addView(TextView(context).apply {
-                        text = "DESTINO  ·  ${route.dropoff.ifBlank { "Não identificado" }}"
+                        text = "DESTINO  ·  ${placeDisplay(route.dropoff, "Não identificado")}"
                         setTextColor(visual.text); textSize = 12f; typeface = Typeface.DEFAULT_BOLD; maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END
                     })
                 }
@@ -1639,9 +1688,12 @@ class MainActivity : ThemedActivity() {
             }
 
             val priceTitle = TextView(this).apply {
-                text = String.format(Locale.getDefault(), "  R$ %.2f", route.price)
-                setTextColor(colorInt)
-                textSize = if (index == 0) 29f else 16f
+                text = String.format(Locale.getDefault(), "R$ %.2f", route.price)
+                setTextColor(visual.text)
+                setPadding(dp(6), 0, 0, 0)
+                textSize = 16f
+                setSingleLine(true)
+                setAutoSizeTextTypeUniformWithConfiguration(11, 16, 1, TypedValue.COMPLEX_UNIT_SP)
                 typeface = Typeface.DEFAULT_BOLD
                 layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
             }
@@ -1723,7 +1775,7 @@ class MainActivity : ThemedActivity() {
             }
 
             val isRealPickup = com.uberanalyzer.parser.RideParser.isRealAddress(route.pickup)
-            val pickupDisplay = if (isRealPickup) route.pickup else (if (route.pickup.isNotBlank()) route.pickup else "Não identificada")
+            val pickupDisplay = placeDisplay(route.pickup, "Não identificada")
             val pickupText = TextView(this).apply {
                 text = "Origem · $pickupDisplay"
                 setTextColor(if (isRealPickup) getColor(R.color.app_success) else Color.parseColor("#64748B"))
@@ -1735,7 +1787,7 @@ class MainActivity : ThemedActivity() {
             card.addView(pickupText)
 
             val isRealDropoff = com.uberanalyzer.parser.RideParser.isRealAddress(route.dropoff)
-            val dropoffDisplay = if (isRealDropoff) route.dropoff else (if (route.dropoff.isNotBlank()) route.dropoff else "Destino não capturado")
+            val dropoffDisplay = placeDisplay(route.dropoff, "Destino não capturado")
             val dropoffText = TextView(this).apply {
                 text = "Destino · $dropoffDisplay"
                 setTextColor(if (isRealDropoff) getColor(R.color.app_orange) else Color.parseColor("#64748B"))
@@ -1758,7 +1810,9 @@ class MainActivity : ThemedActivity() {
         }
 
         applyCardsDisplayMode()
+    }
 
+    private fun pushMapRoutes(jsRoutesArray: JSONArray) {
         val jsonStr = JSONObject.quote(jsRoutesArray.toString())
         val jsCall = "javascript:updateMultiRouteMap($jsonStr);"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
@@ -1768,6 +1822,13 @@ class MainActivity : ThemedActivity() {
         }
 
         // Trigger Auto-Hide evaluation on active routes if switch is ON
+    }
+
+    private fun placeDisplay(value: String, missing: String): String = when {
+        value.isBlank() -> missing
+        RideAddressParser.isArea(value) -> "$value (bairro aproximado)"
+        RideAddressParser.isStreetWithoutNumber(value) -> "$value (sem número)"
+        else -> value
     }
 
     private fun decodePassengerPhoto(route: RouteData): android.graphics.Bitmap? {
@@ -1817,7 +1878,7 @@ class MainActivity : ThemedActivity() {
 
         if (result.isBlank()) return ""
 
-        if (!result.contains("São Paulo", ignoreCase = true) && !result.contains("SP", ignoreCase = true)) {
+        if (!result.contains("São Paulo", ignoreCase = true) && !Regex("""(?i)\bSP\b""").containsMatchIn(result)) {
             result += ", São Paulo, SP, Brasil"
         } else if (!result.contains("Brasil", ignoreCase = true)) {
             result += ", Brasil"
@@ -1825,103 +1886,75 @@ class MainActivity : ThemedActivity() {
         return result
     }
 
-    private fun resolveCoordinates(rawAddress: String, isPickup: Boolean, distanceKm: Double, routeIndex: Int): Pair<Double, Double> {
-        if (!com.uberanalyzer.parser.RideParser.isRealAddress(rawAddress)) return Pair(0.0, 0.0)
-
-        val clean = cleanAddressForGeocoding(rawAddress)
-        if (clean.isBlank()) return Pair(0.0, 0.0)
-
-        if (geocodeCache.containsKey(clean)) {
-            return geocodeCache[clean]!!
+    private fun resolveCoordinates(rawAddress: String): MapPoint? {
+        geocodeCache[rawAddress]?.let { return it }
+        val area = RideAddressParser.isArea(rawAddress)
+        val streetWithoutNumber = RideAddressParser.isStreetWithoutNumber(rawAddress)
+        val clean = if (area) {
+            if (rawAddress.contains(',')) "$rawAddress, Brasil" else "$rawAddress, São Paulo, SP, Brasil"
+        } else cleanAddressForGeocoding(rawAddress)
+        if (clean.isBlank()) return null
+        fun result(lat: Double, lng: Double): MapPoint? {
+            if (!lat.isFinite() || !lng.isFinite() || lat !in -90.0..90.0 || lng !in -180.0..180.0 ||
+                lat == 0.0 || lng == 0.0) return null
+            return MapPoint(lat, lng, area || streetWithoutNumber).also {
+                if (geocodeCache.size >= 160) geocodeCache.clear()
+                geocodeCache[rawAddress] = it
+            }
         }
 
-        // 1. Try Android native Geocoder
+        val expectedArea = com.uberanalyzer.service.RideSelection.normalize(rawAddress.substringBefore(','))
+        val requestedCity = com.uberanalyzer.service.RideSelection.normalize(
+            rawAddress.substringAfter(',', "São Paulo").trim().substringBefore(','))
         try {
             if (Geocoder.isPresent()) {
-                val geocoder = Geocoder(this, Locale("pt", "BR"))
                 @Suppress("DEPRECATION")
-                val addresses = geocoder.getFromLocationName(clean, 1)
-                if (!addresses.isNullOrEmpty()) {
-                    val addr = addresses[0]
-                    val res = Pair(addr.latitude, addr.longitude)
-                    geocodeCache[clean] = res
-                    return res
-                }
+                val addresses = Geocoder(this, Locale("pt", "BR")).getFromLocationName(clean, if (area || streetWithoutNumber) 5 else 1).orEmpty()
+                val selected = if (!area && !streetWithoutNumber) addresses.firstOrNull() else addresses.filter { item ->
+                    fun norm(value: String?) = com.uberanalyzer.service.RideSelection.normalize(value.orEmpty())
+                    // Do not use a result labeled only by the city or a street in that neighborhood.
+                    val correctKind = if (area) {
+                        norm(item.locality ?: item.subAdminArea) == requestedCity &&
+                            norm(item.subLocality) == expectedArea && item.thoroughfare.isNullOrBlank()
+                    } else {
+                        val originalStreet = rawAddress.substringBefore('(').substringBefore(',')
+                        val actualStreet = item.thoroughfare.orEmpty()
+                        norm(originalStreet) == norm(actualStreet) && item.subThoroughfare.isNullOrBlank()
+                    }
+                    norm(item.countryCode) == "br" && correctKind && item.hasLatitude() && item.hasLongitude()
+                }.distinctBy { it.latitude to it.longitude }.singleOrNull()
+                if (selected != null) result(selected.latitude, selected.longitude)?.let { return it }
             }
         } catch (e: Exception) {
-            Log.e("Geocoding", "Android Geocoder error for $clean: ${e.message}")
+            Log.w("Geocoding", "Consulta do Android indisponível (${e.javaClass.simpleName}).")
         }
-
-        // 2. Try OpenStreetMap Nominatim API fallback
-        try {
-            val query = URLEncoder.encode(clean, "UTF-8")
-            val url = URL("https://nominatim.openstreetmap.org/search?format=json&q=$query&limit=1&countrycodes=br")
-            val conn = url.openConnection() as HttpURLConnection
-            conn.setRequestProperty("User-Agent", "inDriveAnalyzer1.0 (Android)")
-            conn.connectTimeout = 3000
-            conn.readTimeout = 3000
-            if (conn.responseCode == 200) {
-                val jsonStr = conn.inputStream.bufferedReader().readText()
-                val arr = JSONArray(jsonStr)
-                if (arr.length() > 0) {
-                    val obj = arr.getJSONObject(0)
-                    val lat = obj.getDouble("lat")
-                    val lon = obj.getDouble("lon")
-                    val res = Pair(lat, lon)
-                    geocodeCache[clean] = res
-                    return res
+        // No new public geocoder requests for approximate areas. If the Android provider
+        // cannot verify the neighborhood in the same city, keep the text and omit its pin.
+        if (area || streetWithoutNumber || Thread.currentThread().isInterrupted) return null
+        return synchronized(publicGeocoderLock) {
+            geocodeCache[rawAddress]?.let { return@synchronized it }
+            var conn: HttpURLConnection? = null
+            try {
+                val wait = 1050L - (android.os.SystemClock.elapsedRealtime() - lastPublicGeocodeAt)
+                if (wait > 0L) Thread.sleep(wait)
+                lastPublicGeocodeAt = android.os.SystemClock.elapsedRealtime()
+                val query = URLEncoder.encode(clean, "UTF-8")
+                val url = URL("https://nominatim.openstreetmap.org/search?format=json&q=$query&limit=1&countrycodes=br")
+                conn = (url.openConnection() as HttpURLConnection).apply {
+                    setRequestProperty("User-Agent", "inDriveAnalyzer1.0 (Android)")
+                    connectTimeout = 3000
+                    readTimeout = 3000
                 }
-            }
-        } catch (e: Exception) {
-            Log.e("Geocoding", "Nominatim OSM error for $clean: ${e.message}")
-        }
-
-        // 3. Fallback to precise local keyword mapping (evaluating specific stations/neighborhoods FIRST)
-        val fallbackRes = resolveCoordinatesFallback(rawAddress + " " + clean, isPickup, distanceKm, routeIndex)
-        if (fallbackRes != Pair(0.0, 0.0)) {
-            geocodeCache[clean] = fallbackRes
-            return fallbackRes
-        }
-
-        return Pair(0.0, 0.0)
-    }
-
-    private fun resolveCoordinatesFallback(address: String, isPickup: Boolean, distanceKm: Double, routeIndex: Int): Pair<Double, Double> {
-        val lower = address.lowercase(Locale.getDefault())
-        return when {
-            // Specific stations, neighborhoods & landmarks FIRST
-            lower.contains("engenheiro goulart") || lower.contains("eng goulart") || lower.contains("keralux") -> Pair(-23.4883, -46.5222)
-            lower.contains("salinas de mossoró") || lower.contains("salinas de mossoro") || lower.contains("vila itaim") || lower.contains("itaim paulista") -> Pair(-23.4975, -46.4063)
-            lower.contains("itaquera") || lower.contains("corinthians") -> Pair(-23.5350, -46.4580)
-            lower.contains("penha") -> Pair(-23.5235, -46.5492)
-            lower.contains("cangaiba") || lower.contains("cangaíba") -> Pair(-23.5021, -46.5268)
-            lower.contains("ermelino") || lower.contains("matarazzo") -> Pair(-23.4862, -46.4839)
-            lower.contains("guaianases") || lower.contains("guaianazes") -> Pair(-23.5423, -46.4137)
-            lower.contains("são miguel") || lower.contains("sao miguel") -> Pair(-23.4939, -46.4419)
-            lower.contains("tatuapé") || lower.contains("tatuape") -> Pair(-23.5408, -46.5767)
-            lower.contains("mooca") -> Pair(-23.5542, -46.5989)
-            lower.contains("santana") -> Pair(-23.5015, -46.6261)
-            lower.contains("tucuruvi") -> Pair(-23.4800, -46.6033)
-            lower.contains("pacaembu") -> Pair(-23.5433, -46.6631)
-            lower.contains("moema") -> Pair(-23.6011, -46.6667)
-            lower.contains("morumbi") -> Pair(-23.6001, -46.7200)
-            lower.contains("pinheiros") -> Pair(-23.567280, -46.702046)
-            lower.contains("itaim bibi") -> Pair(-23.585500, -46.678900)
-            lower.contains("paulista") -> Pair(-23.561684, -46.655981)
-            lower.contains("augusta") -> Pair(-23.554316, -46.658390)
-            lower.contains("consolação") || lower.contains("consolacao") -> Pair(-23.548842, -46.643329)
-            lower.contains("faria lima") -> Pair(-23.586803, -46.682220)
-            lower.contains("berrini") -> Pair(-23.608331, -46.697079)
-            lower.contains("sé") || lower.contains("praça da sé") || lower.contains("praca da se") -> Pair(-23.550520, -46.633308)
-            lower.contains("ibirapuera") -> Pair(-23.587416, -46.657634)
-            lower.contains("aeroporto") || lower.contains("congonhas") -> Pair(-23.626111, -46.656389)
-            lower.contains("santo andré") || lower.contains("santo andre") -> Pair(-23.6666, -46.5322)
-            lower.contains("são bernardo") || lower.contains("sao bernardo") -> Pair(-23.6939, -46.5650)
-            lower.contains("são caetano") || lower.contains("sao caetano") -> Pair(-23.6226, -46.5588)
-            lower.contains("guarulhos") -> Pair(-23.4542, -46.5333)
-            lower.contains("osasco") -> Pair(-23.5329, -46.7917)
-            lower.contains("diadema") -> Pair(-23.6865, -46.6234)
-            else -> Pair(0.0, 0.0)
+                if (conn.responseCode != 200) return@synchronized null
+                val item = JSONArray(conn.inputStream.bufferedReader().use { it.readText() }).optJSONObject(0)
+                item?.let { result(it.getDouble("lat"), it.getDouble("lon")) }
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                null
+            } catch (e: Exception) {
+                Log.w("Geocoding", "Consulta do mapa indisponível (${e.javaClass.simpleName}).")
+                null
+            } finally { conn?.disconnect() }
         }
     }
 

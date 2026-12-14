@@ -46,4 +46,11 @@ class RideSelectionTest {
     @Test fun unreadableDestinationInAnotherMatchingRowMakesSelectionAmbiguous() {
         assertNull(RideSelection.findUnique(ride(), listOf(ride(), ride(destination = ""))))
     }
+
+    @Test fun approximateEndpointsCannotMatchAnOfferForATap() {
+        for (origin in listOf("Vila das Estrelas", "Vila das Estrelas 2,1 km", "Rua das Nuvens")) {
+            val approximate = ride(pickup = origin)
+            assertNull(RideSelection.findUnique(approximate, listOf(approximate)))
+        }
+    }
 }

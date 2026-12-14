@@ -189,8 +189,15 @@ object RideParser {
                 (lower !in NOISE_KEYWORDS || RideAddressParser.hasExplicitRole(line))
             }
 
-            val (pickupAddr, dropoffAddr) = RideAddressParser.extract(addressLines)
-            val hasRecognizedAddress = isRealAddress(pickupAddr) || isRealAddress(dropoffAddr)
+            val baseAddresses = RideAddressParser.extract(addressLines)
+            val (pickupAddr, dropoffAddr) = RideAddressParser.recoverWithPositionedRows(
+                baseAddresses,
+                cluster.mapNotNull { line -> line.boundingBox?.let { bounds ->
+                    RideCardLayout.Line(line.text, bounds.left, bounds.top, bounds.right, bounds.bottom)
+                } }
+            )
+            val hasRecognizedAddress = RideAddressParser.isArea(pickupAddr) || RideAddressParser.isArea(dropoffAddr) ||
+                isRealAddress(pickupAddr) || isRealAddress(dropoffAddr)
             val hasTripDistance = parsedDistances.any { it > 0.0 }
             val hasRideAction = Regex("(?i)\\b(oferecer|aceitar|recusar|sugerir)\\b").containsMatchIn(fullBlockText)
             val hasPassengerCardEvidence = recognizedPassenger != null && (ratingMatch != null || hasRideAction)
@@ -307,7 +314,10 @@ object RideParser {
             }
 
             // 4. Extract Origin and Destination addresses
-            val (pickupAddr, dropoffAddr) = RideAddressParser.extract(addressLines)
+            val (pickupAddr, dropoffAddr) = RideAddressParser.recoverWithTextRows(
+                RideAddressParser.extract(addressLines),
+                trimmed.split("|", "\n", "•").map(String::trim)
+            )
             if (pickupAddr.isBlank() && dropoffAddr.isBlank()) continue
 
             val perKm = if (totalKm > 0) price / totalKm else 0.0

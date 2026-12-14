@@ -20,9 +20,10 @@ const created = [];
 const overlays = [];
 const selections = [];
 let failRoute = false;
+let delayRoute;
 function overlay(kind, options) {
     const layer = {kind, options, events: {}, addTo() { overlays.push(this); return this; },
-        bindPopup() { return this; }, bindTooltip() { return this; },
+        bindPopup() { return this; }, bindTooltip(text) { this.tooltip = text; return this; },
         on(event, fn) { this.events[event] = fn; return this; }, setLatLngs(latlngs) { this.latlngs = latlngs; return this; }, setStyle() {}, bringToFront() {}};
     return layer;
 }
@@ -32,6 +33,7 @@ const context = {
     AndroidBridge: {onMapReady() { ready++; }, openRide(payload) { selections.push(JSON.parse(payload)); },
         proposeDirectionPin(lat, lng) { pins.push([lat, lng]); }},
     fetch() {
+        if (delayRoute) return new Promise(resolve => delayRoute.push(resolve));
         return failRoute ? Promise.reject(new Error('offline')) :
             Promise.resolve({json() { return Promise.resolve({routes: [{geometry: {coordinates: [[-46,-23],[-47,-24]]}}]}); }});
     },
@@ -113,6 +115,42 @@ async function selectionTests() {
     assert.equal(fallback.length, 2);
     fallback[1].events.click();
     assert.deepEqual(selections.at(-1), {pickup:first.pickup, dropoff:first.dropoff, price:first.price});
+    // Initial pinos must not wait for street-routing responses. Empty slots keep index/color.
+    failRoute = false;
+    delayRoute = [];
+    overlays.length = 0;
+    context.updateMultiRouteMap(JSON.stringify([{price:11}, second]));
+    const immediate = overlays.filter(layer => layer.kind === 'marker');
+    assert.equal(immediate.length, 2, 'show geocoded pins before street geometry');
+    assert.match(immediate[0].options.icon.html, /#22C55E/);
+    immediate[0].events.click();
+    assert.equal(selections.at(-1).price, second.price);
+    const delayed = delayRoute;
+    delayRoute = undefined;
+    context.updateMultiRouteMap('[]');
+    delayed.forEach(resolve => resolve({json() { return Promise.resolve({routes: [{geometry: {coordinates:[[0,0]]}}]}); }}));
+    await flush();
+    immediate[0].events.click();
+    assert.equal(selections.at(-1).price, second.price);
+    // A resolved city/neighborhood center appears, but does not start navigation or route fetching.
+    delayRoute = [];
+    overlays.length = 0;
+    context.updateMultiRouteMap(JSON.stringify([{...first, pickup:'Vila das Estrelas', pApprox:true}]));
+    const estimated = overlays.filter(layer => layer.kind === 'marker');
+    assert.equal(estimated.length, 2);
+    assert.match(estimated[0].options.icon.html, /aproximad/i);
+    assert.equal(delayRoute.length, 0);
+    const sent = selections.length;
+    estimated[0].events.click();
+    estimated[1].events.click();
+    assert.equal(selections.length, sent, 'do not send a tap for an approximate ride');
+    overlays.length = 0;
+    context.updateMultiRouteMap(JSON.stringify([{...first, pickup:'Rua Nuvem', pApprox:true, pScope:'rua'}]));
+    const street = overlays.find(layer => layer.kind === 'marker');
+    assert.match(street.tooltip, /rua.*aproximad/i);
+    assert.doesNotMatch(street.tooltip, /bairro|Nuvem,? (10|50)/i);
+    assert.equal(delayRoute.length, 0);
+    delayRoute = undefined;
     console.log('Map tests passed: readiness, providers, themes, fare labels, marker/route selection, reordered queue, stale events and offline routes.');
 }
 selectionTests().catch(error => { console.error(error); process.exitCode = 1; });

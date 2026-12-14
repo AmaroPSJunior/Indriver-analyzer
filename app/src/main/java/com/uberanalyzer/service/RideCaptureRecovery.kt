@@ -6,7 +6,8 @@ import kotlin.math.abs
 
 internal object RideCaptureRecovery {
     fun hasBothAddresses(ride: InDriverRide): Boolean =
-        RideAddressParser.isAddress(ride.pickupAddress) && RideAddressParser.isAddress(ride.dropoffAddress)
+        RideAddressParser.isAddress(ride.pickupAddress) && !RideAddressParser.isApproximate(ride.pickupAddress) &&
+            RideAddressParser.isAddress(ride.dropoffAddress) && !RideAddressParser.isApproximate(ride.dropoffAddress)
 
     fun resolve(
         ocr: List<InDriverRide>, positionedNodes: List<InDriverRide>, flatText: () -> List<InDriverRide>
