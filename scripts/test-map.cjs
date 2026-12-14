@@ -14,8 +14,10 @@ const status = {style: {}, textContent: ''};
 const mapEvents = {};
 const mapContainer = {style: {}};
 const pins = [];
+const fits = [];
+const addressRequests = new Map();
 const map = {setView() { return this; }, removeLayer(layer) { layers.delete(layer); }, invalidateSize() {}, flyTo() {},
-    fitBounds() {}, getContainer() { return mapContainer; }, on(type, handler) { mapEvents[type] = handler; }};
+    fitBounds(bounds, options) { fits.push({bounds,options}); }, getContainer() { return mapContainer; }, on(type, handler) { mapEvents[type] = handler; }};
 const created = [];
 const overlays = [];
 const selections = [];
@@ -23,7 +25,7 @@ let failRoute = false;
 let delayRoute;
 function overlay(kind, options) {
     const layer = {kind, options, events: {}, addTo() { overlays.push(this); return this; },
-        bindPopup() { return this; }, bindTooltip(text) { this.tooltip = text; return this; },
+        setLatLng(coords) { this.coords = coords; return this; }, bindPopup() { return this; }, bindTooltip(text) { this.tooltip = text; return this; },
         on(event, fn) { this.events[event] = fn; return this; }, setLatLngs(latlngs) { this.latlngs = latlngs; return this; }, setStyle() {}, bringToFront() {}};
     return layer;
 }
@@ -32,16 +34,17 @@ const context = {
     document: {head: {appendChild() {}}, createElement() { return {}; }, getElementById() { return status; }},
     AndroidBridge: {onMapReady() { ready++; }, openRide(payload) { selections.push(JSON.parse(payload)); },
         proposeDirectionPin(lat, lng) { pins.push([lat, lng]); }},
-    fetch() {
+    fetch(url) {
+        if (url.includes('nominatim')) return new Promise(resolve => addressRequests.set(new URL(url).searchParams.get('q'), resolve));
         if (delayRoute) return new Promise(resolve => delayRoute.push(resolve));
         return failRoute ? Promise.reject(new Error('offline')) :
             Promise.resolve({json() { return Promise.resolve({routes: [{geometry: {coordinates: [[-46,-23],[-47,-24]]}}]}); }});
     },
     L: {
         map() { return map; }, divIcon(options) { return options; },
-        marker(coords, options) { return overlay('marker', options); },
+        marker(coords, options) { return overlay('marker', options).setLatLng(coords); },
         polyline(coords, options) { return overlay('line', options); },
-        featureGroup: function() { this.getBounds = () => ({}); },
+        featureGroup: function(layers) { this.getBounds = () => ({ isValid: () => layers.length > 0, layers }); },
         tileLayer(url, options) {
             const layer = {url, options, events: {}, on(event, fn) { this.events[event] = fn; return this; }, addTo() { layers.add(this); return this; }};
             created.push(layer); return layer;
@@ -153,4 +156,31 @@ async function selectionTests() {
     delayRoute = undefined;
     console.log('Map tests passed: readiness, providers, themes, fare labels, marker/route selection, reordered queue, stale events and offline routes.');
 }
-selectionTests().catch(error => { console.error(error); process.exitCode = 1; });
+async function viewportTests() {
+    const driver = [-23.51, -46.71], manual = [-23.51, -46.44], address = [-23.52, -46.42];
+    const flush = () => new Promise(resolve => setImmediate(resolve));
+    const has = coords => fits.at(-1).bounds.layers.some(l => JSON.stringify(l.coords) === JSON.stringify(coords));
+    const results = coords => ({json: async () => [{lat: coords[0], lon: coords[1]}]});
+    context.setDirectionPin(false, manual);
+    context.updateDriverLocation(...driver);
+    assert(has(driver) && has(manual), 'first GPS fix includes the manual point and driver');
+    const ride = {pickup:'Rua das Flores, 90', dropoff:'Rua das Pedras, 55', price:15, pLat:-23.61,pLng:-46.66,dLat:-23.67,dLng:-46.54};
+    context.updateMultiRouteMap(JSON.stringify([ride]));
+    assert(has(driver) && has(manual) && has([ride.pLat, ride.pLng]), 'routes do not displace the manual target');
+    context.setDirectionPin(false, null);
+    context.updateInterestPoints('[]', 'Alvo antigo');
+    context.updateInterestPoints('[]', 'Alvo atual');
+    addressRequests.get('Alvo atual')(results(address));
+    await flush();
+    assert(has(driver) && has(address) && has([ride.dLat, ride.dLng]), 'an address not saved as a POI is framed with the ride');
+    const last = fits.at(-1);
+    addressRequests.get('Alvo antigo')(results([-24,-47]));
+    await flush();
+    assert.equal(fits.at(-1), last, 'obsolete address resolution cannot reframe the map');
+    mapEvents.dragstart();
+    context.updateMultiRouteMap('[]');
+    assert.equal(fits.at(-1), last, 'updates respect a manual pan');
+    context.setDirectionPin(false, manual);
+    assert(has(driver) && has(manual), 'changing target re-enables framing with no ride');
+}
+selectionTests().then(viewportTests).catch(error => { console.error(error); process.exitCode = 1; });

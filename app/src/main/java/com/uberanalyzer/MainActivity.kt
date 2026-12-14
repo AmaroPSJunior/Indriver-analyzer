@@ -750,11 +750,35 @@ class MainActivity : ThemedActivity() {
                     var driverLocationMarker = null;
                     var directionPin = null;
                     var pickingDirectionPin = false;
+                    var manualViewport = false;
+                    var directionPinKey = '';
+                    var selectedInterestKey = '';
+                    var interestGeneration = 0;
+                    map.on('dragstart', function() { manualViewport = true; });
+                    map.on('zoomstart', function(event) {
+                        if (event.originalEvent) manualViewport = true;
+                    });
+                    function fitOverview() {
+                        if (pickingDirectionPin || manualViewport) return;
+                        var layers = routeLayers.slice();
+                        if (driverLocationMarker) layers.push(driverLocationMarker);
+                        if (directionPin) layers.push(directionPin);
+                        else if (window.selectedInterestPointMarker) layers.push(window.selectedInterestPointMarker);
+                        if (!layers.length) return;
+                        var bounds = new L.featureGroup(layers).getBounds();
+                        if (bounds.isValid()) map.fitBounds(bounds, {padding: [45, 45], maxZoom: 16, animate: false});
+                    }
                     window.setDirectionPin = function(picking, point) {
                         pickingDirectionPin = picking;
                         map.getContainer().style.cursor = picking ? 'crosshair' : '';
-                        if (directionPin) { map.removeLayer(directionPin); directionPin = null; }
-                        if (point) directionPin = L.marker(point, {interactive: false}).addTo(map);
+                        var nextKey = point ? JSON.stringify(point) : '';
+                        if (nextKey !== directionPinKey) {
+                            directionPinKey = nextKey;
+                            manualViewport = false;
+                            if (directionPin) { map.removeLayer(directionPin); directionPin = null; }
+                            if (point) directionPin = L.marker(point, {interactive: false, zIndexOffset: 1900}).addTo(map);
+                        }
+                        fitOverview();
                     };
                     map.on('click', function(event) {
                         if (!pickingDirectionPin || !event.latlng || !Number.isFinite(event.latlng.lat) ||
@@ -777,6 +801,7 @@ class MainActivity : ThemedActivity() {
                             driverLocationMarker = L.marker([lat, lng], {icon: userIcon, zIndexOffset: 2000}).addTo(map)
                                 .bindPopup('<b>🚘 Minha Localização Atual (Motorista)</b>');
                         }
+                        if (directionPin || window.selectedInterestPointMarker) fitOverview();
                     }
 
                                 function isRealAddressJS(addr) {
@@ -848,10 +873,10 @@ class MainActivity : ThemedActivity() {
                             routeLayers = [];
                             routeLinesMap = {};
                             allRoutesData = [];
+                            fitOverview();
                             return;
                         }
 
-                        var groupLayers = [];
                         var nextRouteLayers = [];
                         var nextRouteLinesMap = {};
                         var committed = false;
@@ -863,16 +888,7 @@ class MainActivity : ThemedActivity() {
                             routeLinesMap = nextRouteLinesMap;
                             allRoutesData = routes;
                             routeLayers.forEach(function(layer) { layer.addTo(map); });
-                            if (groupLayers.length > 0) {
-                                var group = new L.featureGroup(groupLayers);
-                                map.fitBounds(group.getBounds(), {padding: [50, 50]});
-                            }
-                            if (window.selectedInterestPointMarker) {
-                                map.setView(window.selectedInterestPointMarker.getLatLng(), Math.max(map.getZoom(), 15));
-                            }
-                        }
-                        if (driverLocationMarker) {
-                            groupLayers.push(driverLocationMarker);
+                            fitOverview();
                         }
 
                         for (var idx = 0; idx < routes.length; idx++) {
@@ -926,14 +942,12 @@ class MainActivity : ThemedActivity() {
                                     var pMarker = L.marker([r.pLat, r.pLng], {icon: pickupIcon})
                                         .bindTooltip('<b>🟢 EMBARQUE • ' + escapeHtml(fare) + '</b><br>📍 ' + escapeHtml(r.pickup) + (r.pApprox ? (r.pScope === 'rua' ? '<br>Ponto na rua · aproximado, sem número' : '<br>Centro do bairro · aproximado') : ''), {sticky: true}).on('click', selectOriginalRide);
                                     nextRouteLayers.push(pMarker);
-                                    groupLayers.push(pMarker);
                                 }
 
                                 if (hasDropoff) {
                                     var dMarker = L.marker([r.dLat, r.dLng], {icon: dropoffIcon})
                                         .bindTooltip('<b>🔴 DESEMBARQUE • ' + escapeHtml(fare) + '</b><br>🏁 ' + escapeHtml(r.dropoff) + (r.dApprox ? (r.dScope === 'rua' ? '<br>Ponto na rua · aproximado, sem número' : '<br>Centro do bairro · aproximado') : ''), {sticky: true}).on('click', selectOriginalRide);
                                     nextRouteLayers.push(dMarker);
-                                    groupLayers.push(dMarker);
                                 }
 
                                 // A neighborhood center is a hint, not an endpoint for a street route.
@@ -949,12 +963,12 @@ class MainActivity : ThemedActivity() {
                                     });
                                     line.bindTooltip(escapeHtml(fare), {permanent: false, sticky: true}).on('click', selectOriginalRide);
                                     nextRouteLayers.push(line);
-                                    groupLayers.push(line);
                                     nextRouteLinesMap[idx] = line;
                                     streetGeometry(osrmUrl).then(function(latlngs) {
                                         if (generation === mapGeneration) {
                                             line.setLatLngs(latlngs);
                                             if (!latlngs.length) needsStreetRetry = true;
+                                            else if (directionPin || window.selectedInterestPointMarker) fitOverview();
                                         }
                                     });
                                 }
@@ -988,31 +1002,42 @@ class MainActivity : ThemedActivity() {
                         var points = [];
                         try { points = JSON.parse(pointsJson) || []; } catch(e) { return; }
                         var selectedKey = (selectedAddress || '').trim().toLocaleLowerCase();
+                        var generation = ++interestGeneration;
+                        if (selectedKey !== selectedInterestKey) {
+                            selectedInterestKey = selectedKey;
+                            manualViewport = false;
+                        }
+                        if (selectedKey && !points.some(function(point) {
+                            return String(point.address || '').trim().toLocaleLowerCase() === selectedKey;
+                        })) points.push({address: selectedAddress, name: 'Destino do filtro', icon: '🎯'});
                         if (window.interestPointLayers) {
                             window.interestPointLayers.forEach(function(layer) { map.removeLayer(layer); });
                         }
                         window.interestPointLayers = [];
                         window.selectedInterestPointMarker = null;
                         points.forEach(function(point) {
-                            if (!point.visible || !point.address) return;
+                            if (!point.address) return;
+                            var isSelected = selectedKey && String(point.address).trim().toLocaleLowerCase() === selectedKey;
+                            if (!point.visible && !isSelected) return;
                             var query = encodeURIComponent(point.address);
                             fetch('https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&q=' + query, {headers: {'Accept-Language': 'pt-BR'}})
                                 .then(function(res) { return res.json(); })
                                 .then(function(results) {
-                                    if (!results || !results.length) return;
-                                    var isSelected = selectedKey && String(point.address).trim().toLocaleLowerCase() === selectedKey;
+                                    if (generation !== interestGeneration || !results || !results.length) return;
+                                    var lat = Number(results[0].lat), lng = Number(results[0].lon);
+                                    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
                                     var icon = L.divIcon({
                                         className: '',
                                         html: '<div style="width:38px;height:38px;border-radius:50%;background:' + (isSelected ? '#065F46' : '#0F172A') + ';border:' + (isSelected ? '3px solid #FACC15' : '2px solid #38BDF8') + ';display:flex;align-items:center;justify-content:center;font-size:20px;box-shadow:0 2px 6px rgba(0,0,0,.55);">' + escapeHtml(point.icon || '📍') + '</div>',
                                         iconSize: [38,38], iconAnchor: [19,19]
                                     });
-                                    var marker = L.marker([Number(results[0].lat), Number(results[0].lon)], {icon: icon})
+                                    var marker = L.marker([lat, lng], {icon: icon, zIndexOffset: isSelected ? 1900 : 0})
                                         .bindTooltip('<b>' + escapeHtml(point.name || 'Ponto de interesse') + '</b><br>' + escapeHtml(point.address), {sticky:true})
                                         .addTo(map);
                                     window.interestPointLayers.push(marker);
                                     if (isSelected) {
                                         window.selectedInterestPointMarker = marker;
-                                        map.setView(marker.getLatLng(), Math.max(map.getZoom(), 15), {animate:true});
+                                        fitOverview();
                                     }
                                 }).catch(function() {});
                         });
