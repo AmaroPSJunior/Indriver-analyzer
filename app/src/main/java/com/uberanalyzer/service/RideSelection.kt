@@ -20,6 +20,8 @@ internal object RideSelection {
         .replace(Regex("^av "), "avenida ")
 
     fun findUnique(target: Identity, candidates: List<Identity>): Int? {
+        if (com.uberanalyzer.parser.RideAddressParser.isApproximate(target.pickup) ||
+            com.uberanalyzer.parser.RideAddressParser.isApproximate(target.dropoff)) return null
         val pickup = normalize(target.pickup)
         val dropoff = normalize(target.dropoff)
         if (pickup.length < 5 || dropoff.length < 5 || !target.price.isFinite() || target.price <= 0.0) return null

@@ -436,21 +436,6 @@ class UberAccessibilityService : AccessibilityService() {
                 com.uberanalyzer.audio.SoundManager(this).playHighProfitAlert()
             }
             
-            // SAVE TO HISTORY DATABASE
-            val db = com.uberanalyzer.db.RideHistoryManager(this)
-            capturedRides.forEach { ride ->
-                val rideData = com.uberanalyzer.model.RideData(
-                    price = ride.price,
-                    distanceKm = ride.totalDistanceKm,
-                    timeMin = ride.estimatedTimeMin,
-                    category = com.uberanalyzer.model.RideCategory.INDRIVER_CITY,
-                    raw = ride.rawText,
-                    pickupAddress = ride.pickupAddress,
-                    dropoffAddress = ride.dropoffAddress
-                )
-                db.saveRide(rideData, ride.score, com.uberanalyzer.model.ScoreRating.fromScore(ride.score).name)
-            }
-
             // BROADCAST ROUTE DIRECTLY TO SIDE-BY-SIDE MAP ACTIVITY & OVERLAY
             val bestRide = capturedRides.maxByOrNull { it.earningsPerKm } ?: capturedRides[0]
             val intent = Intent("com.uberanalyzer.ACTION_INDRIVE_ROUTE_DETECTED").apply {
@@ -472,6 +457,22 @@ class UberAccessibilityService : AccessibilityService() {
                 }
             }
             sendBroadcast(intent)
+
+            // SAVE TO HISTORY DATABASE
+            val db = com.uberanalyzer.db.RideHistoryManager(this)
+            capturedRides.forEach { ride ->
+                val rideData = com.uberanalyzer.model.RideData(
+                    price = ride.price,
+                    distanceKm = ride.totalDistanceKm,
+                    timeMin = ride.estimatedTimeMin,
+                    category = com.uberanalyzer.model.RideCategory.INDRIVER_CITY,
+                    raw = ride.rawText,
+                    pickupAddress = ride.pickupAddress,
+                    dropoffAddress = ride.dropoffAddress
+                )
+                db.saveRide(rideData, ride.score, com.uberanalyzer.model.ScoreRating.fromScore(ride.score).name)
+            }
+
             return true
         }
         return false
@@ -502,7 +503,7 @@ class UberAccessibilityService : AccessibilityService() {
         // A hand-entered target may be a neighborhood or landmark; OCR card fields stay stricter.
         if (userSelected) {
             if (address.trim().length !in 3..180 || !address.any { it.isLetter() }) return null
-        } else if (!RideParser.isRealAddress(address)) return null
+        } else if (!RideParser.isRealAddress(address) || com.uberanalyzer.parser.RideAddressParser.isApproximate(address)) return null
         val query = cleanDirectionFilterAddress(address)
         if (query.isBlank()) return null
         destinationCoordinateCache[query]?.let { cached ->
