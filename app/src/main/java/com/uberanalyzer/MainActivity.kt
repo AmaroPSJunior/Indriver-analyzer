@@ -47,6 +47,9 @@ import android.accessibilityservice.AccessibilityService
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import com.uberanalyzer.service.DirectionFilterPolicy
+import com.uberanalyzer.service.DirectionLocation
+import com.uberanalyzer.service.DirectionPoint
 import com.uberanalyzer.service.UberAccessibilityService
 import org.json.JSONArray
 import org.json.JSONObject
@@ -72,6 +75,7 @@ class MainActivity : ThemedActivity() {
     private var currentActiveRoutes: MutableList<RouteData> = mutableListOf()
     private var latestCapturedRoutes: List<RouteData> = emptyList()
     private var latestRoutesDirectionFilterAddress: String? = null
+    private var pickingDirectionPoint = false
     private lateinit var settingsManager: com.uberanalyzer.settings.SettingsManager
     private lateinit var autoHideSwitch: androidx.appcompat.widget.SwitchCompat
     private lateinit var destinationDirectionFilterSwitch: androidx.appcompat.widget.SwitchCompat
@@ -114,16 +118,11 @@ class MainActivity : ThemedActivity() {
     private val routeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val ridesJsonStr = intent?.getStringExtra("rides_json")
-            if (!ridesJsonStr.isNullOrBlank()) {
-                try {
-                    if (JSONArray(ridesJsonStr).length() == 0) return
-                } catch (_: Exception) {
-                    // Continue to the intent extras fallback for legacy broadcasts.
-                }
-            }
-            if (!ridesJsonStr.isNullOrBlank()) {
-                lastDetectedRidesJsonStr = ridesJsonStr
-            }
+            val directionFilterVerified = intent?.getBooleanExtra("direction_filter_verified", false) == true
+            val verifiedTarget = if (directionFilterVerified) intent?.getStringExtra("direction_filter_address") else null
+            if (verifiedTarget != null && (!settingsManager.getDestinationDirectionFilterEnabled() ||
+                    verifiedTarget != settingsManager.getSelectedDestinationFilterAddress())) return
+            if (!ridesJsonStr.isNullOrBlank()) lastDetectedRidesJsonStr = ridesJsonStr
             val routesList = mutableListOf<RouteData>()
 
             if (!ridesJsonStr.isNullOrBlank()) {
@@ -201,16 +200,12 @@ class MainActivity : ThemedActivity() {
                 }
             }
 
-            // Empty or unrecognized transient captures must not replace the last useful queue.
-            if (routesList.isEmpty()) return
-            val directionFilterVerified = intent?.getBooleanExtra("direction_filter_verified", false) == true
-            latestRoutesDirectionFilterAddress = if (directionFilterVerified) {
-                intent?.getStringExtra("direction_filter_address")
-            } else null
+            // A verified empty result clears stale routes; transient, unverified reads do not.
+            if (routesList.isEmpty() && verifiedTarget == null) return
+            latestRoutesDirectionFilterAddress = verifiedTarget
 
-            val maxCount = settingsManager.getMaxRoutes()
-            val topRoutes = routesList.take(maxCount)
-            displayRoutesOnMap(topRoutes)
+            val topRoutes = routesList.take(settingsManager.getMaxRoutes())
+            displayRoutesOnMap(topRoutes, allowCached = verifiedTarget == null)
         }
     }
 
@@ -422,8 +417,13 @@ class MainActivity : ThemedActivity() {
             isChecked = settingsManager.getDestinationDirectionFilterEnabled(); setPadding(dp(5), 0, dp(5), 0)
             setOnCheckedChangeListener { _, checked ->
                 if (checked) showDestinationDirectionFilterDialog() else {
+                    pickingDirectionPoint = false
                     settingsManager.setDestinationDirectionFilterEnabled(false)
-                    updateInterestPointsOnMap(); displayRoutesOnMap(latestCapturedRoutes)
+                    latestRoutesDirectionFilterAddress = null
+                    updateInterestPointsOnMap()
+                    updateDirectionPinUi()
+                    displayRoutesOnMap(latestCapturedRoutes)
+                    UberAccessibilityService.triggerScan(this@MainActivity)
                 }
             }
         }
@@ -442,7 +442,9 @@ class MainActivity : ThemedActivity() {
             layoutId = uiLayoutMode, version = getAppVersionName(),
             autoHideEnabled = settingsManager.getAutoHideEnabled(),
             addressFilterEnabled = settingsManager.getDestinationDirectionFilterEnabled(),
-            selectedAddress = settingsManager.getSelectedDestinationFilterAddress(),
+            selectedAddress = settingsManager.getSelectedDestinationFilterAddress().let {
+                if (DirectionFilterPolicy.pointFromKey(it) != null) "Ponto no mapa" else it
+            },
             cardsMinimized = cardsMinimized,
             rideCount = currentActiveRoutes.size.takeIf { it > 0 } ?: latestCapturedRoutes.size,
             priorityPrice = priority?.price,
@@ -588,7 +590,25 @@ class MainActivity : ThemedActivity() {
                     }
                     val routes = pendingRoutes ?: latestCapturedRoutes
                     pendingRoutes = null
-                    displayRoutesOnMap(routes)
+                    displayRoutesOnMap(routes, allowCached = false)
+                    updateDirectionPinUi()
+                }
+            }
+
+            @android.webkit.JavascriptInterface
+            fun proposeDirectionPin(latitude: Double, longitude: Double) {
+                runOnUiThread {
+                    if (!pickingDirectionPoint || isDestroyed || isFinishing) return@runOnUiThread
+                    val key = DirectionFilterPolicy.pinKey(DirectionPoint(latitude, longitude)) ?: return@runOnUiThread
+                    pickingDirectionPoint = false
+                    updateDirectionPinUi()
+                    androidx.appcompat.app.AlertDialog.Builder(this@MainActivity)
+                        .setTitle("📍 Usar este ponto como direção?")
+                        .setMessage("Só ficam no mapa corridas que te aproximam desse ponto.")
+                        .setPositiveButton("Usar ponto") { _, _ -> applyDirectionTarget(key) }
+                        .setNegativeButton("Cancelar") { _, _ -> destinationDirectionFilterSwitch.isChecked = false }
+                        .setOnCancelListener { destinationDirectionFilterSwitch.isChecked = false }
+                        .show()
                 }
             }
 
@@ -722,6 +742,20 @@ class MainActivity : ThemedActivity() {
                     var allRoutesData = [];
                     var routeLinesMap = {};
                     var driverLocationMarker = null;
+                    var directionPin = null;
+                    var pickingDirectionPin = false;
+                    window.setDirectionPin = function(picking, point) {
+                        pickingDirectionPin = picking;
+                        map.getContainer().style.cursor = picking ? 'crosshair' : '';
+                        if (directionPin) { map.removeLayer(directionPin); directionPin = null; }
+                        if (point) directionPin = L.marker(point, {interactive: false}).addTo(map);
+                    };
+                    map.on('click', function(event) {
+                        if (!pickingDirectionPin || !event.latlng || !Number.isFinite(event.latlng.lat) ||
+                            !Number.isFinite(event.latlng.lng) || !AndroidBridge.proposeDirectionPin) return;
+                        pickingDirectionPin = false;
+                        AndroidBridge.proposeDirectionPin(event.latlng.lat, event.latlng.lng);
+                    });
 
                     function updateDriverLocation(lat, lng) {
                         if (!lat || !lng) return;
@@ -1026,6 +1060,13 @@ class MainActivity : ThemedActivity() {
             locationManager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
             val locationListener = object : LocationListener {
                 override fun onLocationChanged(location: Location) {
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    val wasUsable = DirectionLocation.current(this@MainActivity, now) != null
+                    DirectionLocation.observe(location)
+                    if (!wasUsable && settingsManager.getDestinationDirectionFilterEnabled() &&
+                        DirectionLocation.current(this@MainActivity, now) != null) {
+                        UberAccessibilityService.triggerScan(this@MainActivity)
+                    }
                     userLat = location.latitude
                     userLng = location.longitude
                     updateDriverLocationOnMap(location.latitude, location.longitude)
@@ -1038,9 +1079,10 @@ class MainActivity : ThemedActivity() {
 
             if (locationManager?.isProviderEnabled(LocationManager.GPS_PROVIDER) == true) {
                 currentLocationListener = locationListener
-                locationManager?.requestLocationUpdates(LocationManager.GPS_PROVIDER, 3000L, 5f, locationListener)
+                locationManager?.requestLocationUpdates(LocationManager.GPS_PROVIDER, 3000L, 0f, locationListener)
                 val lastGps = locationManager?.getLastKnownLocation(LocationManager.GPS_PROVIDER)
                 if (lastGps != null) {
+                    DirectionLocation.observe(lastGps)
                     userLat = lastGps.latitude
                     userLng = lastGps.longitude
                     updateDriverLocationOnMap(lastGps.latitude, lastGps.longitude)
@@ -1048,8 +1090,9 @@ class MainActivity : ThemedActivity() {
             }
             if (locationManager?.isProviderEnabled(LocationManager.NETWORK_PROVIDER) == true) {
                 currentLocationListener = locationListener
-                locationManager?.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 3000L, 5f, locationListener)
+                locationManager?.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 3000L, 0f, locationListener)
                 val lastNet = locationManager?.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+                if (lastNet != null) DirectionLocation.observe(lastNet)
                 if (lastNet != null && userLat == null) {
                     userLat = lastNet.latitude
                     userLng = lastNet.longitude
@@ -1089,7 +1132,8 @@ class MainActivity : ThemedActivity() {
         val payload = JSONObject.quote(settingsManager.getMapInterestPoints())
         val activeFocus = pendingInterestPointFocus
             ?: settingsManager.getSelectedDestinationFilterAddress().takeIf { settingsManager.getDestinationDirectionFilterEnabled() }
-        val focusPayload = activeFocus?.takeIf { it.isNotBlank() }?.let { JSONObject.quote(it) } ?: "null"
+        val focusPayload = activeFocus?.takeIf { it.isNotBlank() && DirectionFilterPolicy.pointFromKey(it) == null }
+            ?.let { JSONObject.quote(it) } ?: "null"
         pendingInterestPointFocus = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) webView.evaluateJavascript("updateInterestPoints($payload, $focusPayload)", null)
         else webView.loadUrl("javascript:updateInterestPoints($payload, $focusPayload);")
@@ -1129,6 +1173,26 @@ class MainActivity : ThemedActivity() {
         dialog.show()
     }
 
+    private fun updateDirectionPinUi() {
+        if (!::webView.isInitialized || !isMapLoaded) return
+        val point = if (settingsManager.getDestinationDirectionFilterEnabled())
+            DirectionFilterPolicy.pointFromKey(settingsManager.getSelectedDestinationFilterAddress()) else null
+        val payload = point?.let { JSONArray().put(it.latitude).put(it.longitude).toString() } ?: "null"
+        webView.evaluateJavascript("setDirectionPin($pickingDirectionPoint, $payload)", null)
+    }
+
+    private fun applyDirectionTarget(target: String) {
+        if (DirectionFilterPolicy.pointFromKey(target) == null) settingsManager.saveDestinationFilterAddress(target)
+        latestRoutesDirectionFilterAddress = null
+        settingsManager.setSelectedDestinationFilterAddress(target)
+        settingsManager.setDestinationDirectionFilterEnabled(true)
+        updateInterestPointsOnMap(target)
+        updateDirectionPinUi()
+        displayRoutesOnMap(latestCapturedRoutes)
+        UberAccessibilityService.triggerScan(this)
+        Toast.makeText(this, "Filtro por direção ativado", Toast.LENGTH_SHORT).show()
+    }
+
     private fun showDestinationDirectionFilterDialog() {
         val dp = { value: Int -> TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt() }
         val content = LinearLayout(this).apply {
@@ -1137,7 +1201,7 @@ class MainActivity : ThemedActivity() {
         }
 
         content.addView(TextView(this).apply {
-            text = "Escolha um endereço salvo ou cadastre outro. As viagens precisam ter origem e destino reconhecidos."
+            text = "Escolha um endereço ou marque um ponto no mapa. Ofertas que te deixam mais longe podem ser dispensadas."
             setTextColor(UiDesign.palette(this@MainActivity).secondary)
             textSize = 13f
             setPadding(0, 0, 0, dp(8))
@@ -1188,6 +1252,7 @@ class MainActivity : ThemedActivity() {
             .setTitle("📍 Filtro por direção")
             .setView(ScrollView(this).apply { addView(content) })
             .setPositiveButton("Usar endereço", null)
+            .setNeutralButton("Apontar no mapa", null)
             .setNegativeButton("Cancelar", null)
             .create()
 
@@ -1195,6 +1260,16 @@ class MainActivity : ThemedActivity() {
             destinationDirectionFilterSwitch.isChecked = false
         }
         dialog.setOnShowListener {
+            dialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                if (!isMapLoaded) {
+                    Toast.makeText(this, "Aguarde o mapa carregar.", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                pickingDirectionPoint = true
+                dialog.dismiss()
+                updateDirectionPinUi()
+                Toast.makeText(this, "Toque no mapa para escolher a direção.", Toast.LENGTH_LONG).show()
+            }
             dialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
                 destinationDirectionFilterSwitch.isChecked = false
                 dialog.dismiss()
@@ -1211,23 +1286,17 @@ class MainActivity : ThemedActivity() {
                     Toast.makeText(this, "Escolha ou digite um endereço.", Toast.LENGTH_SHORT).show()
                     return@setOnClickListener
                 }
-                settingsManager.saveDestinationFilterAddress(chosenAddress)
-                settingsManager.setSelectedDestinationFilterAddress(chosenAddress)
-                settingsManager.setDestinationDirectionFilterEnabled(true)
                 dialog.dismiss()
-                updateInterestPointsOnMap(chosenAddress)
-                displayRoutesOnMap(latestCapturedRoutes)
-                UberAccessibilityService.triggerScan(this@MainActivity)
-                Toast.makeText(this, "Filtro por endereço ativado", Toast.LENGTH_SHORT).show()
+                applyDirectionTarget(chosenAddress)
             }
         }
         dialog.show()
     }
 
-    private fun displayRoutesOnMap(routes: List<RouteData>) {
+    private fun displayRoutesOnMap(routes: List<RouteData>, allowCached: Boolean = true) {
         val generation = ++routeRenderGeneration
-        if (routes.isNotEmpty()) latestCapturedRoutes = routes.toList()
-        val routesToDisplay = if (routes.isNotEmpty()) routes else latestCapturedRoutes
+        if (routes.isNotEmpty() || !allowCached) latestCapturedRoutes = routes.toList()
+        val routesToDisplay = if (routes.isNotEmpty() || !allowCached) routes else latestCapturedRoutes
         val maxRoutesConfig = settingsManager.getMaxRoutes()
         val limitedRoutes = routesToDisplay.take(maxRoutesConfig)
         if (!isMapLoaded) {
@@ -1243,40 +1312,15 @@ class MainActivity : ThemedActivity() {
         currentActiveRoutes = if (directionFilterEnabled) mutableListOf() else limitedRoutes.toMutableList()
         titleText.text = getAppVersionName()
 
-        if (limitedRoutes.isEmpty()) {
-            renderNoActiveRoutesState(showingAddressFilterResults = false)
+        if (limitedRoutes.isEmpty() || (directionFilterEnabled && !directionAlreadyVerified)) {
+            renderNoActiveRoutesState(showingAddressFilterResults = directionFilterEnabled)
             return
         }
 
-        if (directionFilterEnabled && !directionAlreadyVerified) {
-            // Keep the currently visible cards and map until the filtered replacement is ready.
-        }
-
-        // Asynchronously resolve real coordinates on background thread
+        // The service owns the direction decision: cards and map display exactly its verified list.
         Thread {
             val jsRoutesArray = JSONArray()
-            val targetCoordinates = if (directionFilterEnabled && !directionAlreadyVerified && selectedAddress.isNotBlank()) {
-                resolveCoordinates(selectedAddress, false, 0.0, 0)
-            } else Pair(0.0, 0.0)
-
-            val visibleRoutes = if (!directionFilterEnabled || directionAlreadyVerified) {
-                limitedRoutes
-            } else if (targetCoordinates == Pair(0.0, 0.0)) {
-                emptyList()
-            } else {
-                limitedRoutes.filterIndexed { index, route ->
-                    if (!com.uberanalyzer.parser.RideParser.isRealAddress(route.pickup) ||
-                        !com.uberanalyzer.parser.RideParser.isRealAddress(route.dropoff)) {
-                        false
-                    } else {
-                        val origin = resolveCoordinates(route.pickup, true, route.distanceKm, index)
-                        val destination = resolveCoordinates(route.dropoff, false, route.distanceKm, index)
-                        origin != Pair(0.0, 0.0) && destination != Pair(0.0, 0.0) &&
-                            distanceBetweenCoordinates(destination, targetCoordinates) < distanceBetweenCoordinates(origin, targetCoordinates)
-                    }
-                }
-            }
-
+            val visibleRoutes = limitedRoutes
             visibleRoutes.forEachIndexed { index, route ->
                 val (pLat, pLng) = resolveCoordinates(route.pickup, true, route.distanceKm, index)
                 val (dLat, dLng) = resolveCoordinates(route.dropoff, false, route.distanceKm, index)
@@ -1310,22 +1354,17 @@ class MainActivity : ThemedActivity() {
         }.start()
     }
 
-    private fun distanceBetweenCoordinates(first: Pair<Double, Double>, second: Pair<Double, Double>): Double {
-        val earthRadiusMeters = 6_371_000.0
-        val lat1 = Math.toRadians(first.first)
-        val lat2 = Math.toRadians(second.first)
-        val deltaLat = Math.toRadians(second.first - first.first)
-        val deltaLon = Math.toRadians(second.second - first.second)
-        val a = kotlin.math.sin(deltaLat / 2) * kotlin.math.sin(deltaLat / 2) +
-            kotlin.math.cos(lat1) * kotlin.math.cos(lat2) *
-            kotlin.math.sin(deltaLon / 2) * kotlin.math.sin(deltaLon / 2)
-        return earthRadiusMeters * 2 * kotlin.math.atan2(kotlin.math.sqrt(a), kotlin.math.sqrt(1 - a))
-    }
-
-    @Suppress("UNUSED_PARAMETER")
     private fun renderNoActiveRoutesState(showingAddressFilterResults: Boolean) {
         currentActiveRoutes = mutableListOf()
         routesCardsContainer.removeAllViews()
+        if (showingAddressFilterResults) {
+            val hasFix = DirectionLocation.current(this, android.os.SystemClock.elapsedRealtime()) != null
+            routesCardsContainer.addView(TextView(this).apply {
+                text = if (hasFix) "Nenhuma corrida confirmada nessa direção." else "Aguardando GPS para filtrar por direção."
+                setTextColor(UiDesign.palette(this@MainActivity).secondary)
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+            })
+        }
         refreshLayoutMetrics(emptyList())
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
             webView.evaluateJavascript("updateMultiRouteMap('[]')", null)
