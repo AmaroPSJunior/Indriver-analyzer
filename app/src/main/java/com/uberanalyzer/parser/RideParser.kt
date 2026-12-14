@@ -88,7 +88,8 @@ object RideParser {
                      lower.contains("aplicativos") || lower.contains("viewgroup") ||
                      lower.contains("cardview") || lower.contains("item de lista"))
 
-            val isNoise = NOISE_KEYWORDS.any { noise -> lower == noise }
+            val isNoise = !RideAddressParser.hasExplicitRole(text) && !RideCardLayout.isCardEnd(text) &&
+                lower in NOISE_KEYWORDS
 
             text.isNotBlank() && !isRightSideOverlay && !isNoise
         }
@@ -185,10 +186,10 @@ object RideParser {
                 line != passengerName &&
                 !lower.contains("r$") &&
                 !lower.contains("/km") &&
-                NOISE_KEYWORDS.none { noise -> lower == noise }
+                (lower !in NOISE_KEYWORDS || RideAddressParser.hasExplicitRole(line))
             }
 
-            val (pickupAddr, dropoffAddr) = extractAddressesStrict(addressLines, fullBlockText)
+            val (pickupAddr, dropoffAddr) = RideAddressParser.extract(addressLines)
             val hasRecognizedAddress = isRealAddress(pickupAddr) || isRealAddress(dropoffAddr)
             val hasTripDistance = parsedDistances.any { it > 0.0 }
             val hasRideAction = Regex("(?i)\\b(oferecer|aceitar|recusar|sugerir)\\b").containsMatchIn(fullBlockText)
@@ -238,9 +239,7 @@ object RideParser {
         }
 
         // Deduplicate and limit to up to 10
-        val uniqueRides = rides.distinctBy {
-            "${it.price}_${(it.totalDistanceKm * 10).toInt()}_${it.pickupAddress.take(15)}"
-        }
+        val uniqueRides = rides.distinctBy(::rideFingerprint)
 
         return uniqueRides.take(10).mapIndexed { i, ride ->
             val num = i + 1
@@ -253,14 +252,7 @@ object RideParser {
      */
     fun parseInDriverList(screenText: String): List<InDriverRide> {
         val rides = mutableListOf<InDriverRide>()
-        val lowerText = screenText.lowercase(Locale.getDefault())
-
-        // Splitting strategy: split by per-km rate badge (R$ X/km) or main price / action buttons
-        val blocks = if (lowerText.contains("/km")) {
-            screenText.split(Regex("(?=R\\$\\s*[0-9]+(?:[,.][0-9]+)?\\s*/\\s*km|\\bOferecer\\b|\\bAceitar\\b|\\bRecusar\\b)"))
-        } else {
-            screenText.split(Regex("(?=R\\$\\s*[0-9]+(?!\\s*/\\s*km)|\\bOferecer\\b|\\bAceitar\\b|\\bRecusar\\b)"))
-        }
+        val blocks = splitInDriverBlocks(screenText)
 
         var index = 1
         for (block in blocks) {
@@ -311,11 +303,11 @@ object RideParser {
             val addressLines = rawLines.filter { line ->
                 val lower = line.lowercase(Locale.getDefault())
                 line != passengerName &&
-                NOISE_KEYWORDS.none { noise -> lower == noise }
+                (lower !in NOISE_KEYWORDS || RideAddressParser.hasExplicitRole(line))
             }
 
             // 4. Extract Origin and Destination addresses
-            val (pickupAddr, dropoffAddr) = extractAddressesStrict(addressLines, trimmed)
+            val (pickupAddr, dropoffAddr) = RideAddressParser.extract(addressLines)
             if (pickupAddr.isBlank() && dropoffAddr.isBlank()) continue
 
             val perKm = if (totalKm > 0) price / totalKm else 0.0
@@ -344,23 +336,46 @@ object RideParser {
             index++
         }
 
-        // Fallback: If block parsing yielded no rides but text contains R$, try single card or fallback split
-        if (rides.isEmpty() && lowerText.contains("r$")) {
-            val single = parseSingleInDriver(screenText)
-            if (single != null) rides.add(single)
-        }
-
-        // Deduplicate identical rides and limit to up to 10 rides
-        val uniqueRides = rides.distinctBy {
-            "${it.price}_${(it.totalDistanceKm * 10).toInt()}_${it.pickupAddress.take(15)}"
-        }
-
-        val topRides = uniqueRides.take(10)
-        return topRides.mapIndexed { i, ride ->
-            val num = i + 1
-            ride.copy(id = "IND-${System.currentTimeMillis() % 100000}-$num")
+        return rides.distinctBy(::rideFingerprint).take(10).mapIndexed { i, ride ->
+            ride.copy(id = "IND-${System.currentTimeMillis() % 100000}-${i + 1}")
         }
     }
+
+    private fun splitInDriverBlocks(text: String): List<String> {
+        val blocks = mutableListOf<String>()
+        val current = mutableListOf<String>()
+        var hasFare = false
+        fun flush() {
+            if (hasFare) blocks.add(current.joinToString(" | "))
+            current.clear()
+            hasFare = false
+        }
+        for (raw in text.split('|', '\n', '•')) {
+            val line = raw.trim()
+            if (line.isBlank()) continue
+            // Ignore text from an unreadable next card after a known end marker.
+            if (RideCardLayout.isCardEnd(line) && hasFare && current.any(::isValidAddressLine)) {
+                flush()
+                continue
+            }
+            val fare = extractRidePrices(line).isNotEmpty()
+            if (hasFare && (fare || perKmPriceRegex.containsMatchIn(line))) flush()
+            current.add(line)
+            if (fare) hasFare = true
+        }
+        flush()
+        return blocks
+    }
+
+    private fun rideFingerprint(ride: InDriverRide): List<Any?> = listOf(
+        ride.price,
+        ride.pickupAddress.trim().lowercase(Locale.ROOT),
+        ride.dropoffAddress.trim().lowercase(Locale.ROOT),
+        ride.passenger.trim().lowercase(Locale.ROOT),
+        ride.distancePickupKm,
+        ride.distanceTripKm,
+        ride.screenRowY
+    )
 
     private fun extractPassengerNameFromCluster(cluster: List<com.uberanalyzer.ocr.MlKitScreenOcrEngine.OcrLine>): String? {
         val sorted = cluster.sortedWith(compareBy<com.uberanalyzer.ocr.MlKitScreenOcrEngine.OcrLine> { it.boundingBox?.top ?: 0 }.thenBy { it.boundingBox?.left ?: 0 })
@@ -482,67 +497,9 @@ object RideParser {
         return ""
     }
 
-    /**
-     * Extract clean Pickup and Dropoff addresses with strict validation
-     */
-    private fun extractAddressesStrict(lines: List<String>, fullBlockText: String): Pair<String, String> =
-        RideAddressParser.extract(lines)
-
     fun isRealAddress(address: String?): Boolean = RideAddressParser.isAddress(address)
 
     private fun isValidAddressLine(line: String): Boolean = isRealAddress(line)
-    private fun parseSingleInDriver(text: String): InDriverRide? {
-        val price = extractRidePrices(text).firstOrNull() ?: return null
-
-        val distanceMatches = distanceRegex.findAll(text).toList()
-        val parsedDistances = distanceMatches.mapNotNull { m ->
-            val valStr = m.groupValues[1].replace(",", ".")
-            val num = valStr.toDoubleOrNull() ?: return@mapNotNull null
-            val unit = m.groupValues[2].lowercase(Locale.getDefault())
-            if (unit == "m") num / 1000.0 else num
-        }
-
-        val totalKm = if (parsedDistances.isNotEmpty()) parsedDistances.maxOrNull() ?: 1.0 else 0.0
-        val pickupKm = if (parsedDistances.size >= 2) parsedDistances.minOrNull() ?: 0.5 else 0.0
-
-        val timeMin = timeRegex.find(text)?.groupValues?.get(1)?.toIntOrNull() ?: (totalKm * 2.5).toInt().coerceAtLeast(4)
-
-        val rawLines = text.split("|", "\n", "•").map { it.trim() }
-            .filter { line -> line.isNotBlank() }
-
-        val passengerName = extractPassengerNameClean(rawLines) ?: "Passageiro inDriver"
-        val passengerPhoto = extractPassengerPhotoUrl(rawLines)
-
-        val addressLines = rawLines.filter { line ->
-            val lower = line.lowercase(Locale.getDefault())
-            line != passengerName &&
-            NOISE_KEYWORDS.none { noise -> lower == noise }
-        }
-
-        val (pickupAddr, dropoffAddr) = extractAddressesStrict(addressLines, text)
-        if (pickupAddr.isBlank()) return null
-
-        val perKm = price / totalKm
-        val perHour = price / (timeMin / 60.0)
-
-        return InDriverRide(
-            id = "IND-${System.currentTimeMillis() % 100000}-1",
-            passenger = passengerName,
-            passengerPhoto = passengerPhoto,
-            rating = "4.9",
-            price = price,
-            pickupAddress = pickupAddr,
-            dropoffAddress = dropoffAddr,
-            distancePickupKm = pickupKm,
-            distanceTripKm = totalKm,
-            totalDistanceKm = totalKm + pickupKm,
-            estimatedTimeMin = timeMin,
-            earningsPerKm = perKm,
-            earningsPerHour = perHour,
-            score = calculateScore(price, totalKm, timeMin),
-            rawText = text
-        )
-    }
 
     private fun calculateScore(price: Double, distanceKm: Double, timeMin: Int): Double {
         val kmRate = if (distanceKm > 0) price / distanceKm else price
@@ -582,7 +539,7 @@ object RideParser {
             return@mapNotNull null
         }
 
-        parseBrazilianMoney(match.groupValues[1])?.takeIf { it > 0.0 }
+        parseBrazilianMoney(match.groupValues[1])?.takeIf { it.isFinite() && it > 0.0 }
     }.toList()
 
     private fun parseBrazilianMoney(raw: String): Double? {
