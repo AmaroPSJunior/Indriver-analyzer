@@ -284,7 +284,9 @@ class UberAccessibilityService : AccessibilityService() {
         capturedWindow: android.graphics.Rect? = null,
         directionFilterAlreadyChecked: Boolean = false,
         directionFilterVerified: Boolean = false,
-        directionEligibleIds: Set<String> = emptySet()
+        directionEligibleIds: Set<String> = emptySet(),
+        directionTargetKey: String? = null,
+        directionTarget: DirectionPoint? = null
     ): Boolean {
         if (destinationFilterCheckPending && !directionFilterAlreadyChecked) return true
         if (rides.isEmpty()) com.uberanalyzer.overlay.RideBorderOverlay.clear()
@@ -365,7 +367,8 @@ class UberAccessibilityService : AccessibilityService() {
                         }
                         processInDriverRides(
                             snapshot, isOcrSource, capturedWindow, directionFilterAlreadyChecked = true,
-                            directionFilterVerified = true, directionEligibleIds = visibleIds
+                            directionFilterVerified = true, directionEligibleIds = visibleIds,
+                            directionTargetKey = targetAddress, directionTarget = check.target
                         )
                     }
                 }
@@ -386,7 +389,13 @@ class UberAccessibilityService : AccessibilityService() {
                 setPackage(packageName)
                 putExtra("rides_json", "[]")
                 putExtra("direction_filter_verified", directionFilterVerified)
-                if (directionFilterVerified) putExtra("direction_filter_address", settings.getSelectedDestinationFilterAddress())
+                if (directionFilterVerified) {
+                    putExtra("direction_filter_address", directionTargetKey)
+                    directionTarget?.let {
+                        putExtra("direction_target_latitude", it.latitude)
+                        putExtra("direction_target_longitude", it.longitude)
+                    }
+                }
             })
             return true
         }
@@ -453,7 +462,11 @@ class UberAccessibilityService : AccessibilityService() {
                 putExtra("rides_json", InDriverJsonFormatter.toJsonArray(capturedRides).toString())
                 putExtra("direction_filter_verified", directionFilterEnabled && directionFilterVerified)
                 if (directionFilterEnabled && directionFilterVerified) {
-                    putExtra("direction_filter_address", settings.getSelectedDestinationFilterAddress())
+                    putExtra("direction_filter_address", directionTargetKey)
+                    directionTarget?.let {
+                        putExtra("direction_target_latitude", it.latitude)
+                        putExtra("direction_target_longitude", it.longitude)
+                    }
                 }
             }
             sendBroadcast(intent)

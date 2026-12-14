@@ -123,6 +123,16 @@ class MainActivity : ThemedActivity() {
             val verifiedTarget = if (directionFilterVerified) intent?.getStringExtra("direction_filter_address") else null
             if (verifiedTarget != null && (!settingsManager.getDestinationDirectionFilterEnabled() ||
                     verifiedTarget != settingsManager.getSelectedDestinationFilterAddress())) return
+            if (verifiedTarget != null) {
+                val lat = intent?.getDoubleExtra("direction_target_latitude", Double.NaN) ?: Double.NaN
+                val lng = intent?.getDoubleExtra("direction_target_longitude", Double.NaN) ?: Double.NaN
+                val point = if (lat in -90.0..90.0 && lng in -180.0..180.0) DirectionPoint(lat, lng) else null
+                val resolved = point?.let { verifiedTarget to it }
+                if (verifiedDirectionPoint != resolved) {
+                    verifiedDirectionPoint = resolved
+                    updateDirectionPinUi()
+                }
+            }
             if (!ridesJsonStr.isNullOrBlank()) lastDetectedRidesJsonStr = ridesJsonStr
             val routesList = mutableListOf<RouteData>()
 
@@ -750,11 +760,36 @@ class MainActivity : ThemedActivity() {
                     var driverLocationMarker = null;
                     var directionPin = null;
                     var pickingDirectionPin = false;
+                    var manualViewport = false;
+                    var directionPinKey = '';
+                    var interestGeneration = 0;
+                    map.on('dragstart', function() { manualViewport = true; });
+                    var surface = map.getContainer();
+                    surface.addEventListener('wheel', function() { manualViewport = true; }, {passive: true});
+                    surface.addEventListener('dblclick', function() { manualViewport = true; });
+                    surface.addEventListener('touchstart', function(event) {
+                        if (event.touches.length > 1) manualViewport = true;
+                    }, {passive: true});
+                    function fitOverview() {
+                        if (pickingDirectionPin || manualViewport) return;
+                        var layers = routeLayers.slice();
+                        if (driverLocationMarker) layers.push(driverLocationMarker);
+                        if (directionPin) layers.push(directionPin);
+                        if (!layers.length) return;
+                        var bounds = new L.featureGroup(layers).getBounds();
+                        if (bounds.isValid()) map.fitBounds(bounds, {padding: [45, 45], maxZoom: 16, animate: false});
+                    }
                     window.setDirectionPin = function(picking, point) {
                         pickingDirectionPin = picking;
                         map.getContainer().style.cursor = picking ? 'crosshair' : '';
-                        if (directionPin) { map.removeLayer(directionPin); directionPin = null; }
-                        if (point) directionPin = L.marker(point, {interactive: false}).addTo(map);
+                        var nextKey = point ? JSON.stringify(point) : '';
+                        if (nextKey !== directionPinKey) {
+                            directionPinKey = nextKey;
+                            manualViewport = false;
+                            if (directionPin) { map.removeLayer(directionPin); directionPin = null; }
+                            if (point) directionPin = L.marker(point, {interactive: false, zIndexOffset: 1900}).addTo(map);
+                        }
+                        fitOverview();
                     };
                     map.on('click', function(event) {
                         if (!pickingDirectionPin || !event.latlng || !Number.isFinite(event.latlng.lat) ||
@@ -777,6 +812,7 @@ class MainActivity : ThemedActivity() {
                             driverLocationMarker = L.marker([lat, lng], {icon: userIcon, zIndexOffset: 2000}).addTo(map)
                                 .bindPopup('<b>🚘 Minha Localização Atual (Motorista)</b>');
                         }
+                        if (directionPin) fitOverview();
                     }
 
                                 function isRealAddressJS(addr) {
@@ -848,10 +884,10 @@ class MainActivity : ThemedActivity() {
                             routeLayers = [];
                             routeLinesMap = {};
                             allRoutesData = [];
+                            fitOverview();
                             return;
                         }
 
-                        var groupLayers = [];
                         var nextRouteLayers = [];
                         var nextRouteLinesMap = {};
                         var committed = false;
@@ -863,16 +899,7 @@ class MainActivity : ThemedActivity() {
                             routeLinesMap = nextRouteLinesMap;
                             allRoutesData = routes;
                             routeLayers.forEach(function(layer) { layer.addTo(map); });
-                            if (groupLayers.length > 0) {
-                                var group = new L.featureGroup(groupLayers);
-                                map.fitBounds(group.getBounds(), {padding: [50, 50]});
-                            }
-                            if (window.selectedInterestPointMarker) {
-                                map.setView(window.selectedInterestPointMarker.getLatLng(), Math.max(map.getZoom(), 15));
-                            }
-                        }
-                        if (driverLocationMarker) {
-                            groupLayers.push(driverLocationMarker);
+                            fitOverview();
                         }
 
                         for (var idx = 0; idx < routes.length; idx++) {
@@ -926,14 +953,12 @@ class MainActivity : ThemedActivity() {
                                     var pMarker = L.marker([r.pLat, r.pLng], {icon: pickupIcon})
                                         .bindTooltip('<b>🟢 EMBARQUE • ' + escapeHtml(fare) + '</b><br>📍 ' + escapeHtml(r.pickup) + (r.pApprox ? (r.pScope === 'rua' ? '<br>Ponto na rua · aproximado, sem número' : '<br>Centro do bairro · aproximado') : ''), {sticky: true}).on('click', selectOriginalRide);
                                     nextRouteLayers.push(pMarker);
-                                    groupLayers.push(pMarker);
                                 }
 
                                 if (hasDropoff) {
                                     var dMarker = L.marker([r.dLat, r.dLng], {icon: dropoffIcon})
                                         .bindTooltip('<b>🔴 DESEMBARQUE • ' + escapeHtml(fare) + '</b><br>🏁 ' + escapeHtml(r.dropoff) + (r.dApprox ? (r.dScope === 'rua' ? '<br>Ponto na rua · aproximado, sem número' : '<br>Centro do bairro · aproximado') : ''), {sticky: true}).on('click', selectOriginalRide);
                                     nextRouteLayers.push(dMarker);
-                                    groupLayers.push(dMarker);
                                 }
 
                                 // A neighborhood center is a hint, not an endpoint for a street route.
@@ -949,12 +974,12 @@ class MainActivity : ThemedActivity() {
                                     });
                                     line.bindTooltip(escapeHtml(fare), {permanent: false, sticky: true}).on('click', selectOriginalRide);
                                     nextRouteLayers.push(line);
-                                    groupLayers.push(line);
                                     nextRouteLinesMap[idx] = line;
                                     streetGeometry(osrmUrl).then(function(latlngs) {
                                         if (generation === mapGeneration) {
                                             line.setLatLngs(latlngs);
                                             if (!latlngs.length) needsStreetRetry = true;
+                                            else if (directionPin) fitOverview();
                                         }
                                     });
                                 }
@@ -988,32 +1013,31 @@ class MainActivity : ThemedActivity() {
                         var points = [];
                         try { points = JSON.parse(pointsJson) || []; } catch(e) { return; }
                         var selectedKey = (selectedAddress || '').trim().toLocaleLowerCase();
+                        var generation = ++interestGeneration;
                         if (window.interestPointLayers) {
                             window.interestPointLayers.forEach(function(layer) { map.removeLayer(layer); });
                         }
                         window.interestPointLayers = [];
-                        window.selectedInterestPointMarker = null;
                         points.forEach(function(point) {
-                            if (!point.visible || !point.address) return;
+                            // The active destination uses the Android filter's coordinates, not a second search.
+                            if (!point.visible || !point.address ||
+                                String(point.address).trim().toLocaleLowerCase() === selectedKey) return;
                             var query = encodeURIComponent(point.address);
                             fetch('https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&q=' + query, {headers: {'Accept-Language': 'pt-BR'}})
                                 .then(function(res) { return res.json(); })
                                 .then(function(results) {
-                                    if (!results || !results.length) return;
-                                    var isSelected = selectedKey && String(point.address).trim().toLocaleLowerCase() === selectedKey;
+                                    if (generation !== interestGeneration || !results || !results.length) return;
+                                    var lat = Number(results[0].lat), lng = Number(results[0].lon);
+                                    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
                                     var icon = L.divIcon({
                                         className: '',
-                                        html: '<div style="width:38px;height:38px;border-radius:50%;background:' + (isSelected ? '#065F46' : '#0F172A') + ';border:' + (isSelected ? '3px solid #FACC15' : '2px solid #38BDF8') + ';display:flex;align-items:center;justify-content:center;font-size:20px;box-shadow:0 2px 6px rgba(0,0,0,.55);">' + escapeHtml(point.icon || '📍') + '</div>',
+                                        html: '<div style="width:38px;height:38px;border-radius:50%;background:#0F172A;border:2px solid #38BDF8;display:flex;align-items:center;justify-content:center;font-size:20px;box-shadow:0 2px 6px rgba(0,0,0,.55);">' + escapeHtml(point.icon || '📍') + '</div>',
                                         iconSize: [38,38], iconAnchor: [19,19]
                                     });
-                                    var marker = L.marker([Number(results[0].lat), Number(results[0].lon)], {icon: icon})
+                                    var marker = L.marker([lat, lng], {icon: icon})
                                         .bindTooltip('<b>' + escapeHtml(point.name || 'Ponto de interesse') + '</b><br>' + escapeHtml(point.address), {sticky:true})
                                         .addTo(map);
                                     window.interestPointLayers.push(marker);
-                                    if (isSelected) {
-                                        window.selectedInterestPointMarker = marker;
-                                        map.setView(marker.getLatLng(), Math.max(map.getZoom(), 15), {animate:true});
-                                    }
                                 }).catch(function() {});
                         });
                     }
@@ -1153,17 +1177,15 @@ class MainActivity : ThemedActivity() {
     private val publicGeocoderLock = Any()
     private var lastPublicGeocodeAt = 0L
     @Volatile private var routeRenderGeneration = 0L
-    private var pendingInterestPointFocus: String? = null
+    private var verifiedDirectionPoint: Pair<String, DirectionPoint>? = null
 
-    private fun updateInterestPointsOnMap(focusAddress: String? = null) {
-        if (!focusAddress.isNullOrBlank()) pendingInterestPointFocus = focusAddress
+    private fun updateInterestPointsOnMap() {
         if (!::webView.isInitialized || !isMapLoaded) return
         val payload = JSONObject.quote(settingsManager.getMapInterestPoints())
-        val activeFocus = pendingInterestPointFocus
-            ?: settingsManager.getSelectedDestinationFilterAddress().takeIf { settingsManager.getDestinationDirectionFilterEnabled() }
+        val activeFocus = settingsManager.getSelectedDestinationFilterAddress()
+            .takeIf { settingsManager.getDestinationDirectionFilterEnabled() }
         val focusPayload = activeFocus?.takeIf { it.isNotBlank() && DirectionFilterPolicy.pointFromKey(it) == null }
             ?.let { JSONObject.quote(it) } ?: "null"
-        pendingInterestPointFocus = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) webView.evaluateJavascript("updateInterestPoints($payload, $focusPayload)", null)
         else webView.loadUrl("javascript:updateInterestPoints($payload, $focusPayload);")
     }
@@ -1204,8 +1226,10 @@ class MainActivity : ThemedActivity() {
 
     private fun updateDirectionPinUi() {
         if (!::webView.isInitialized || !isMapLoaded) return
-        val point = if (settingsManager.getDestinationDirectionFilterEnabled())
-            DirectionFilterPolicy.pointFromKey(settingsManager.getSelectedDestinationFilterAddress()) else null
+        val key = settingsManager.getSelectedDestinationFilterAddress()
+        val point = if (settingsManager.getDestinationDirectionFilterEnabled()) {
+            DirectionFilterPolicy.pointFromKey(key) ?: verifiedDirectionPoint?.takeIf { it.first == key }?.second
+        } else null
         val payload = point?.let { JSONArray().put(it.latitude).put(it.longitude).toString() } ?: "null"
         webView.evaluateJavascript("setDirectionPin($pickingDirectionPoint, $payload)", null)
     }
@@ -1215,7 +1239,7 @@ class MainActivity : ThemedActivity() {
         latestRoutesDirectionFilterAddress = null
         settingsManager.setSelectedDestinationFilterAddress(target)
         settingsManager.setDestinationDirectionFilterEnabled(true)
-        updateInterestPointsOnMap(target)
+        updateInterestPointsOnMap()
         updateDirectionPinUi()
         displayRoutesOnMap(latestCapturedRoutes)
         UberAccessibilityService.triggerScan(this)
