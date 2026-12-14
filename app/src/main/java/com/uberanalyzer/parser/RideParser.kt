@@ -359,7 +359,11 @@ object RideParser {
                 continue
             }
             val fare = extractRidePrices(line).isNotEmpty()
-            if (hasFare && (fare || perKmPriceRegex.containsMatchIn(line))) flush()
+            val rate = perKmPriceRegex.containsMatchIn(line)
+            val belongsToPreviousFare = !fare && rate && current.lastOrNull()?.let { previous ->
+                extractRidePrices(previous).size == 1 && !perKmPriceRegex.containsMatchIn(previous)
+            } == true
+            if (hasFare && (fare || rate && !belongsToPreviousFare)) flush()
             current.add(line)
             if (fare) hasFare = true
         }
