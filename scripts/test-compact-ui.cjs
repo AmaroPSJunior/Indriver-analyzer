@@ -13,7 +13,8 @@ function check(activity, renderer) {
     assert.match(activity, /private fun requestManualSplitScreen\(\) \{[\s\S]*?SystemClock\.elapsedRealtime\(\)[\s\S]*?launchSplitScreenWithInDrive\(force = true\)/);
     assert.match(activity, /Região · \$radiusText km/);
     assert.match(activity, /"Editar raio"[\s\S]*?"Mover centro no mapa"[\s\S]*?"Desligar filtro"/);
-    assert.match(activity, /tag = "compact_ride_summary"/);
+    assert.match(activity, /tag = "compact_ride_summary"[\s\S]*?addUnverifiedRegionLabel\(this, route, visual\)/);
+    assert.match(activity, /if \(route !in unverifiedRegionRoutes\) return[\s\S]*?text = "Região não verificada"/);
     assert.match(activity, /setContentView\(buildUI\(oldMap\)\)/);
     assert.match(activity, /text = "Versão \${getAppVersionName\(\)}"/);
 }
