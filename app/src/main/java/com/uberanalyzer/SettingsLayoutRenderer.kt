@@ -4,10 +4,16 @@ import android.content.Context
 import android.graphics.Typeface
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+
+enum class SettingsPage(val heading: String) {
+    HOME("Ajustes"), GOALS("Metas e alertas"), AUTOMATION("Filtros e automações"),
+    APPEARANCE("Aparência"), LEGENDS("Cores e legendas")
+}
 
 data class SettingsUiParts(
     val heading: View,
@@ -18,13 +24,15 @@ data class SettingsUiParts(
     val layoutChooser: View,
     val categoryColors: View,
     val ratingColors: View,
-    val updater: View,
+    val updater: () -> Unit,
     val save: View,
-    val back: () -> Unit
+    val layoutLabel: String,
+    val dirty: () -> Boolean,
+    val exit: () -> Unit
 )
 
 interface SettingsLayoutRenderer {
-    fun render(context: Context, p: UiDesign.Palette, parts: SettingsUiParts): View
+    fun render(context: Context, p: UiDesign.Palette, parts: SettingsUiParts, initialPage: SettingsPage): SettingsScreen
 }
 
 object SettingsLayoutRenderers {
@@ -35,103 +43,154 @@ object SettingsLayoutRenderers {
     }
 }
 
-private enum class SettingsStyle { AURORA, COCKPIT, FLOW }
+internal enum class SettingsStyle { AURORA, COCKPIT, FLOW }
 private object AuroraSettings : SettingsLayoutRenderer {
-    override fun render(context: Context, p: UiDesign.Palette, parts: SettingsUiParts) =
-        renderSettings(context, p, parts, SettingsStyle.AURORA)
+    override fun render(context: Context, p: UiDesign.Palette, parts: SettingsUiParts, initialPage: SettingsPage) =
+        SettingsScreen(context, p, parts, SettingsStyle.AURORA, initialPage)
 }
 private object CockpitSettings : SettingsLayoutRenderer {
-    override fun render(context: Context, p: UiDesign.Palette, parts: SettingsUiParts) =
-        renderSettings(context, p, parts, SettingsStyle.COCKPIT)
+    override fun render(context: Context, p: UiDesign.Palette, parts: SettingsUiParts, initialPage: SettingsPage) =
+        SettingsScreen(context, p, parts, SettingsStyle.COCKPIT, initialPage)
 }
 private object FlowSettings : SettingsLayoutRenderer {
-    override fun render(context: Context, p: UiDesign.Palette, parts: SettingsUiParts) =
-        renderSettings(context, p, parts, SettingsStyle.FLOW)
+    override fun render(context: Context, p: UiDesign.Palette, parts: SettingsUiParts, initialPage: SettingsPage) =
+        SettingsScreen(context, p, parts, SettingsStyle.FLOW, initialPage)
 }
 
-private fun renderSettings(context: Context, p: UiDesign.Palette, parts: SettingsUiParts, style: SettingsStyle): View {
-    val root = column(context).apply { setBackgroundColor(p.background) }
-    val header = LinearLayout(context).apply {
-        gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(context, 8), dp(context, 4), dp(context, 12), dp(context, 4))
-        setBackgroundColor(p.surface)
+class SettingsScreen internal constructor(
+    private val context: Context, private val p: UiDesign.Palette, private val parts: SettingsUiParts,
+    private val style: SettingsStyle, initialPage: SettingsPage
+) {
+    val view = column(context).apply { setBackgroundColor(p.background) }
+    private val headerTitle = label(context, p, "Ajustes", 21f, true)
+    private val footer = column(context).apply {
+        setPadding(dp(context, 12), 0, dp(context, 12), 0)
+        setBackgroundColor(if (style == SettingsStyle.COCKPIT) p.surface else p.background)
     }
-    header.addView(Button(context).apply {
-        text = "‹"; contentDescription = "Voltar"; minWidth = dp(context, 48); minHeight = dp(context, 48)
-        background = UiDesign.rounded(context, p.surface, p.radiusDp)
-        setTextColor(p.accent); textSize = 28f; setPadding(0, 0, 0, 0)
-        setOnClickListener { parts.back() }
-    }, LinearLayout.LayoutParams(dp(context, 48), -2))
-    header.addView(label(context, p, "Ajustes", 21f, true), LinearLayout.LayoutParams(0, -2, 1f).apply {
-        marginStart = dp(context, 8)
-    })
-    root.addView(header)
-
-    val scroll = ScrollView(context).apply { isFillViewport = true; clipToPadding = false }
-    val content = column(context).apply {
+    private val scroll = ScrollView(context).apply { isFillViewport = true; clipToPadding = false }
+    private val content = column(context).apply {
         val horizontal = dp(context, if (style == SettingsStyle.COCKPIT) 12 else 16)
         setPadding(horizontal, dp(context, 14), horizontal, dp(context, 18))
     }
-    content.addView(parts.heading)
+    var screen: SettingsPage = initialPage
+        private set
 
-    val hero = shell(context, p, style, hero = true)
-    hero.addView(label(context, p, "Metas de ganho", 20f, true))
-    hero.addView(parts.gains)
-    hero.addView(parts.editGains, LinearLayout.LayoutParams(-1, -2))
-    hero.addView(parts.decisionRules)
-    toggle(parts.editGains, parts.decisionRules, "Editar metas e alertas")
-    content.addView(hero)
-    divider(context, content, p, style)
-
-    fun addSection(title: String, hint: String, body: View) {
-        val section = shell(context, p, style)
-        val control = Button(context).apply {
-            setAllCaps(false); gravity = Gravity.CENTER_VERTICAL or Gravity.START
-            textSize = 16f; typeface = Typeface.DEFAULT_BOLD
-            minHeight = dp(context, 48); minWidth = 0; setTextColor(p.text)
-            background = UiDesign.rounded(context, if (style == SettingsStyle.FLOW) p.background else p.surface,
-                if (style == SettingsStyle.FLOW) 0 else p.radiusDp)
-            setPadding(dp(context, 4), dp(context, 2), dp(context, 4), dp(context, 2))
+    init {
+        val header = LinearLayout(context).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(context, 8), dp(context, 4), dp(context, 12), dp(context, 4))
+            setBackgroundColor(p.surface)
         }
-        section.addView(control, LinearLayout.LayoutParams(-1, -2))
-        section.addView(label(context, p, hint, 13f).apply {
-            setTextColor(p.secondary); setPadding(dp(context, 4), 0, dp(context, 4), dp(context, 8))
+        header.addView(Button(context).apply {
+            text = "‹"; contentDescription = "Voltar"; minWidth = dp(context, 48); minHeight = dp(context, 48)
+            background = UiDesign.rounded(context, p.surface, p.radiusDp)
+            setTextColor(p.accent); textSize = 28f; setPadding(0, 0, 0, 0)
+            setOnClickListener { back() }
+        }, LinearLayout.LayoutParams(dp(context, 48), -2))
+        if (android.os.Build.VERSION.SDK_INT >= 28) headerTitle.isAccessibilityHeading = true
+        header.addView(headerTitle, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(context, 8) })
+        view.addView(header)
+        scroll.addView(content)
+        view.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        view.addView(footer)
+        navigate(initialPage)
+    }
+
+    fun back() {
+        if (screen == SettingsPage.HOME) parts.exit() else navigate(SettingsPage.HOME)
+    }
+
+    private fun navigate(page: SettingsPage) {
+        screen = page
+        headerTitle.text = page.heading
+        content.removeAllViews()
+        footer.removeAllViews()
+        if (screen == SettingsPage.HOME) showOverview() else showDetail(page)
+        val showSave = screen == SettingsPage.GOALS || screen == SettingsPage.AUTOMATION || screen == SettingsPage.LEGENDS ||
+            (screen == SettingsPage.HOME && parts.dirty())
+        footer.visibility = if (showSave && style == SettingsStyle.COCKPIT) View.VISIBLE else View.GONE
+        if (showSave) {
+            (parts.save.parent as? ViewGroup)?.removeView(parts.save)
+            (if (style == SettingsStyle.COCKPIT) footer else content).addView(parts.save)
+        }
+        scroll.post { scroll.scrollTo(0, 0) }
+    }
+
+    private fun addTo(container: LinearLayout, child: View) {
+        (child.parent as? ViewGroup)?.removeView(child)
+        container.addView(child)
+    }
+
+    private fun showOverview() {
+        addTo(content, parts.heading)
+        val hero = shell(context, p, style, hero = true)
+        hero.addView(label(context, p, "Metas de ganho", 20f, true))
+        addTo(hero, parts.gains)
+        addTo(hero, parts.editGains)
+        parts.editGains.setOnClickListener { navigate(SettingsPage.GOALS) }
+        content.addView(hero)
+        navigationRow("◎", "Filtros e automações", "Ocultação, confirmação e proteção") { navigate(SettingsPage.AUTOMATION) }
+        navigationRow("◈", "Aparência", parts.layoutLabel) { navigate(SettingsPage.APPEARANCE) }
+        navigationRow("◉", "Cores e legendas", "Serviços e avaliações") { navigate(SettingsPage.LEGENDS) }
+        navigationRow("↓", "Atualizações", "Verificar nova versão", parts.updater)
+    }
+
+    private fun showDetail(page: SettingsPage) {
+        val description = when (page) {
+            SettingsPage.GOALS -> "Defina suas metas e o aviso de alto valor"
+            SettingsPage.AUTOMATION -> "Veja o que o Analyzer pode fazer sozinho"
+            SettingsPage.APPEARANCE -> "Compare as interfaces do Analyzer"
+            SettingsPage.LEGENDS -> "Personalize as cores de serviços e avaliações"
+            SettingsPage.HOME -> ""
+        }
+        content.addView(label(context, p, description, 14f).apply {
+            setTextColor(p.secondary); setPadding(0, 0, 0, dp(context, 10))
         })
-        section.addView(body)
-        toggle(control, body, title)
+        val section = shell(context, p, style)
+        when (page) {
+            SettingsPage.GOALS -> addTo(section, parts.decisionRules)
+            SettingsPage.AUTOMATION -> addTo(section, parts.automation)
+            SettingsPage.APPEARANCE -> addTo(section, parts.layoutChooser)
+            SettingsPage.LEGENDS -> {
+                section.addView(label(context, p, "Categorias de serviço", 16f, true))
+                addTo(section, parts.categoryColors)
+                section.addView(label(context, p, "Avaliações do passageiro", 16f, true))
+                addTo(section, parts.ratingColors)
+            }
+            SettingsPage.HOME -> Unit
+        }
+        content.addView(section)
+    }
+
+    private fun navigationRow(symbol: String, title: String, hint: String, action: () -> Unit) {
+        val section = shell(context, p, style)
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            minHeight = dp(context, 48)
+            isClickable = true; isFocusable = true
+            contentDescription = "$title. $hint"
+            setOnClickListener { action() }
+        }
+        val icon = label(context, p, symbol, 19f, true).apply {
+            gravity = Gravity.CENTER; setTextColor(p.accent)
+            background = UiDesign.rounded(context, p.raisedSurface, if (style == SettingsStyle.FLOW) 4 else p.radiusDp)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        row.addView(icon, LinearLayout.LayoutParams(dp(context, 34), dp(context, 34)))
+        val copy = column(context).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            addView(label(context, p, title, 16f, true))
+            addView(label(context, p, hint, 13f).apply { setTextColor(p.secondary) })
+        }
+        row.addView(copy, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(context, 10) })
+        val chevron = label(context, p, "›", 22f).apply {
+            gravity = Gravity.CENTER; setTextColor(p.accent)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        row.addView(chevron, LinearLayout.LayoutParams(dp(context, 24), -2))
+        section.addView(row)
         content.addView(section)
         divider(context, content, p, style)
-    }
-    addSection("Filtros e automações", "Filtros de valor e proteção de corridas", parts.automation)
-    addSection("Aparência", "Escolha e compare a organização da tela", parts.layoutChooser)
-    addSection("Cores e legendas", "Categorias e avaliações do passageiro", column(context).apply {
-        addView(parts.categoryColors)
-        addView(parts.ratingColors)
-    })
-    val updates = shell(context, p, style).apply { addView(parts.updater, LinearLayout.LayoutParams(-1, -2)) }
-    content.addView(updates)
-    if (style != SettingsStyle.COCKPIT) content.addView(parts.save)
-    scroll.addView(content)
-    root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
-    if (style == SettingsStyle.COCKPIT) root.addView(column(context).apply {
-        setPadding(dp(context, 12), 0, dp(context, 12), 0)
-        setBackgroundColor(p.surface)
-        addView(parts.save)
-    })
-    return root
-}
-
-private fun toggle(control: View, body: View, title: String) {
-    body.visibility = View.GONE
-    fun state() {
-        val open = body.visibility == View.VISIBLE
-        (control as? Button)?.text = if (open) "$title  ▴" else "$title  ▾"
-        control.contentDescription = if (open) "$title, expandido" else "$title, recolhido"
-    }
-    state()
-    control.setOnClickListener {
-        body.visibility = if (body.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-        state()
     }
 }
 
