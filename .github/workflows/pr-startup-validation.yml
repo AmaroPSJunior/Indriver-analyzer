@@ -18,5 +18,4 @@ jobs:
           java-version: '17'
           distribution: temurin
       - run: node scripts/test-map.cjs
-      - run: sdkmanager "platforms;android-34"
       - run: ./gradlew --no-daemon :app:testDebugUnitTest :app:compileDebugSources
