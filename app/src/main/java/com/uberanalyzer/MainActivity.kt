@@ -823,16 +823,25 @@ class MainActivity : ThemedActivity() {
                     surface.addEventListener('dblclick', function() { manualViewport = true; });
                     var regionCircle = null, regionCenter = null, regionRadius = 0, regionEditing = false;
                     var regionCenterHandle = null, regionEdgeHandle = null, regionEnabled = false;
-                    var regionRouteKey = '', regionFitPending = false, regionDrag = false, regionTouch = false;
+                    var regionRouteKey = '', regionFitPending = false, regionFitResizeOnly = false;
+                    var regionDrag = false, regionTouch = false;
                     var regionZoom = false, regionWheelTimer = null;
                     var maxDrawRadius = 20000000;
                     function flushRegionFit() {
                         if (!regionFitPending || !regionEnabled || !regionCircle || regionEditing ||
                             regionDrag || regionTouch || regionZoom || regionWheelTimer !== null || pickingDirectionPin) return;
                         regionFitPending = false;
+                        if (regionFitResizeOnly && manualViewport) return;
+                        if (!regionFitResizeOnly) manualViewport = false;
                         map.fitBounds(regionCircle.getBounds(), {padding: [40, 40], maxZoom: 18, animate: false});
                     }
-                    function requestRegionFit() { regionFitPending = true; flushRegionFit(); }
+                    function requestRegionFit(resizeOnly) {
+                        if (resizeOnly && manualViewport) return;
+                        // A resize may wait for a gesture; never downgrade an existing offer/region update.
+                        regionFitResizeOnly = !!resizeOnly && (!regionFitPending || regionFitResizeOnly);
+                        regionFitPending = true;
+                        flushRegionFit();
+                    }
                     map.on('dragstart', function() { manualViewport = true; regionDrag = true; });
                     map.on('dragend', function() { regionDrag = false; flushRegionFit(); });
                     map.on('zoomstart', function() { regionZoom = true; });
@@ -1166,6 +1175,7 @@ class MainActivity : ThemedActivity() {
                             var r = allRoutesData[idx];
                             var hasPickup = r.pLat && r.pLng && Math.abs(r.pLat) > 0.001 && isRealAddressJS(r.pickup);
                             var hasDropoff = r.dLat && r.dLng && Math.abs(r.dLat) > 0.001 && isRealAddressJS(r.dropoff);
+                            if (hasPickup || hasDropoff) manualViewport = true;
                             if (hasPickup && hasDropoff) {
                                 map.flyTo([(r.pLat + r.dLat)/2, (r.pLng + r.dLng)/2], 14, {duration: 0.8});
                             } else if (hasPickup) {
@@ -1216,7 +1226,10 @@ class MainActivity : ThemedActivity() {
                     window.updateMultiRouteMap = updateMultiRouteMap;
                     window.updateInterestPoints = updateInterestPoints;
                     window.focusRouteByIdx = focusRouteByIdx;
-                    window.addEventListener('resize', function() { map.invalidateSize(); });
+                    window.addEventListener('resize', function() {
+                        map.invalidateSize();
+                        if (regionEnabled && regionCircle && !regionEditing) requestRegionFit(true);
+                    });
                     AndroidBridge.onMapReady();
                     if (AndroidBridge.onInterestPointsReady) AndroidBridge.onInterestPointsReady();
                     }
@@ -1923,6 +1936,16 @@ class MainActivity : ThemedActivity() {
                 setTextColor(visual.text)
                 textSize = 13f
             })
+            addUnverifiedRegionLabel(this, route, visual)
+        })
+    }
+
+    private fun addUnverifiedRegionLabel(container: LinearLayout, route: RouteData, visual: UiDesign.Palette) {
+        if (route !in unverifiedRegionRoutes) return
+        container.addView(TextView(this).apply {
+            text = "Região não verificada"
+            setTextColor(visual.warning)
+            textSize = 11f
         })
     }
 
@@ -1937,15 +1960,6 @@ class MainActivity : ThemedActivity() {
         val hasHighProfitRide = limitedRoutes.any { route -> route.earningsPerKm >= highProfitKmThreshold && route.earningsPerKm > 0.0 }
         if (notifyProfit && hasHighProfitRide) {
             com.uberanalyzer.audio.SoundManager(this).playHighProfitAlert()
-        }
-
-        fun addUnverifiedRegionLabel(container: LinearLayout, route: RouteData) {
-            if (route !in unverifiedRegionRoutes) return
-            container.addView(TextView(this@MainActivity).apply {
-                text = "Região não verificada"
-                setTextColor(visual.warning)
-                textSize = 10f
-            })
         }
 
         limitedRoutes.forEachIndexed { index, route ->
@@ -1995,7 +2009,7 @@ class MainActivity : ThemedActivity() {
                     setTextColor(visual.accent); textSize = 10f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.END
                     setPadding(dp(8), 0, 0, 0)
                 }
-                addUnverifiedRegionLabel(routeInfo, route)
+                addUnverifiedRegionLabel(routeInfo, route, visual)
                 line.addView(routeInfo); line.addView(metrics)
                 line.setOnClickListener { webView.evaluateJavascript("focusRouteByIdx($index)", null) }
                 addCompactRideSummary(line, route, visual)
@@ -2081,7 +2095,7 @@ class MainActivity : ThemedActivity() {
                 })
                 card.addView(passengerRow)
                 card.setOnClickListener { webView.evaluateJavascript("focusRouteByIdx($index)", null) }
-                addUnverifiedRegionLabel(card, route)
+                addUnverifiedRegionLabel(card, route, visual)
                 addCompactRideSummary(card, route, visual)
                 routesCardsContainer.addView(card)
                 return@forEachIndexed
@@ -2228,7 +2242,7 @@ class MainActivity : ThemedActivity() {
                 }
             }
 
-            addUnverifiedRegionLabel(card, route)
+            addUnverifiedRegionLabel(card, route, visual)
             addCompactRideSummary(card, route, visual)
             routesCardsContainer.addView(card)
         }
