@@ -38,6 +38,25 @@ class UberAccessibilityService : AccessibilityService() {
     @Volatile private var gesturePending = false
     @Volatile private var destinationFilterCheckPending = false
     @Volatile private var nextScanAfter = 0L
+    private data class RegionWindow(val id: Int, val packageName: String, val bounds: android.graphics.Rect)
+    private data class RegionScan(
+        val captureAt: Long,
+        val screenRevision: Long,
+        val session: RegionDismissSession.Active,
+        val window: RegionWindow
+    )
+    private data class RegionCapture(val scan: RegionScan, val rides: List<com.uberanalyzer.model.InDriverRide>)
+    private data class RegionKey(val pickup: String, val dropoff: String, val cents: Long)
+    @Volatile private var regionScreenRevision = 0L
+    @Volatile private var regionScan: RegionScan? = null
+    @Volatile private var regionCapture: RegionCapture? = null
+    private data class RegionHold(
+        val session: RegionDismissSession.Active,
+        val window: RegionWindow,
+        val attempts: RegionDismissPolicy.AttemptLedger<RegionKey>
+    )
+    private var regionHold: RegionHold? = null
+
     private data class SelectionRequest(
         val identity: RideSelection.Identity,
         val requestedAt: Long,
@@ -115,7 +134,8 @@ class UberAccessibilityService : AccessibilityService() {
         override fun run() {
             if (destroyed) return
             val settings = com.uberanalyzer.settings.SettingsManager(this@UberAccessibilityService)
-            if (pendingSelection != null || settings.getAutoHideEnabled() || settings.getDestinationDirectionFilterEnabled()) {
+            if (pendingSelection != null || settings.getAutoHideEnabled() || settings.getDestinationDirectionFilterEnabled() ||
+                RegionDismissSession.needsVisualScan || RegionDismissSession.active != null) {
                 requestImmediateInDriverScan()
             }
             scanHandler.postDelayed(this, 1800L)
@@ -136,6 +156,7 @@ class UberAccessibilityService : AccessibilityService() {
                 event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
                 event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED)) {
             selectionInvalidatedAt = android.os.SystemClock.elapsedRealtime()
+            if (isExactInDrivePackage(pkg)) regionScreenRevision++
         }
 
         // Debounce scan calls to prevent CPU & memory overload
@@ -227,12 +248,15 @@ class UberAccessibilityService : AccessibilityService() {
     private fun isRidePackage(pkg: String): Boolean =
         pkg.contains("indrive", true) || pkg.contains("rubus", true) || pkg.contains("sinet", true) || pkg.contains("ubercab", true)
 
+    private fun isExactInDrivePackage(pkg: String): Boolean = pkg.lowercase(Locale.ROOT) in setOf(
+        "sinet.startup.indriver", "com.indriver.android", "com.indrive.driver", "com.indriver"
+    )
+
     private fun findRideWindowBounds(
         inDriveOnly: Boolean = pendingSelection != null, exactInDrive: Boolean = false
     ): android.graphics.Rect? {
-        fun matches(pkg: String) = if (exactInDrive) pkg.lowercase(Locale.ROOT) in setOf(
-            "sinet.startup.indriver", "com.indriver.android", "com.indrive.driver", "com.indriver"
-        ) else isRidePackage(pkg) && (!inDriveOnly || !pkg.contains("ubercab", true))
+        fun matches(pkg: String) = if (exactInDrive) isExactInDrivePackage(pkg)
+            else isRidePackage(pkg) && (!inDriveOnly || !pkg.contains("ubercab", true))
         return try {
             windows?.firstNotNullOfOrNull { window ->
                 val root = window.root ?: return@firstNotNullOfOrNull null
@@ -250,6 +274,22 @@ class UberAccessibilityService : AccessibilityService() {
             }
         } catch (_: Exception) { null }
     }
+
+    /** Require both application panes and one exact inDrive window ID, not just its bounds. */
+    private fun findRegionWindow(): RegionWindow? = runCatching {
+        val applicationWindows = windows.orEmpty().mapNotNull { window ->
+            if (window.type != android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION) return@mapNotNull null
+            val root = window.root ?: return@mapNotNull null
+            try {
+                val name = root.packageName?.toString() ?: return@mapNotNull null
+                val bounds = android.graphics.Rect().also { window.getBoundsInScreen(it) }
+                RegionWindow(window.id, name, bounds).takeUnless { bounds.isEmpty }
+            } finally { root.recycle() }
+        }
+        val inDrive = applicationWindows.singleOrNull { isExactInDrivePackage(it.packageName) } ?: return null
+        val analyzer = applicationWindows.singleOrNull { it.packageName == packageName } ?: return null
+        inDrive.takeUnless { android.graphics.Rect.intersects(it.bounds, analyzer.bounds) }
+    }.getOrNull()
 
     private fun performFallbackAccessibilityScan() {
         val bounds = findRideWindowBounds(inDriveOnly = true)
@@ -278,6 +318,7 @@ class UberAccessibilityService : AccessibilityService() {
         }
     }
 
+    @Synchronized
     private fun processInDriverRides(
         rides: List<com.uberanalyzer.model.InDriverRide>,
         isOcrSource: Boolean,
@@ -293,6 +334,10 @@ class UberAccessibilityService : AccessibilityService() {
         recentRides = rides
         recentWindow = capturedWindow?.let { android.graphics.Rect(it) }
         capturedAt = scanStartedAt
+        regionCapture = regionScan?.takeIf { it.captureAt == capturedAt && it.window.bounds == capturedWindow &&
+            it.session === RegionDismissSession.active && it.screenRevision == regionScreenRevision && rides.isNotEmpty() &&
+            it.window == findRegionWindow() }?.let { RegionCapture(it, rides) }
+        regionCapture?.let(::observeRegionProgress)
         tryOpenRequestedRide(rides, capturedWindow)
         if (rides.isEmpty()) {
             destinationMemory.update(emptyList(), System.currentTimeMillis())
@@ -460,6 +505,7 @@ class UberAccessibilityService : AccessibilityService() {
                 putExtra("rating", bestRide.rating)
                 putExtra("raw_text", bestRide.rawText)
                 putExtra("rides_json", InDriverJsonFormatter.toJsonArray(capturedRides).toString())
+                putExtra("region_capture_at", regionCapture?.scan?.captureAt ?: 0L)
                 putExtra("direction_filter_verified", directionFilterEnabled && directionFilterVerified)
                 if (directionFilterEnabled && directionFilterVerified) {
                     putExtra("direction_filter_address", directionTargetKey)
@@ -613,11 +659,113 @@ class UberAccessibilityService : AccessibilityService() {
 
     override fun onInterrupt() {}
 
+    internal fun requestRegionDismiss(
+        session: RegionDismissSession.Active,
+        captureAt: Long,
+        evidence: List<RegionDismissSession.Endpoints>
+    ) {
+        scanHandler.post { tryDismissRegion(session, captureAt, evidence) }
+    }
+
+    private fun regionKey(identity: RideSelection.Identity): RegionKey? {
+        val pickup = RideSelection.normalize(identity.pickup)
+        val dropoff = RideSelection.normalize(identity.dropoff)
+        val price = identity.price
+        if (pickup.isBlank() || dropoff.isBlank() || !price.isFinite() || price <= 0 || price > Long.MAX_VALUE / 100.0) return null
+        return RegionKey(pickup, dropoff, kotlin.math.round(price * 100).toLong())
+    }
+
+    private fun regionRows(snapshot: RegionCapture) = snapshot.rides.mapNotNull { ride ->
+        val index = ride.regionOriginalRowIndex ?: return@mapNotNull null
+        val y = ride.screenRowY ?: return@mapNotNull null
+        if (!ride.regionIdentityUnique || !RideCaptureRecovery.hasBothAddresses(ride)) return@mapNotNull null
+        val identity = RideSelection.Identity(ride.pickupAddress, ride.dropoffAddress, ride.price)
+        val key = regionKey(identity) ?: return@mapNotNull null
+        Triple(ride, key, index to y)
+    }.sortedBy { it.third.first }
+
+    private fun observeRegionProgress(snapshot: RegionCapture) {
+        val hold = regionHold ?: return
+        if (hold.session !== RegionDismissSession.active || hold.session !== snapshot.scan.session ||
+            hold.window != snapshot.scan.window || !hold.attempts.awaitingProgress ||
+            !RideSelection.isFresh(snapshot.scan.captureAt, android.os.SystemClock.elapsedRealtime(), selectionInvalidatedAt)) return
+        val rows = regionRows(snapshot)
+        val completeRows = rows.takeIf {
+            snapshot.rides.all { ride -> ride.regionCaptureComplete } &&
+                rows.size == snapshot.rides.size && rows.map { row -> row.second }.distinct().size == rows.size &&
+                rows.map { row -> row.third.first } == rows.indices.toList() &&
+                rows.zipWithNext().all { (a, b) -> a.third.second < b.third.second }
+        }?.map { RegionDismissPolicy.PositionedKey(it.second, it.third.second) }
+        hold.attempts.observeProgress(completeRows, snapshot.scan.captureAt)
+    }
+
+    private fun awaitingRegionProgress(): Boolean {
+        val hold = regionHold ?: return false
+        return hold.session === RegionDismissSession.active && hold.attempts.awaitingProgress
+    }
+
+    @Synchronized
+    private fun tryDismissRegion(
+        session: RegionDismissSession.Active,
+        captureAt: Long,
+        evidence: List<RegionDismissSession.Endpoints>
+    ) {
+        val snapshot = regionCapture ?: return
+        fun isCurrent(now: Long) =
+            !destroyed && !gesturePending && !isTaskPending && !destinationFilterCheckPending &&
+                pendingSelection == null && now >= nextScanAfter && RegionDismissSession.active === session &&
+                snapshot.scan.session === session && snapshot.scan.captureAt == captureAt &&
+                snapshot.scan.screenRevision == regionScreenRevision &&
+                capturedAt == captureAt && snapshot.rides === recentRides && snapshot.scan.window.bounds == recentWindow &&
+                RideSelection.isFresh(captureAt, now, selectionInvalidatedAt)
+        if (!isCurrent(android.os.SystemClock.elapsedRealtime())) return
+        val prefs = getSharedPreferences("region_filter", MODE_PRIVATE)
+        fun geometryMatches() = prefs.getBoolean("enabled", false) &&
+            prefs.getString("latitude", null)?.toDoubleOrNull() == session.geometry.center.latitude &&
+            prefs.getString("longitude", null)?.toDoubleOrNull() == session.geometry.center.longitude &&
+            prefs.getString("radius_km", null)?.toDoubleOrNull() == session.geometry.radiusKm
+        if (!geometryMatches() || findRegionWindow() != snapshot.scan.window) return
+        observeRegionProgress(snapshot)
+        if (awaitingRegionProgress()) return
+        val rows = regionRows(snapshot)
+        val identities = snapshot.rides.map { RideSelection.Identity(it.pickupAddress, it.dropoffAddress, it.price) }
+        val candidates = evidence.groupBy { regionKey(it.identity) }
+        val settings = com.uberanalyzer.settings.SettingsManager(this)
+        val window = snapshot.scan.window.bounds
+        for ((ride, key, position) in rows) {
+            val proof = candidates[key]?.singleOrNull() ?: continue
+            val (index, y) = position
+            if (index !in 0..2 || !RegionDismissPolicy.canDismiss(session.geometry, proof.pickup, proof.dropoff)) continue
+            val matched = RideSelection.findUnique(proof.identity, identities) ?: continue
+            if (snapshot.rides.getOrNull(matched) !== ride ||
+                snapshot.rides.singleOrNull { it.regionOriginalRowIndex == index } !== ride ||
+                snapshot.rides.singleOrNull { it.screenRowY == y } !== ride) continue
+            val now = android.os.SystemClock.elapsedRealtime()
+            val target = SwipeTarget.plan(
+                SwipeTarget.Window(window.left, window.top, window.right, window.bottom), y, captureAt, now
+            ) ?: continue
+            if (!geometryMatches() || findRegionWindow() != snapshot.scan.window ||
+                !isCurrent(android.os.SystemClock.elapsedRealtime())) return
+            if (!RegionDismissPolicy.allowedByRate(settings.getProtectHighProfitEnabled(),
+                    ride.explicitRatePerKm, ride.corroboratingRatePerKm, settings.getProtectHighProfitRate().toDouble())) continue
+            // Consume the attempt before dispatch, even if Android cancels or rejects it.
+            val attempts = RegionDismissPolicy.AttemptLedger<RegionKey>()
+            val fareHeight = (ride.screenPriceBottom ?: y) - (ride.screenPriceTop ?: y)
+            attempts.recordAttempt(key, y, (fareHeight / 2).coerceIn(6, 24), captureAt)
+            regionHold = RegionHold(session, snapshot.scan.window, attempts)
+            dispatchHideGesture(index, target, logGesture = false)
+            return
+        }
+    }
+
     /**
      * Executes a left-to-right swipe gesture on a specific item (index 0, 1, or 2) in the inDrive list to hide/dismiss the trip
      */
     @Synchronized
     fun performSwipeHideItem(itemIndex: Int = 0, automatic: Boolean = false, addressFilter: Boolean = false): Boolean {
+        // While Region cannot confirm the previous row left, don't let another
+        // automatic filter swipe a second row in the same uncertain list.
+        if (automatic && awaitingRegionProgress()) return false
         if (automatic && recentRides.size <= 1 && !addressFilter) return false
         if (destroyed || pendingSelection != null || itemIndex < 0 || (automatic && itemIndex > 2) || gesturePending || android.os.SystemClock.elapsedRealtime() < nextScanAfter) return false
         val settings = com.uberanalyzer.settings.SettingsManager(this)
@@ -640,6 +788,10 @@ class UberAccessibilityService : AccessibilityService() {
             ride?.screenRowY, capturedAt, android.os.SystemClock.elapsedRealtime()
         ) ?: return false
         if (automatic && !addressFilter && !settings.getAutoHideEnabled()) return false
+        return dispatchHideGesture(itemIndex, target)
+    }
+
+    private fun dispatchHideGesture(itemIndex: Int, target: SwipeTarget.Gesture, logGesture: Boolean = true): Boolean {
         gesturePending = true
         return try {
             val startX = target.startX
@@ -658,19 +810,19 @@ class UberAccessibilityService : AccessibilityService() {
                 override fun onCompleted(gestureDescription: android.accessibilityservice.GestureDescription?) {
                     super.onCompleted(gestureDescription)
                     finishHideGesture()
-                    sendDebugLog("🖐️ Gesto de deslizar (item ${itemIndex + 1}) executado no inDrive!")
+                    if (logGesture) sendDebugLog("🖐️ Gesto de deslizar (item ${itemIndex + 1}) executado no inDrive!")
                 }
 
                 override fun onCancelled(gestureDescription: android.accessibilityservice.GestureDescription?) {
                     super.onCancelled(gestureDescription)
                     finishHideGesture()
-                    sendDebugLog("⚠️ Gesto de deslizar cancelado pelo sistema Android (verifique se em modo split-screen).")
+                    if (logGesture) sendDebugLog("⚠️ Gesto de deslizar cancelado pelo sistema Android (verifique se em modo split-screen).")
                 }
             }, null)
 
             if (!success) finishHideGesture()
 
-            sendDebugLog("👆 Disparando toque/deslize físico na tela para item ${itemIndex + 1} (X: ${startX.toInt()}➔${endX.toInt()}, Y: ${targetY.toInt()})...")
+            if (logGesture) sendDebugLog("👆 Disparando toque/deslize físico na tela para item ${itemIndex + 1} (X: ${startX.toInt()}➔${endX.toInt()}, Y: ${targetY.toInt()})...")
             success
         } catch (e: Exception) {
             finishHideGesture()
@@ -679,12 +831,14 @@ class UberAccessibilityService : AccessibilityService() {
         }
     }
 
+    @Synchronized
     private fun finishHideGesture() {
         // Wait for list animation, then capture the new order before another gesture.
         nextScanAfter = android.os.SystemClock.elapsedRealtime() + 1200L
         gesturePending = false
         recentRides = emptyList()
         recentWindow = null
+        regionCapture = null
         scanHandler.postDelayed({ if (!destroyed) requestImmediateInDriverScan() }, 1300L)
     }
     @Synchronized
@@ -694,6 +848,9 @@ class UberAccessibilityService : AccessibilityService() {
         lastScanTime = now
         isTaskPending = true
         scanStartedAt = android.os.SystemClock.elapsedRealtime()
+        regionScan = RegionDismissSession.active?.let { active ->
+            findRegionWindow()?.let { RegionScan(scanStartedAt, regionScreenRevision, active, it) }
+        }
         executor.execute {
             try {
                 performInDriverScan()
@@ -725,6 +882,9 @@ class UberAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         destroyed = true
+        regionCapture = null
+        regionScan = null
+        regionHold = null
         com.uberanalyzer.overlay.RideBorderOverlay.clear()
         pendingSelection = null
         scanHandler.removeCallbacksAndMessages(null)

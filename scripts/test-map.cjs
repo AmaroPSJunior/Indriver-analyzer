@@ -6,7 +6,8 @@ const root = path.join(__dirname, '..');
 const source = fs.readFileSync(path.join(root, 'app/src/main/java/com/uberanalyzer/MainActivity.kt'), 'utf8');
 const providers = fs.readFileSync(path.join(root, 'app/src/main/assets/map-providers.js'), 'utf8');
 const html = source.split('val mapHtml = """')[1].split('""".trimIndent()')[0];
-const js = html.match(/<script>([\s\S]*?)<\/script>/)[1].replace('${mapProvidersJs}', providers);
+const geometry = fs.readFileSync(path.join(root, 'app/src/main/assets/region-geometry.js'), 'utf8');
+const js = html.match(/<script>([\s\S]*?)<\/script>/)[1].replace('${mapProvidersJs}', providers).replace('${regionGeometryJs}', geometry);
 const compiled = new vm.Script(js); // Catch syntax errors in the actual Kotlin raw-string payload.
 let ready = 0;
 const layers = new Set();
@@ -15,6 +16,7 @@ const mapEvents = {};
 const inputEvents = {};
 const mapContainer = {style: {}, addEventListener(type, handler) { inputEvents[type] = handler; }};
 const pins = [];
+const proofResults = [];
 const regionPreviews = [];
 const regionBounds = {type:'region'};
 const fits = [];
@@ -22,7 +24,7 @@ const windowEvents = {};
 let invalidations = 0;
 const addressRequests = new Map();
 const map = {setView() { return this; }, removeLayer(layer) { layers.delete(layer); }, invalidateSize() { invalidations++; }, flyTo() {},
-    fitBounds(bounds, options) { fits.push({bounds,options}); }, getContainer() { return mapContainer; }, on(type, handler) { mapEvents[type] = handler; }};
+    distance() { return 0; }, fitBounds(bounds, options) { fits.push({bounds,options}); }, getContainer() { return mapContainer; }, on(type, handler) { mapEvents[type] = handler; }};
 const created = [];
 const overlays = [];
 const selections = [];
@@ -39,6 +41,7 @@ const context = {
     console, setTimeout(fn, ms) { if (ms === 120) wheelTimers.push(fn); return 0; }, clearTimeout() {}, Promise,
     document: {head: {appendChild() {}}, createElement() { return {}; }, getElementById() { return status; }},
     AndroidBridge: {onMapReady() { ready++; }, openRide(payload) { selections.push(JSON.parse(payload)); },
+        onRegionGeometryVerdicts(token, ids) { proofResults.push([token, JSON.parse(ids)]); },
         onRegionPreview(...args) { regionPreviews.push(args); },
         proposeDirectionPin(lat, lng) { pins.push([lat, lng]); }},
     fetch(url) {
@@ -255,4 +258,44 @@ async function regionTests() {
     mapEvents.zoomend();
     assert.equal(fits.length, previousFits + 3, 'a deferred resize must not override a manual pinch');
 }
-selectionTests().then(viewportTests).then(regionTests).catch(error => { console.error(error); process.exitCode = 1; });
+function strictGeometryTests() {
+    new vm.Script(geometry).runInContext(context);
+    const center = [0,0];
+    assert(context.regionGeometryInside(center, 2000, [[0,0],[0.01,0.01]]));
+    assert(!context.regionGeometryInside(center, 2000, [[0,0],[0.02,0],[0.01,0.01]]));
+    assert(!context.regionGeometryInside(center, 2000, [[0,0],[NaN,0]]));
+    assert(!context.regionGeometryInside(center, 2000, [[0,0]]));
+    assert(!context.regionGeometryInside([0,0], 13000000, [[0,95],[0,-95]]), 'segment crosses the excluded antipode although vertices fit');
+}
+async function strictBatchTests() {
+    const row={regionId:3,pickup:'Rua Ametista 1',dropoff:'Rua Marfim 1',price:13,pLat:0.001,pLng:0.001,dLat:0.002,dLng:0.001};
+    const flush=()=>new Promise(resolve=>setImmediate(resolve));
+    const response=(coords)=>({json:async()=>({routes:[{geometry:{coordinates:coords}}]})});
+    const clean=JSON.stringify([row]);
+    context.updateMultiRouteMap('[]');
+    const before=overlays.length;
+    delayRoute=[];
+    context.verifyRegionGeometry('old',[0,0],2000,clean);
+    context.verifyRegionGeometry('next',[0,0],3000,clean);
+    assert.equal(delayRoute.length,1, 'one shared OSRM request even when the region changes');
+    assert.equal(overlays.length,before,'no pins or tracks while geometry is unverified');
+    delayRoute[0](response([[.001,.001],[.001,.002]]));
+    await flush();
+    assert.deepEqual(proofResults,[['next',[3]]]);
+    assert.equal(overlays.length,before,'wait for native batch commit before exposing the offer');
+    context.commitRegionGeometry('old',[3]);
+    assert.equal(overlays.length,before);
+    context.commitRegionGeometry('next',[3]);
+    assert.equal(overlays.length,before+3);
+    assert.equal(delayRoute.length,1,'approved line uses already fetched geometry');
+    context.updateMultiRouteMap('[]');
+    const newer=JSON.stringify([{...row,dLat:.003}]);
+    context.verifyRegionGeometry('outside',[0,0],2000,newer);
+    delayRoute[1](response([[.001,.001],[.03,.03],[.001,.003]]));
+    await flush();
+    assert.deepEqual(proofResults.at(-1),['outside',[]]);
+    context.commitRegionGeometry('outside',[3]);
+    assert.equal(overlays.length,before+3,'native IDs cannot expose a geometry the batch rejected');
+    delayRoute=null;
+}
+selectionTests().then(viewportTests).then(regionTests).then(strictGeometryTests).then(strictBatchTests).catch(error => { console.error(error); process.exitCode = 1; });

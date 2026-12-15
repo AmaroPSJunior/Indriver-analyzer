@@ -3,6 +3,7 @@ package com.uberanalyzer.parser
 import com.uberanalyzer.model.InDriverRide
 import com.uberanalyzer.model.RideCategory
 import com.uberanalyzer.model.RideData
+import com.uberanalyzer.service.RideSelection
 import java.util.Locale
 
 object RideParser {
@@ -105,7 +106,7 @@ object RideParser {
         val rides = mutableListOf<InDriverRide>()
         var index = 1
 
-        for (cluster in cardClusters) {
+        for ((originalRow, cluster) in cardClusters.withIndex()) {
             val clusterTexts = cluster.map { it.text.trim() }.filter { it.isNotBlank() }
             val fullBlockText = clusterTexts.joinToString(" | ")
 
@@ -139,8 +140,9 @@ object RideParser {
             val price = extractRidePrices(fullBlockText).firstOrNull() ?: continue
 
             // GREEN REGION: Rate per Km badge (R$ X,X/km)
-            val perKmMatch = perKmPriceRegex.find(fullBlockText)
-            val explicitPerKm = perKmMatch?.groupValues?.get(1)?.replace(",", ".")?.toDoubleOrNull()
+            val perKmMatches = perKmPriceRegex.findAll(fullBlockText).toList()
+            val explicitPerKm = perKmMatches.firstOrNull()?.groupValues?.get(1)?.replace(",", ".")?.toDoubleOrNull()
+            val uniqueExplicitPerKm = explicitPerKm?.takeIf { perKmMatches.size == 1 && it.isFinite() && it > 0.0 }
 
             // PURPLE REGION: Payment Method
             val paymentMethod = when {
@@ -239,18 +241,33 @@ object RideParser {
                     screenPriceTop = priceBox?.top,
                     screenPriceRight = priceBox?.right,
                     screenPriceBottom = priceBox?.bottom,
-                    rawText = fullBlockText
+                    rawText = fullBlockText,
+                    regionOriginalRowIndex = originalRow,
+                    explicitRatePerKm = uniqueExplicitPerKm,
+                    corroboratingRatePerKm = (price / totalKm).takeIf {
+                        parsedDistances.size == 2 && parsedDistances.all { km -> km.isFinite() && km > 0.0 } &&
+                            it.isFinite() && it > 0.0
+                    }
                 )
             )
             index++
         }
 
-        // Deduplicate and limit to up to 10
+        // Region dismissal retains evidence before display deduplication/reindexing.
+        fun regionIdentity(ride: InDriverRide) = Triple(
+            RideSelection.normalize(ride.pickupAddress),
+            RideSelection.normalize(ride.dropoffAddress),
+            kotlin.math.round(ride.price * 100).toLong()
+        )
+        val identityCounts = rides.groupingBy(::regionIdentity).eachCount()
         val uniqueRides = rides.distinctBy(::rideFingerprint)
+        val complete = rides.size == cardClusters.size && uniqueRides.size == rides.size && rides.size <= 10
 
         return uniqueRides.take(10).mapIndexed { i, ride ->
             val num = i + 1
-            ride.copy(id = "IND-${System.currentTimeMillis() % 100000}-$num", screenListIndex = i)
+            ride.copy(id = "IND-${System.currentTimeMillis() % 100000}-$num", screenListIndex = i,
+                regionIdentityUnique = identityCounts[regionIdentity(ride)] == 1,
+                regionCaptureComplete = complete)
         }
     }
 

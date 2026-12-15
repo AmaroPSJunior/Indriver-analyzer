@@ -32,7 +32,13 @@ data class InDriverRide(
     val screenPriceLeft: Int? = null,
     val screenPriceTop: Int? = null,
     val screenPriceRight: Int? = null,
-    val screenPriceBottom: Int? = null
+    val screenPriceBottom: Int? = null,
+    // For local gesture protection only; never serialized or used for UI pricing.
+    val explicitRatePerKm: Double? = null,
+    val corroboratingRatePerKm: Double? = null,
+    val regionOriginalRowIndex: Int? = null,
+    val regionIdentityUnique: Boolean = false,
+    val regionCaptureComplete: Boolean = false
 ) {
     fun toJsonObject(): JSONObject {
         val json = JSONObject()
