@@ -1,0 +1,37 @@
+name: QA isolated PR 50
+on:
+  push:
+    branches: [qa/regiao-webview-pr50]
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f3437bc5d698bd9239007da092956b949cf489f9
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: temurin
+      - name: Verify exact source tree and map regressions
+        run: |
+          test "$(git rev-parse HEAD)" = "f3437bc5d698bd9239007da092956b949cf489f9"
+          git status --porcelain
+          node scripts/test-map.cjs
+          node scripts/test-startup-split.cjs
+      - name: Compile Android and run local unit tests
+        run: bash gradlew --no-daemon :app:compileDebugSources :app:testDebugUnitTest
+      - name: Summarize Android unit tests
+        run: |
+          python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+          files = glob.glob('app/build/test-results/testDebugUnitTest/TEST-*.xml')
+          assert files, 'no Android JVM unit test reports'
+          reports = [ET.parse(f).getroot() for f in files]
+          for key in ('tests','failures','errors','skipped'):
+              print(key, sum(int(x.attrib.get(key, '0')) for x in reports))
+          PY
