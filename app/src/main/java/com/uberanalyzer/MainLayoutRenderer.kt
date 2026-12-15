@@ -42,6 +42,8 @@ data class MainUiControls(
     val title: TextView,
     val autoHide: View,
     val addressFilter: View,
+    val regionFilter: View,
+    val regionEditBar: View,
     val layoutButton: View,
     val settingsButton: View,
     val permissionButton: View,
@@ -89,7 +91,9 @@ private object AuroraLayoutRenderer : MainLayoutRenderer {
         val filterRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         filterRow.addView(controls.autoHide, LinearLayout.LayoutParams(0, dp(context, 50), 1f))
         filterRow.addView(controls.addressFilter, LinearLayout.LayoutParams(0, dp(context, 50), 1.2f))
+        filterRow.addView(controls.regionFilter, LinearLayout.LayoutParams(0, dp(context, 50), 1f))
         topStack.addView(filterRow)
+        topStack.addView(controls.regionEditBar)
         if (controls.permissionButton.visibility == View.VISIBLE) topStack.addView(controls.permissionButton, LinearLayout.LayoutParams(-1, dp(context, 44)))
         root.addView(topStack, FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply { setMargins(dp(context, 10), dp(context, 9), dp(context, 10), 0) })
 
@@ -157,7 +161,9 @@ private object CockpitLayoutRenderer : MainLayoutRenderer {
         val controlsRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(context, 12), 0, dp(context, 12), 0) }
         controlsRow.addView(controls.autoHide, LinearLayout.LayoutParams(0, dp(context, 54), 1f))
         controlsRow.addView(controls.addressFilter, LinearLayout.LayoutParams(0, dp(context, 54), 1.2f))
+        controlsRow.addView(controls.regionFilter, LinearLayout.LayoutParams(0, dp(context, 54), 1f))
         root.addView(controlsRow)
+        root.addView(controls.regionEditBar)
         if (controls.permissionButton.visibility == View.VISIBLE) root.addView(controls.permissionButton, LinearLayout.LayoutParams(-1, dp(context, 46)).apply { setMargins(dp(context, 12), 0, dp(context, 12), dp(context, 5)) })
 
         val routeTray = opportunityTray(context, p, state, controls, callbacks, vertical = true, title = "FILA CAPTURADA · ORDEM ATUAL")
@@ -200,7 +206,9 @@ private object FlowLayoutRenderer : MainLayoutRenderer {
         filters.addView(controls.autoHide, LinearLayout.LayoutParams(0, dp(context, 48), 1f))
         filters.addView(controls.addressFilter, LinearLayout.LayoutParams(0, dp(context, 48), 1.25f))
         if (controls.permissionButton.visibility == View.VISIBLE) filters.addView(controls.permissionButton, LinearLayout.LayoutParams(0, dp(context, 48), 1f))
+        filters.addView(controls.regionFilter, LinearLayout.LayoutParams(0, dp(context, 48), 1f))
         root.addView(filters)
+        root.addView(controls.regionEditBar)
 
         val summary = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL; background = UiDesign.rounded(context, p.surface, 12, p.outline)
