@@ -56,6 +56,7 @@ class AppUpdateActivity : ThemedActivity() {
     private val greenFill get() = if (dark) Color.rgb(151, 222, 174) else Color.rgb(27, 88, 52)
     private val greenTrack get() = if (dark) Color.rgb(46, 87, 64) else Color.rgb(211, 232, 217)
     private var candidate: AppRelease? = null
+    private var installedLabel = ""
     private lateinit var heading: TextView
     private lateinit var installedVersion: TextView
     private lateinit var availableVersion: TextView
@@ -132,7 +133,10 @@ class AppUpdateActivity : ThemedActivity() {
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         card.addView(glyph, LinearLayout.LayoutParams(dp(62), dp(62)))
-        heading = label("", 24f, palette.text, true).apply { gravity = Gravity.CENTER }
+        heading = label("", 24f, palette.text, true).apply {
+            gravity = Gravity.CENTER
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
         markHeading(heading)
         card.addView(heading, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
 
@@ -230,7 +234,13 @@ class AppUpdateActivity : ThemedActivity() {
             isFillViewport = true
             addView(root)
         })
+        refreshInstalledLabel()
         show(Phase.CHECKING, "Consultando o repositório oficial.")
+    }
+
+    private fun refreshInstalledLabel() {
+        val info = packageManager.getPackageInfo(packageName, 0)
+        installedLabel = versionLabel(info.versionName ?: code(info).toString())
     }
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
@@ -262,6 +272,7 @@ class AppUpdateActivity : ThemedActivity() {
 
     override fun onResume() {
         super.onResume()
+        refreshInstalledLabel()
         resumed = true
         when {
             waitingPermission -> {
@@ -308,7 +319,7 @@ class AppUpdateActivity : ThemedActivity() {
         label: String? = null,
         percent: Int? = null
     ) {
-        heading.text = when (phase) {
+        val title = when (phase) {
             Phase.CHECKING -> "Verificando atualizações"
             Phase.CURRENT -> "Você está em dia"
             Phase.AVAILABLE -> "Atualização disponível"
@@ -321,15 +332,17 @@ class AppUpdateActivity : ThemedActivity() {
             Phase.ERROR -> "Não foi possível atualizar"
             Phase.CANCELLED -> "Download cancelado"
         }
-        val installed = packageManager.getPackageInfo(packageName, 0).versionName ?: installedCode().toString()
-        installedVersion.text = versionLabel(installed)
+        if (heading.text.toString() != title) heading.text = title
+        if (installedVersion.text.toString() != installedLabel) installedVersion.text = installedLabel
         val tag = candidate?.tag ?: prefs.getString("tag", null).takeIf { downloadId != -1L }
         val size = candidate?.size ?: prefs.getLong("size", -1L)
         newVersionColumn.visibility = if (tag.isNullOrBlank()) View.GONE else View.VISIBLE
         versionDivider.visibility = newVersionColumn.visibility
-        availableVersion.text = tag?.let(::versionLabel).orEmpty()
+        val available = tag?.let(::versionLabel).orEmpty()
+        if (availableVersion.text.toString() != available) availableVersion.text = available
         sizeLabel.visibility = if (!tag.isNullOrBlank() && size > 0) View.VISIBLE else View.GONE
-        sizeLabel.text = if (size > 0) android.text.format.Formatter.formatShortFileSize(this, size) else ""
+        val downloadSize = if (size > 0) android.text.format.Formatter.formatShortFileSize(this, size) else ""
+        if (sizeLabel.text.toString() != downloadSize) sizeLabel.text = downloadSize
         val detail = if (phase == Phase.AVAILABLE) "Seus dados são mantidos." else message
         status.visibility = if (detail.isBlank()) View.GONE else View.VISIBLE
         if (status.text.toString() != detail) status.text = detail
@@ -338,7 +351,11 @@ class AppUpdateActivity : ThemedActivity() {
         val indeterminate = percent == null
         if (progress.isIndeterminate != indeterminate) progress.isIndeterminate = indeterminate
         if (percent != null) progress.progress = percent
-        percentLabel.text = percent?.let { "$it%" }.orEmpty()
+        val percentText = percent?.let { "$it%" }.orEmpty()
+        if (percentLabel.text.toString() != percentText) {
+            percentLabel.text = percentText
+            percentLabel.contentDescription = percent?.let { "Progresso do download: $it por cento" }
+        }
         percentLabel.visibility = if (percent != null) View.VISIBLE else View.GONE
         val primary = label ?: when (phase) {
             Phase.AVAILABLE -> "Baixar atualização"
