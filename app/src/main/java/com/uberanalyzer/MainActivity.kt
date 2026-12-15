@@ -1466,11 +1466,13 @@ class MainActivity : ThemedActivity() {
     }
 
     private fun showLocatedDriver(location: Location) {
+        val fine = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (!fine && checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) return
         val gps = location.provider == LocationManager.GPS_PROVIDER
         if (!gps && location.provider != LocationManager.NETWORK_PROVIDER) return
         val accuracy = location.accuracy.toDouble().takeIf { location.hasAccuracy() }
         val fix = RegionUiSafety.recordMarker(location.latitude, location.longitude, location.time,
-            accuracy, gps, androidx.core.location.LocationCompat.isMock(location)) ?: return
+            accuracy, gps, androidx.core.location.LocationCompat.isMock(location), fine) ?: return
         if (gps && !fix.approximate && location.elapsedRealtimeNanos in 1L..android.os.SystemClock.elapsedRealtimeNanos() &&
             location.elapsedRealtimeNanos >= (lastRegionGps?.elapsedRealtimeNanos ?: 0L)) {
             lastRegionGps = Location(location)
@@ -1483,7 +1485,7 @@ class MainActivity : ThemedActivity() {
         // One private point, no route history; application backup is disabled.
         val previous = RegionUiSafety.decodeLastMarker(regionMarkerHistory.getString("last_fix", null))
         if (previous == null || (fix.timeMs >= previous.timeMs &&
-                (fix.point != previous.point || fix.gps != previous.gps || fix.approximate != previous.approximate))) {
+                (fix.point != previous.point || fix.gps != previous.gps || fix.approximate != previous.approximate || fix.requiresFinePermission != previous.requiresFinePermission))) {
             regionMarkerHistory.edit().putString("last_fix", RegionUiSafety.encodeLastMarker(fix)).apply()
         }
     }
@@ -1710,7 +1712,7 @@ class MainActivity : ThemedActivity() {
                     android.os.SystemClock.elapsedRealtime() - fix.elapsedRealtimeNanos / 1_000_000L,
                     fix.accuracy.toDouble().takeIf { fix.hasAccuracy() }
                 )
-        }?.let { RegionUiSafety.recordMarker(it.latitude, it.longitude, it.time, it.accuracy.toDouble(), gps = true, mock = false) }
+        }?.let { RegionUiSafety.recordMarker(it.latitude, it.longitude, it.time, it.accuracy.toDouble(), gps = true, mock = false, finePermission = true) }
         val stored = if (fine || coarse) RegionUiSafety.decodeLastMarker(regionMarkerHistory.getString("last_fix", null)) else null
         return RegionUiSafety.pickRegionCenter(keepCenter, fresh, displayedRegionMarker, stored, fine, coarse)
     }
