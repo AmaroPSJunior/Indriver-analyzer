@@ -139,8 +139,9 @@ object RideParser {
             val price = extractRidePrices(fullBlockText).firstOrNull() ?: continue
 
             // GREEN REGION: Rate per Km badge (R$ X,X/km)
-            val perKmMatch = perKmPriceRegex.find(fullBlockText)
-            val explicitPerKm = perKmMatch?.groupValues?.get(1)?.replace(",", ".")?.toDoubleOrNull()
+            val perKmMatches = perKmPriceRegex.findAll(fullBlockText).toList()
+            val explicitPerKm = perKmMatches.firstOrNull()?.groupValues?.get(1)?.replace(",", ".")?.toDoubleOrNull()
+            val uniqueExplicitPerKm = explicitPerKm?.takeIf { perKmMatches.size == 1 && it.isFinite() && it > 0.0 }
 
             // PURPLE REGION: Payment Method
             val paymentMethod = when {
@@ -239,7 +240,12 @@ object RideParser {
                     screenPriceTop = priceBox?.top,
                     screenPriceRight = priceBox?.right,
                     screenPriceBottom = priceBox?.bottom,
-                    rawText = fullBlockText
+                    rawText = fullBlockText,
+                    explicitRatePerKm = uniqueExplicitPerKm,
+                    corroboratingRatePerKm = (price / totalKm).takeIf {
+                        parsedDistances.size == 2 && parsedDistances.all { km -> km.isFinite() && km > 0.0 } &&
+                            it.isFinite() && it > 0.0
+                    }
                 )
             )
             index++
