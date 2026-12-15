@@ -32,18 +32,22 @@ class RegionDismissPolicyTest {
         assertTrue(RegionDismissPolicy.allowedByRate(false, null, null, 4.0))
     }
 
-    @Test fun holdAfterSuccessOrFailureUntilCompleteFreshListProvesTargetDisappeared() {
+    @Test fun holdAfterSuccessOrFailureUntilCompleteFreshListShowsPhysicalReplacement() {
         val ledger = RegionDismissPolicy.AttemptLedger<String>()
-        assertTrue(ledger.mayAttempt(null, 1000))
-        ledger.recordAttempt("A", 1000)
-        assertFalse(ledger.mayAttempt(listOf("A", "B"), 2000))
-        assertFalse(ledger.mayAttempt(listOf("B", "A"), 3000))
-        assertFalse(ledger.mayAttempt(null, 4000))
-        assertFalse(ledger.mayAttempt(listOf("B"), 1000))
-        assertFalse(ledger.mayAttempt(listOf("B"), 3500))
-        assertTrue(ledger.mayAttempt(listOf("B"), 5000))
-        ledger.recordAttempt("B", 5000)
-        assertFalse(ledger.mayAttempt(listOf("B", "C"), 6000))
-        assertTrue(ledger.mayAttempt(listOf("A", "C"), 7000))
+        fun row(key: String, y: Int) = RegionDismissPolicy.PositionedKey(key, y)
+        ledger.recordAttempt("A", originalY = 120, tolerancePx = 12, nowCaptureAt = 1000)
+        assertTrue(ledger.awaitingProgress)
+        assertFalse(ledger.observeProgress(listOf(row("A",120), row("B",240)), 2000))
+        assertFalse(ledger.observeProgress(listOf(row("B",120), row("A",240)), 3000))
+        assertFalse(ledger.observeProgress(null, 4000))
+        // A's fare was not read, but B and C are still at their old physical positions.
+        assertFalse(ledger.observeProgress(listOf(row("B",240), row("C",360)), 5000))
+        assertFalse(ledger.observeProgress(listOf(row("B",120)), 4500))
+        assertFalse(ledger.observeProgress(listOf(row("B",120)), 1000))
+        assertTrue(ledger.observeProgress(listOf(row("B",122), row("C",250)), 6000))
+        assertFalse(ledger.awaitingProgress)
+        ledger.recordAttempt("C", originalY = 250, tolerancePx = 12, nowCaptureAt = 6000)
+        // Last row vanished but no visible replacement has yet corroborated the change.
+        assertFalse(ledger.observeProgress(listOf(row("B",122)), 7000))
     }
 }
