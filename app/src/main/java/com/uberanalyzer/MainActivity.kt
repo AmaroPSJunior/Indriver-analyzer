@@ -91,6 +91,8 @@ class MainActivity : ThemedActivity() {
     private val regionPreferences by lazy { getSharedPreferences("region_filter", MODE_PRIVATE) }
     private var regionCommitted: RegionSelection? = null
     private var regionProof: Pair<String, (String) -> Unit>? = null
+    private var regionProofSelection: RegionSelection? = null
+    private var regionVisibleProofIds: Set<String> = emptySet()
     private var regionDraft: RegionSelection? = null
     private val regionGestureOwner = Any()
     private var regionGestureVisible = false
@@ -1104,32 +1106,68 @@ class MainActivity : ThemedActivity() {
                     function geometryUrl(r) {
                         return 'https://router.project-osrm.org/route/v1/driving/' + r.pLng + ',' + r.pLat + ';' + r.dLng + ',' + r.dLat + '?overview=full&geometries=geojson';
                     }
+                    function reportRegionProof(batch) {
+                        if (batch !== regionProofBatch || !AndroidBridge.onRegionGeometryVerdicts) return;
+                        var ids = [], pending = false, retry = false;
+                        batch.rows.forEach(function(row) {
+                            var entry = batch.entries.get(row.regionId);
+                            if (entry.coords) ids.push(row.regionId);
+                            if (!entry.done) pending = true;
+                            if (entry.retry) retry = true;
+                        });
+                        AndroidBridge.onRegionGeometryVerdicts(batch.token,JSON.stringify({inside:ids,pending:pending,retry:retry}));
+                    }
                     window.verifyRegionGeometry = function(token, center, radiusMeters, json) {
                         var rows;
                         try { rows = JSON.parse(json); } catch(e) { return; }
-                        var batch = {token:token, rows:rows, verified:new Map()};
+                        var scope = JSON.stringify([center,radiusMeters]);
+                        var batch = regionProofBatch;
+                        if (!batch || batch.scope !== scope) batch = {scope:scope,entries:new Map()};
+                        batch.token = token;
+                        batch.rows = rows;
                         regionProofBatch = batch;
-                        Promise.all(rows.map(function(row) {
-                            return streetGeometry(geometryUrl(row)).then(function(coords) {
-                                if (!regionGeometryInside(center,radiusMeters,coords) ||
-                                    map.distance([row.pLat,row.pLng],coords[0]) > 100 ||
-                                    map.distance([row.dLat,row.dLng],coords[coords.length-1]) > 100 ||
-                                    !regionGeometryInside(center,radiusMeters,[[row.pLat,row.pLng],coords[0]]) ||
-                                    !regionGeometryInside(center,radiusMeters,[coords[coords.length-1],[row.dLat,row.dLng]])) return null;
-                                batch.verified.set(row.regionId,coords);
-                                return row.regionId;
-                            }).catch(function() { return null; });
-                        })).then(function(ids) {
-                            if (batch !== regionProofBatch || !AndroidBridge.onRegionGeometryVerdicts) return;
-                            AndroidBridge.onRegionGeometryVerdicts(token,JSON.stringify(ids.filter(function(id){return id!==null;})));
+                        var wanted = new Set(rows.map(function(row) { return row.regionId; }));
+                        batch.entries.forEach(function(entry,id) { if (!wanted.has(id)) batch.entries.delete(id); });
+                        rows.forEach(function(row) {
+                            var id = row.regionId;
+                            var previous = batch.entries.get(id);
+                            if (previous && (!previous.retry || Date.now() < previous.retryAt)) return;
+                            var entry = {done:false,coords:null,retry:false,retryAt:0};
+                            batch.entries.set(id,entry);
+                            streetGeometry(geometryUrl(row)).then(function(coords) {
+                                if (batch !== regionProofBatch || batch.entries.get(id) !== entry) return;
+                                entry.retry = !coords || !coords.length;
+                                entry.retryAt = Date.now() + 20000;
+                                entry.done = true;
+                                if (regionGeometryInside(center,radiusMeters,coords) &&
+                                    map.distance([row.pLat,row.pLng],coords[0]) <= 100 &&
+                                    map.distance([row.dLat,row.dLng],coords[coords.length-1]) <= 100 &&
+                                    regionGeometryInside(center,radiusMeters,[[row.pLat,row.pLng],coords[0]]) &&
+                                    regionGeometryInside(center,radiusMeters,[coords[coords.length-1],[row.dLat,row.dLng]])) entry.coords = coords;
+                                reportRegionProof(batch);
+                            }).catch(function() {
+                                if (batch !== regionProofBatch || batch.entries.get(id) !== entry) return;
+                                entry.done = entry.retry = true;
+                                entry.retryAt = Date.now() + 20000;
+                                reportRegionProof(batch);
+                            });
                         });
+                        reportRegionProof(batch);
                     };
                     window.commitRegionGeometry = function(token, ids) {
                         var batch = regionProofBatch;
                         if (!batch || batch.token !== token) return;
-                        var accepted = new Set(ids);
-                        var rows = batch.rows.filter(function(r) { return accepted.has(r.regionId) && batch.verified.has(r.regionId); });
-                        updateMultiRouteMap(JSON.stringify(rows),batch.verified);
+                        var accepted = new Set(ids), verified = new Map();
+                        var rows = batch.rows.filter(function(r) {
+                            var entry = batch.entries.get(r.regionId);
+                            if (!accepted.has(r.regionId) || !entry || !entry.coords) return false;
+                            verified.set(r.regionId,entry.coords);
+                            return true;
+                        });
+                        var visibleKey = JSON.stringify(rows.map(function(r){return r.regionId;}));
+                        if (visibleKey === batch.renderedKey) return;
+                        batch.renderedKey = visibleKey;
+                        updateMultiRouteMap(JSON.stringify(rows),verified);
                     };
                     var lastRouteJson = '[]';
                     var needsStreetRetry = false;
@@ -1837,6 +1875,8 @@ class MainActivity : ThemedActivity() {
         titleText.text = getAppVersionName()
         if (region == null) {
             regionProof = null
+            regionProofSelection = null
+            regionVisibleProofIds = emptySet()
             currentActiveRoutes = limited.toMutableList()
             unverifiedRegionRoutes = emptySet()
             renderCardsUi(limited)
@@ -1859,8 +1899,12 @@ class MainActivity : ThemedActivity() {
         val dropoffs = arrayOfNulls<MapPoint>(inputs.size)
         var regionCandidateSignature: String? = null
         var regionPendingGeocodes = 0
+        var regionHasPendingGeometry = false
         var regionEverAnnounced = false
+        var displayedRegionStatus: Pair<List<RouteData>, Boolean>? = null
         fun renderRegionCards(confirmed: List<RouteData>, waiting: Boolean) {
+            if (displayedRegionStatus == (confirmed to waiting)) return
+            displayedRegionStatus = confirmed to waiting
             currentActiveRoutes = confirmed.toMutableList()
             unverifiedRegionRoutes = emptySet()
             renderCardsUi(confirmed, notifyProfit = confirmed.isNotEmpty() && !regionEverAnnounced)
@@ -1885,7 +1929,9 @@ class MainActivity : ThemedActivity() {
                     put("pickup", item.pickup)
                     put("dropoff", item.dropoff)
                     put("price", item.price)
-                    if (region != null) put("regionId", index)
+                    if (region != null) put("regionId", JSONArray().put(item.pickup).put(item.dropoff).put(item.price)
+                        .put(pickup?.lat).put(pickup?.lng).put(dropoff?.lat).put(dropoff?.lng).toString())
+                    if (region != null) put("sourceIndex", index)
                     put("pLat", pickup?.lat ?: 0.0)
                     put("pLng", pickup?.lng ?: 0.0)
                     put("dLat", dropoff?.lat ?: 0.0)
@@ -1901,27 +1947,36 @@ class MainActivity : ThemedActivity() {
                 return
             }
             val signature = payload.toString()
+            val rows = (0 until payload.length()).map(payload::getJSONObject)
+            // Exact identity and endpoints, in latest capture order; never interpret a proved index as another offer.
+            val candidates = rows.associate { it.getString("regionId") to it.getInt("sourceIndex") }
             if (signature == regionCandidateSignature) {
-                if (regionProof == null && currentActiveRoutes.isEmpty()) renderRegionCards(emptyList(), regionPendingGeocodes > 0)
+                if (currentActiveRoutes.isEmpty()) renderRegionCards(emptyList(), regionHasPendingGeometry || regionPendingGeocodes > 0)
                 return
             }
             regionCandidateSignature = signature
-            regionProof = null
-            pushMapRoutes(JSONArray())
-            renderRegionCards(emptyList(), payload.length() > 0 || regionPendingGeocodes > 0)
-            if (payload.length() == 0) return
+            if (regionProofSelection != region) {
+                regionProofSelection = region
+                regionVisibleProofIds = emptySet()
+                pushMapRoutes(JSONArray())
+            }
+            regionVisibleProofIds = regionVisibleProofIds.intersect(candidates.keys)
+            val retained = candidates.entries.filter { it.key in regionVisibleProofIds }.map { limited[it.value] }
+            renderRegionCards(retained, candidates.size > retained.size || regionPendingGeocodes > 0)
             val token = java.util.UUID.randomUUID().toString()
-            val candidates = (0 until payload.length()).map { payload.getJSONObject(it).getInt("regionId") }.toSet()
             regionProof = token to proof@{ raw ->
                 if (regionCommitted != region || routeRenderGeneration != generation) return@proof
-                val ids = runCatching {
-                    val json = JSONArray(raw)
-                    (0 until json.length()).map { json.getInt(it) }.distinct().filter { it in candidates }.sorted()
-                }.getOrElse { emptyList() }
-                regionProof = null
-                if (ids.size < candidates.size) nextMapRetryAt = minOf(nextMapRetryAt, android.os.SystemClock.elapsedRealtime() + 20_000L)
-                renderRegionCards(ids.map { limited[it] }, regionPendingGeocodes > 0)
-                webView.evaluateJavascript("window.commitRegionGeometry(${JSONObject.quote(token)}, ${JSONArray(ids)})", null)
+                val json = runCatching { JSONObject(raw) }.getOrNull() ?: return@proof
+                val inside = json.optJSONArray("inside") ?: return@proof
+                val ids = (0 until inside.length()).map { inside.optString(it) }.filter { it in candidates }.toSet()
+                regionVisibleProofIds = ids
+                if (json.optBoolean("retry")) {
+                    nextMapRetryAt = minOf(nextMapRetryAt, android.os.SystemClock.elapsedRealtime() + 20_000L)
+                }
+                regionHasPendingGeometry = json.optBoolean("pending")
+                renderRegionCards(candidates.entries.filter { it.key in ids }.map { limited[it.value] },
+                    regionHasPendingGeometry || regionPendingGeocodes > 0)
+                webView.evaluateJavascript("window.commitRegionGeometry(${JSONObject.quote(token)}, ${JSONArray(ids.toList())})", null)
             }
             val center = JSONArray().put(region.center.latitude).put(region.center.longitude)
             val radiusMeters = region.radiusKm.coerceAtMost(21_000.0) * 1000
@@ -1965,6 +2020,8 @@ class MainActivity : ThemedActivity() {
 
     private fun renderNoActiveRoutesState(showingAddressFilterResults: Boolean) {
         regionProof = null
+        regionProofSelection = null
+        regionVisibleProofIds = emptySet()
         currentActiveRoutes = mutableListOf()
         unverifiedRegionRoutes = emptySet()
         routesCardsContainer.removeAllViews()
