@@ -37,6 +37,12 @@ import java.util.concurrent.Executors
 
 /** DownloadManager owns the download; this screen resumes it after recreation or reopening. */
 class AppUpdateActivity : ThemedActivity() {
+    companion object {
+        fun open(from: android.app.Activity) {
+            (from.application as? AnalyzerApplication)?.suppressForegroundOffer()
+            from.startActivity(Intent(from, AppUpdateActivity::class.java))
+        }
+    }
     private val handler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
     private val prefs by lazy { getSharedPreferences("app_update", MODE_PRIVATE) }
@@ -81,6 +87,7 @@ class AppUpdateActivity : ThemedActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        candidate = (application as? AnalyzerApplication)?.consumeForegroundOffer()
         UiDesign.applyWindow(this)
         waitingPermission = savedInstanceState?.getBoolean("permission") ?: false
         installerOpened = savedInstanceState?.getBoolean("installer") ?: false

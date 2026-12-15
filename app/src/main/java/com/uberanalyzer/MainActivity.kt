@@ -2708,7 +2708,7 @@ class MainActivity : ThemedActivity() {
         dialogView.addView(Button(this).apply {
             text = "⬇️ Atualizar aplicativo"
             setOnClickListener {
-                startActivity(Intent(this@MainActivity, AppUpdateActivity::class.java))
+                AppUpdateActivity.open(this@MainActivity)
             }
         })
 

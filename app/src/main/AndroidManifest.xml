@@ -28,6 +28,7 @@
     </queries>
 
     <application
+        android:name=".AnalyzerApplication"
         android:allowBackup="false"
         android:icon="@mipmap/analyzer_launcher"
         android:label="inDrive Mapa Rotas"
