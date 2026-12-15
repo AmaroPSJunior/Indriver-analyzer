@@ -26,24 +26,28 @@ internal object RegionDismissPolicy {
             kotlin.math.abs(explicit - corroborating) <= tolerance
     }
 
-    class AttemptLedger<T> {
-        private var blockedKey: T? = null
-        private var captureAt: Long = 0L
-        private var lastObservedAt: Long = 0L
+    data class PositionedKey<T>(val key: T, val y: Int)
 
-        fun mayAttempt(order: List<T>?, nowCaptureAt: Long): Boolean {
-            if (nowCaptureAt <= captureAt || nowCaptureAt < lastObservedAt) return false
+    class AttemptLedger<T> {
+        private data class Attempt<T>(val key: T, val y: Int, val tolerancePx: Int, val capturedAt: Long)
+        private var attempt: Attempt<T>? = null
+        private var lastObservedAt = 0L
+        val awaitingProgress: Boolean get() = attempt != null
+
+        fun observeProgress(rows: List<PositionedKey<T>>?, nowCaptureAt: Long): Boolean {
+            val pending = attempt ?: return true
+            if (nowCaptureAt <= pending.capturedAt || nowCaptureAt < lastObservedAt) return false
             lastObservedAt = nowCaptureAt
-            val previous = blockedKey ?: return true
-            // A partial capture or reorder does not prove the swiped card left.
-            if (order == null || previous in order) return false
-            blockedKey = null
+            if (rows == null || rows.any { it.key == pending.key }) return false
+            // Failing to recognize the card does not move the following row.
+            // Require a different offer to physically occupy the old slot.
+            if (rows.none { kotlin.math.abs(it.y.toLong() - pending.y) <= pending.tolerancePx }) return false
+            attempt = null
             return true
         }
 
-        fun recordAttempt(key: T, nowCaptureAt: Long) {
-            blockedKey = key
-            captureAt = nowCaptureAt
+        fun recordAttempt(key: T, originalY: Int, tolerancePx: Int, nowCaptureAt: Long) {
+            attempt = Attempt(key, originalY, tolerancePx, nowCaptureAt)
         }
     }
 }
