@@ -880,6 +880,7 @@ class MainActivity : ThemedActivity() {
                             if (directionPin) { map.removeLayer(directionPin); directionPin = null; }
                             if (point) directionPin = L.marker(point, {interactive: false, zIndexOffset: 1900}).addTo(map);
                         }
+                        if (!picking) flushRegionFit();
                         fitOverview();
                     };
                     map.on('click', function(event) {

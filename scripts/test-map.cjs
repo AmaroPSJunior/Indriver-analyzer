@@ -208,9 +208,16 @@ async function regionTests() {
     assert.equal(fits.length, first+1, 'one fit after the drag for new visible offers');
     render([ride]);
     assert.equal(fits.length, first+1, 'same offers never fit again');
+    context.setDirectionPin(true, null);
+    render([]);
+    assert.equal(fits.length, first+1,'wait during address-pin picking');
+    context.setDirectionPin(false, null);
+    assert.equal(fits.length, first+2,'ending address selection flushes the queued fit without another list update');
+    render([ride]);
+    assert.equal(fits.length, first+3);
     const sent = selections.length;
     render([{...ride,regionUnverified:true}]);
-    assert.equal(fits.length, first+1,'metadata does not change the visible set');
+    assert.equal(fits.length, first+3,'metadata does not change the visible set');
     const unverified = overlays.filter(o=>o.options?.icon?.html?.includes('Não verificada')).at(-1);
     assert(unverified, 'map labels a plotted unverified offer');
     unverified.events.click();
