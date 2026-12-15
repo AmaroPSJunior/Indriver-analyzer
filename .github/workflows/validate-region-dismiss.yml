@@ -1,0 +1,22 @@
+name: Validate Region dismiss (temporary)
+on:
+  push:
+    branches: [validate/regiao-dispensar-ofertas]
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 55c3da02ff3b88225836c866b622b72e5adbcb9d
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: temurin
+      - run: node scripts/test-map.cjs
+      - run: node scripts/test-region-dismiss.cjs
+      - run: ./gradlew --no-daemon :app:testDebugUnitTest :app:compileDebugSources
