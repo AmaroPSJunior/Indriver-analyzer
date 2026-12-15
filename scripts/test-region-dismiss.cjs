@@ -31,3 +31,15 @@ assert.match(service, /if \(automatic && awaitingRegionProgress\(\)\) return fal
 assert.match(parser, /regionIdentityUnique = identityCounts\[regionIdentity\(ride\)\] == 1/);
 assert.doesNotMatch(model.slice(model.indexOf('fun toJsonObject(')), /explicitRatePerKm|corroboratingRatePerKm|regionOriginalRowIndex|regionIdentityUnique|regionCaptureComplete/);
 console.log('Region dismissal wiring passed: fresh original row, same split window, strict protection and no UI swipe.');
+
+const render = main.slice(main.indexOf('    private fun displayRoutesOnMap('), main.indexOf('    private fun renderNoActiveRoutesState('));
+assert.match(main, /getInt\("dismiss_confirm_revision", 0\) == 1/);
+assert.match(main, /putInt\("dismiss_confirm_revision", 1\)/);
+assert.match(main, /putBoolean\("enabled", false\)\.remove\("dismiss_confirm_revision"\)/);
+assert.ok(render.indexOf('emitRegionEvidence(limited)') < render.indexOf('val payload = JSONArray()'));
+assert.match(render, /RegionMatch\.INSIDE/);
+assert.match(main, /regionCommitted == null && currentActiveRoutes\.isEmpty\(\)/);
+assert.match(main, /Diagnóstico bruto indisponível com o filtro Região ligado/);
+assert.match(main, /regionLastOfferAt = if \(routesList\.isEmpty\(\)\) 0L else/);
+assert.match(main, /displayRoutesOnMap\(emptyList\(\), allowCached = false\)/);
+assert.match(render, /val allowed = regionFresh && limited\.isNotEmpty\(\)/);
