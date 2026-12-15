@@ -166,7 +166,7 @@ class SettingsScreen internal constructor(
         val section = shell(context, p, style)
         val row = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            minHeight = dp(context, 48)
+            minimumHeight = dp(context, 48)
             isClickable = true; isFocusable = true
             contentDescription = "$title. $hint"
             setOnClickListener { action() }
