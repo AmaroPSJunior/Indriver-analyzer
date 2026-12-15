@@ -94,16 +94,6 @@ class MainActivity : ThemedActivity() {
     private lateinit var regionEditLabel: TextView
     private var syncingRegionSwitch = false
     private var unverifiedRegionRoutes: Set<RouteData> = emptySet()
-    private val regionMotionGuard = object : Runnable {
-        override fun run() {
-            if (regionDraft == null || isDestroyed || isFinishing) return
-            if (stationaryRegionFix() == null) {
-                cancelRegionDraft()
-                showStoppedRegionMessage()
-            } else window.decorView.postDelayed(this, 1000)
-        }
-    }
-
     private var userLat: Double? = null
     private var userLng: Double? = null
     private var locationManager: LocationManager? = null
@@ -367,7 +357,6 @@ class MainActivity : ThemedActivity() {
     override fun onDestroy() {
         super.onDestroy()
         window.decorView.removeCallbacks(startupSplitCheck)
-        window.decorView.removeCallbacks(regionMotionGuard)
         routeRenderGeneration++
         mapGeocoder.shutdownNow()
         if (::webView.isInitialized) { webView.removeJavascriptInterface("AndroidBridge"); webView.destroy() }
@@ -491,10 +480,7 @@ class MainActivity : ThemedActivity() {
                 text = "Confirmar"
                 setOnClickListener {
                     val draft = regionDraft ?: return@setOnClickListener
-                    if (stationaryRegionFix() == null) {
-                        cancelRegionDraft()
-                        showStoppedRegionMessage()
-                    } else commitRegion(draft)
+                    commitRegion(draft)
                 }
             })
             visibility = View.GONE
@@ -674,11 +660,6 @@ class MainActivity : ThemedActivity() {
             fun onRegionPreview(latitude: Double, longitude: Double, radiusMeters: Double) {
                 runOnUiThread {
                     if (regionDraft == null || isDestroyed || isFinishing) return@runOnUiThread
-                    if (stationaryRegionFix() == null) {
-                        cancelRegionDraft()
-                        showStoppedRegionMessage()
-                        return@runOnUiThread
-                    }
                     val point = regionPoint(latitude, longitude) ?: return@runOnUiThread
                     val radius = (radiusMeters / 1000.0).takeIf { it.isFinite() && it > 0.0 } ?: return@runOnUiThread
                     regionDraft = RegionSelection(point, radius)
@@ -1301,10 +1282,6 @@ class MainActivity : ThemedActivity() {
                     if (location.provider == LocationManager.GPS_PROVIDER &&
                         location.elapsedRealtimeNanos >= (lastRegionGps?.elapsedRealtimeNanos ?: 0L)) {
                         lastRegionGps = Location(location)
-                        if (regionDraft != null && stationaryRegionFix() == null) {
-                            cancelRegionDraft()
-                            showStoppedRegionMessage()
-                        }
                     }
                     val now = android.os.SystemClock.elapsedRealtime()
                     val wasUsable = DirectionLocation.current(this@MainActivity, now) != null
@@ -1328,7 +1305,9 @@ class MainActivity : ThemedActivity() {
                 locationManager?.requestLocationUpdates(LocationManager.GPS_PROVIDER, 3000L, 0f, locationListener)
                 val lastGps = locationManager?.getLastKnownLocation(LocationManager.GPS_PROVIDER)
                 if (lastGps != null) {
-                    lastRegionGps = Location(lastGps)
+                    if (lastGps.elapsedRealtimeNanos >= (lastRegionGps?.elapsedRealtimeNanos ?: 0L)) {
+                        lastRegionGps = Location(lastGps)
+                    }
                     DirectionLocation.observe(lastGps)
                     userLat = lastGps.latitude
                     userLng = lastGps.longitude
@@ -1564,29 +1543,16 @@ class MainActivity : ThemedActivity() {
         return regionPoint(latitude, longitude)?.let { RegionSelection(it, radius) }
     }
 
-    private fun stationaryRegionFix(): RegionPoint? {
+    private fun currentRegionFix(): RegionPoint? {
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED ||
+            locationManager?.isProviderEnabled(LocationManager.GPS_PROVIDER) != true) return null
         val fix = lastRegionGps ?: return null
-        val now = android.os.SystemClock.elapsedRealtime()
-        if (DirectionLocation.current(this, now) == null ||
-            !RegionUiSafety.canEdit(
-                now - fix.elapsedRealtimeNanos / 1_000_000L,
-                if (fix.hasAccuracy()) fix.accuracy.toDouble() else Double.NaN,
-                if (fix.hasSpeed()) fix.speed.toDouble() else null,
-                if (fix.hasSpeedAccuracy()) fix.speedAccuracyMetersPerSecond.toDouble() else null
-            )
-        ) return null
+        val age = android.os.SystemClock.elapsedRealtime() - fix.elapsedRealtimeNanos / 1_000_000L
+        if (!RegionUiSafety.usableActivationFix(age, fix.accuracy.toDouble().takeIf { fix.hasAccuracy() })) return null
         return regionPoint(fix.latitude, fix.longitude)
     }
 
-    private fun showStoppedRegionMessage() {
-        Toast.makeText(this, "O GPS ainda não confirmou que você está parado. Pare em segurança e tente novamente; a região salva não muda.", Toast.LENGTH_LONG).show()
-    }
-
     private fun showRegionRadiusDialog() {
-        if (stationaryRegionFix() == null) {
-            showStoppedRegionMessage()
-            return
-        }
         val input = android.widget.EditText(this).apply {
             inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
             // Text input accepts both decimal separators across locale-specific keyboards.
@@ -1609,9 +1575,9 @@ class MainActivity : ThemedActivity() {
                     input.error = "Informe um raio positivo."
                     return@setOnClickListener
                 }
-                val center = stationaryRegionFix()
+                val center = currentRegionFix()
                 if (center == null) {
-                    showStoppedRegionMessage()
+                    Toast.makeText(this, "Localização GPS indisponível. Confira a permissão de localização e aguarde uma leitura atual para confirmar.", Toast.LENGTH_LONG).show()
                     return@setOnClickListener
                 }
                 commitRegion(RegionSelection(center, radius))
@@ -1623,20 +1589,13 @@ class MainActivity : ThemedActivity() {
 
     private fun startRegionMapEdit() {
         val current = regionCommitted ?: return
-        if (stationaryRegionFix() == null) {
-            showStoppedRegionMessage()
-            return
-        }
         regionDraft = current
-        window.decorView.removeCallbacks(regionMotionGuard)
-        window.decorView.postDelayed(regionMotionGuard, 1000)
         syncRegionControls()
         updateRegionMap()
     }
 
     private fun cancelRegionDraft() {
         regionDraft = null
-        window.decorView.removeCallbacks(regionMotionGuard)
         syncRegionControls()
         updateRegionMap()
     }
@@ -1644,7 +1603,6 @@ class MainActivity : ThemedActivity() {
     private fun commitRegion(selection: RegionSelection) {
         regionCommitted = selection
         regionDraft = null
-        window.decorView.removeCallbacks(regionMotionGuard)
         regionPreferences.edit().putBoolean("enabled", true)
             .putString("latitude", selection.center.latitude.toString())
             .putString("longitude", selection.center.longitude.toString())

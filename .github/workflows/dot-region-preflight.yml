@@ -23,5 +23,6 @@ jobs:
         run: |
           node scripts/test-startup-split.cjs
           node scripts/test-map.cjs
+          node scripts/test-region-gps.cjs
       - name: Compile Android and run unit tests
         run: gradle :app:testDebugUnitTest :app:compileDebugSources
