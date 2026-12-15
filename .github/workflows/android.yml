@@ -63,6 +63,9 @@ jobs:
       - name: Test map initialization and provider switching
         run: node scripts/test-map.cjs
 
+      - name: Test startup split wiring
+        run: node scripts/test-startup-split.cjs
+
       - name: Build with Gradle
         run: gradle testDebugUnitTest assembleDebug -PbuildNumber="$BUILD_NUMBER"
 
