@@ -106,7 +106,7 @@ object RideParser {
         val rides = mutableListOf<InDriverRide>()
         var index = 1
 
-        for (cluster in cardClusters) {
+        for ((originalRow, cluster) in cardClusters.withIndex()) {
             val clusterTexts = cluster.map { it.text.trim() }.filter { it.isNotBlank() }
             val fullBlockText = clusterTexts.joinToString(" | ")
 
@@ -242,6 +242,7 @@ object RideParser {
                     screenPriceRight = priceBox?.right,
                     screenPriceBottom = priceBox?.bottom,
                     rawText = fullBlockText,
+                    regionOriginalRowIndex = originalRow,
                     explicitRatePerKm = uniqueExplicitPerKm,
                     corroboratingRatePerKm = (price / totalKm).takeIf {
                         parsedDistances.size == 2 && parsedDistances.all { km -> km.isFinite() && km > 0.0 } &&
@@ -260,12 +261,11 @@ object RideParser {
         )
         val identityCounts = rides.groupingBy(::regionIdentity).eachCount()
         val uniqueRides = rides.distinctBy(::rideFingerprint)
-        val complete = uniqueRides.size == rides.size && rides.size <= 10
+        val complete = rides.size == cardClusters.size && uniqueRides.size == rides.size && rides.size <= 10
 
         return uniqueRides.take(10).mapIndexed { i, ride ->
             val num = i + 1
             ride.copy(id = "IND-${System.currentTimeMillis() % 100000}-$num", screenListIndex = i,
-                regionOriginalRowIndex = ride.screenListIndex,
                 regionIdentityUnique = identityCounts[regionIdentity(ride)] == 1,
                 regionCaptureComplete = complete)
         }
