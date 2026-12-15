@@ -20,6 +20,7 @@ class SettingsActivity : androidx.appcompat.app.AppCompatActivity() {
     private var screen: SettingsScreen? = null
     private val savedColors = mutableMapOf<String, String>()
     private fun settingsPalette() = UiDesign.settingsPaletteFor(this, UiDesign.selectedId(this))
+    private var hasUnsavedSettings: (() -> Boolean)? = null
     private var persistForm: (() -> Unit)? = null
     
     // Accessible presets for service categories and passenger ratings.
@@ -59,19 +60,50 @@ class SettingsActivity : androidx.appcompat.app.AppCompatActivity() {
             if (android.os.Build.VERSION.SDK_INT >= 28) isAccessibilityHeading = true
         }
         val br = java.text.NumberFormat.getCurrencyInstance(java.util.Locale("pt", "BR"))
-        val gains = LinearLayout(this).apply {
+        val savedKm = br.format(settings.getMinKmValue())
+        val savedHour = br.format(settings.getMinHourValue())
+        val gains = object : LinearLayout(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val available = View.MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
+                val gap = dp(12)
+                val minWidth = (0 until childCount).maxOfOrNull { index ->
+                    val cell = getChildAt(index) as LinearLayout
+                    (0 until cell.childCount).maxOf { row ->
+                        val line = cell.getChildAt(row) as TextView
+                        kotlin.math.ceil(line.paint.measureText(line.text.toString())).toInt()
+                    }
+                } ?: 0
+                val sideBySide = View.MeasureSpec.getMode(widthMeasureSpec) != View.MeasureSpec.UNSPECIFIED &&
+                    available >= minWidth * 2 + gap
+                val target = if (sideBySide) HORIZONTAL else VERTICAL
+                if (orientation != target) {
+                    orientation = if (sideBySide) HORIZONTAL else VERTICAL
+                    for (i in 0 until childCount) getChildAt(i).layoutParams =
+                        if (sideBySide) LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = if (i == 0) 0 else gap }
+                        else LinearLayout.LayoutParams(-1, -2).apply { topMargin = if (i == 0) 0 else dp(6) }
+                }
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            }
+        }.apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, dp(8), 0, dp(10))
-            addView(TextView(this@SettingsActivity).apply {
-                text = "${br.format(settings.getMinKmValue())} / km"
-                textSize = 20f; setTextColor(visual.text); typeface = Typeface.DEFAULT_BOLD
-                contentDescription = "Piso salvo: ${br.format(settings.getMinKmValue())} por quilômetro"
-            })
-            addView(TextView(this@SettingsActivity).apply {
-                text = "${br.format(settings.getMinHourValue())} / hora"
-                textSize = 17f; setTextColor(visual.secondary)
-                contentDescription = "Meta salva: ${br.format(settings.getMinHourValue())} por hora"
-            })
+            fun addMetric(value: String, label: String, access: String) {
+                addView(LinearLayout(this@SettingsActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(0, 0, 0, dp(5))
+                    contentDescription = access
+                    addView(TextView(this@SettingsActivity).apply {
+                        text = value; textSize = 20f; setTextColor(visual.text); typeface = Typeface.DEFAULT_BOLD
+                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    })
+                    addView(TextView(this@SettingsActivity).apply {
+                        text = label; textSize = 13f; setTextColor(visual.secondary)
+                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    })
+                }, LinearLayout.LayoutParams(-1, -2))
+            }
+            addMetric(savedKm, "Piso por quilômetro", "Piso salvo: $savedKm por quilômetro")
+            addMetric(savedHour, "Meta por hora", "Meta salva: $savedHour por hora")
         }
         val editGains = Button(this).apply {
             text = "Editar metas e alertas  ›"; setAllCaps(false); minHeight = dp(48)
@@ -116,15 +148,29 @@ class SettingsActivity : androidx.appcompat.app.AppCompatActivity() {
                 arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(visual.accent, visual.secondary))
             minHeight = dp(52); setPadding(0, dp(5), 0, dp(5))
         }
+        fun automationCard(toggle: View, hint: String, child: View? = null) = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val inset = if (currentLayout == LayoutId.COCKPIT) 8 else 10
+            setPadding(dp(inset), dp(2), dp(inset), dp(4))
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) }
+            background = when (currentLayout) {
+                LayoutId.COCKPIT -> UiDesign.rounded(this@SettingsActivity, visual.surface, 8, visual.outline)
+                LayoutId.FLOW -> UiDesign.rounded(this@SettingsActivity, visual.surface, 2, visual.outline)
+                else -> UiDesign.rounded(this@SettingsActivity, visual.surface, visual.radiusDp)
+            }
+            addView(toggle, LinearLayout.LayoutParams(-1, -2))
+            addView(createHint(hint))
+            if (child != null) addView(child)
+        }
         val automation = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(autoHideCheck)
-            addView(createHint("Dispensa ofertas abaixo da meta por km."))
-            addView(confirmHideCheck)
-            addView(createHint("Confirma antes de ocultar uma oferta abaixo da meta."))
-            addView(protectHighProfitCheck)
-            addView(createHint("Preserva ofertas que atingem o valor de proteção."))
-            addView(createLabel("Proteger a partir de · R$/km", protectRateInput)); addView(protectRateInput)
+            addView(automationCard(autoHideCheck, "Dispensa ofertas abaixo da meta por km."))
+            addView(automationCard(confirmHideCheck, "Confirma antes de ocultar uma oferta abaixo da meta."))
+            val rate = LinearLayout(this@SettingsActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(createLabel("Proteger a partir de · R$/km", protectRateInput)); addView(protectRateInput)
+            }
+            addView(automationCard(protectHighProfitCheck, "Preserva ofertas que atingem o valor de proteção.", rate))
         }
         val categoryColors = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -176,6 +222,7 @@ class SettingsActivity : androidx.appcompat.app.AppCompatActivity() {
             autoHideCheck.isChecked != settings.getAutoHideEnabled() ||
             confirmHideCheck.isChecked != settings.getConfirmHideBelowMinKm() ||
             protectHighProfitCheck.isChecked != settings.getProtectHighProfitEnabled() || selectedColors != savedColors
+        hasUnsavedSettings = ::hasDraft
         val saveButton = Button(this).apply {
             text = "Salvar preferências"; setAllCaps(false); textSize = 15f; typeface = Typeface.DEFAULT_BOLD
             background = UiDesign.rounded(this@SettingsActivity, visual.accent, visual.radiusDp)
@@ -243,7 +290,8 @@ class SettingsActivity : androidx.appcompat.app.AppCompatActivity() {
                     if (id == selected) return@setOnClickListener
                     androidx.appcompat.app.AlertDialog.Builder(this@SettingsActivity)
                         .setTitle("Aplicar $name?")
-                        .setMessage("A tela principal será reorganizada e receberá outra identidade visual. Corridas, filtros e configurações ficam preservados.")
+                        .setMessage("A tela principal será reorganizada e receberá outra identidade visual. Corridas e filtros ficam preservados." +
+                            if (hasUnsavedSettings?.invoke() == true) " Suas preferências pendentes também serão salvas ao confirmar." else "")
                         .setNegativeButton("Continuar comparando", null)
                         .setPositiveButton("Confirmar interface") { _, _ ->
                             persistForm?.invoke()

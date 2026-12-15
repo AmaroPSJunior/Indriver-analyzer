@@ -149,7 +149,7 @@ class SettingsScreen internal constructor(
         val section = shell(context, p, style)
         when (page) {
             SettingsPage.GOALS -> addTo(section, parts.decisionRules)
-            SettingsPage.AUTOMATION -> addTo(section, parts.automation)
+            SettingsPage.AUTOMATION -> addTo(content, parts.automation)
             SettingsPage.APPEARANCE -> addTo(section, parts.layoutChooser)
             SettingsPage.LEGENDS -> {
                 section.addView(label(context, p, "Categorias de serviço", 16f, true))
@@ -159,7 +159,7 @@ class SettingsScreen internal constructor(
             }
             SettingsPage.HOME -> Unit
         }
-        content.addView(section)
+        if (page != SettingsPage.AUTOMATION) content.addView(section)
     }
 
     private fun navigationRow(symbol: String, title: String, hint: String, action: () -> Unit) {
