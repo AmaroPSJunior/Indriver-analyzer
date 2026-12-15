@@ -51,6 +51,9 @@ import com.uberanalyzer.parser.RideAddressParser
 import com.uberanalyzer.service.DirectionFilterPolicy
 import com.uberanalyzer.service.DirectionLocation
 import com.uberanalyzer.service.DirectionPoint
+import com.uberanalyzer.service.RegionPoint
+import com.uberanalyzer.service.RegionMatch
+import com.uberanalyzer.service.RegionRadiusPolicy
 import com.uberanalyzer.service.UberAccessibilityService
 import org.json.JSONArray
 import org.json.JSONObject
@@ -80,6 +83,26 @@ class MainActivity : ThemedActivity() {
     private lateinit var settingsManager: com.uberanalyzer.settings.SettingsManager
     private lateinit var autoHideSwitch: androidx.appcompat.widget.SwitchCompat
     private lateinit var destinationDirectionFilterSwitch: androidx.appcompat.widget.SwitchCompat
+
+    private data class RegionSelection(val center: RegionPoint, val radiusKm: Double)
+    private val regionPreferences by lazy { getSharedPreferences("region_filter", MODE_PRIVATE) }
+    private var regionCommitted: RegionSelection? = null
+    private var regionDraft: RegionSelection? = null
+    private var lastRegionGps: Location? = null
+    private lateinit var regionSwitch: androidx.appcompat.widget.SwitchCompat
+    private lateinit var regionEditBar: LinearLayout
+    private lateinit var regionEditLabel: TextView
+    private var syncingRegionSwitch = false
+    private var unverifiedRegionRoutes: Set<RouteData> = emptySet()
+    private val regionMotionGuard = object : Runnable {
+        override fun run() {
+            if (regionDraft == null || isDestroyed || isFinishing) return
+            if (stationaryRegionFix() == null) {
+                cancelRegionDraft()
+                showStoppedRegionMessage()
+            } else window.decorView.postDelayed(this, 1000)
+        }
+    }
 
     private var userLat: Double? = null
     private var userLng: Double? = null
@@ -229,6 +252,7 @@ class MainActivity : ThemedActivity() {
         UiDesign.applyWindow(this)
         settingsManager = com.uberanalyzer.settings.SettingsManager(this)
         settingsManager.syncMapInterestPoints()
+        regionCommitted = if (regionPreferences.getBoolean("enabled", false)) readSavedRegion() else null
         setContentView(buildUI())
 
         val filter = IntentFilter("com.uberanalyzer.ACTION_INDRIVE_ROUTE_DETECTED")
@@ -343,6 +367,7 @@ class MainActivity : ThemedActivity() {
     override fun onDestroy() {
         super.onDestroy()
         window.decorView.removeCallbacks(startupSplitCheck)
+        window.decorView.removeCallbacks(regionMotionGuard)
         routeRenderGeneration++
         mapGeocoder.shutdownNow()
         if (::webView.isInitialized) { webView.removeJavascriptInterface("AndroidBridge"); webView.destroy() }
@@ -423,6 +448,58 @@ class MainActivity : ThemedActivity() {
                 }
             }
         }
+        regionSwitch = androidx.appcompat.widget.SwitchCompat(this).apply {
+            text = "Região"
+            contentDescription = "Filtrar corridas por região"
+            textSize = 12f; setTextColor(visual.text); minHeight = dp(48)
+            thumbTintList = android.content.res.ColorStateList.valueOf(visual.accent)
+            trackTintList = android.content.res.ColorStateList.valueOf(visual.outline)
+            isChecked = regionCommitted != null
+            setOnCheckedChangeListener { _, checked ->
+                if (!syncingRegionSwitch) {
+                    if (checked) {
+                        syncRegionControls()
+                        showRegionRadiusDialog()
+                    } else {
+                        regionDraft = null
+                        regionCommitted = null
+                        regionPreferences.edit().putBoolean("enabled", false).apply()
+                        refreshRegion()
+                    }
+                }
+            }
+            setOnLongClickListener {
+                if (regionCommitted != null) startRegionMapEdit() else showRegionRadiusDialog()
+                true
+            }
+        }
+        regionEditLabel = TextView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            setTextColor(visual.text)
+        }
+        regionEditBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6), 0, dp(6), 0)
+            background = UiDesign.rounded(this@MainActivity, visual.surface, 10, visual.outline)
+            addView(regionEditLabel)
+            addView(Button(context).apply {
+                text = "Cancelar"
+                setOnClickListener { cancelRegionDraft() }
+            })
+            addView(Button(context).apply {
+                text = "Confirmar"
+                setOnClickListener {
+                    val draft = regionDraft ?: return@setOnClickListener
+                    if (stationaryRegionFix() == null) {
+                        cancelRegionDraft()
+                        showStoppedRegionMessage()
+                    } else commitRegion(draft)
+                }
+            })
+            visibility = View.GONE
+        }
+        syncRegionControls()
         val layoutButton = Button(this).apply { text = "Layout"; contentDescription = "Escolher experiência visual" }
         val configButton = Button(this).apply { text = "Ajustes"; contentDescription = "Abrir configurações" }
         val permissionButton = Button(this).apply {
@@ -432,7 +509,7 @@ class MainActivity : ThemedActivity() {
         }
         accButton = permissionButton
         val cardsToggle = Button(this).apply { contentDescription = if (cardsMinimized) "Expandir cards" else "Recolher cards" }
-        val controls = MainUiControls(titleText, autoHideSwitch, destinationDirectionFilterSwitch, layoutButton, configButton, permissionButton, cardsToggle)
+        val controls = MainUiControls(titleText, autoHideSwitch, destinationDirectionFilterSwitch, regionSwitch, regionEditBar, layoutButton, configButton, permissionButton, cardsToggle)
         val priority = currentActiveRoutes.firstOrNull() ?: latestCapturedRoutes.firstOrNull()
         val state = MainUiState(
             layoutId = uiLayoutMode, version = getAppVersionName(),
@@ -589,6 +666,23 @@ class MainActivity : ThemedActivity() {
                     pendingRoutes = null
                     displayRoutesOnMap(routes, allowCached = false)
                     updateDirectionPinUi()
+                    updateRegionMap()
+                }
+            }
+
+            @android.webkit.JavascriptInterface
+            fun onRegionPreview(latitude: Double, longitude: Double, radiusMeters: Double) {
+                runOnUiThread {
+                    if (regionDraft == null || isDestroyed || isFinishing) return@runOnUiThread
+                    if (stationaryRegionFix() == null) {
+                        cancelRegionDraft()
+                        showStoppedRegionMessage()
+                        return@runOnUiThread
+                    }
+                    val point = regionPoint(latitude, longitude) ?: return@runOnUiThread
+                    val radius = (radiusMeters / 1000.0).takeIf { it.isFinite() && it > 0.0 } ?: return@runOnUiThread
+                    regionDraft = RegionSelection(point, radius)
+                    syncRegionControls()
                 }
             }
 
@@ -618,7 +712,10 @@ class MainActivity : ThemedActivity() {
                         val pickup = data.getString("pickup")
                         val dropoff = data.getString("dropoff")
                         val price = data.getDouble("price")
-                        if (!currentActiveRoutes.any { it.pickup == pickup && it.dropoff == dropoff && it.price == price }) return@runOnUiThread
+                        val matches = currentActiveRoutes.filter { it.pickup == pickup && it.dropoff == dropoff && it.price == price }
+                        if (matches.isEmpty()) return@runOnUiThread
+                        if (regionCommitted != null &&
+                            (regionDraft != null || matches.size != 1 || matches.single() in unverifiedRegionRoutes)) return@runOnUiThread
                         val service = com.uberanalyzer.service.UberAccessibilityService.instance
                         if (service == null) {
                             android.widget.Toast.makeText(this@MainActivity, "Ative a acessibilidade para selecionar a corrida.", android.widget.Toast.LENGTH_LONG).show()
@@ -744,14 +841,124 @@ class MainActivity : ThemedActivity() {
                     var manualViewport = false;
                     var directionPinKey = '';
                     var interestGeneration = 0;
-                    map.on('dragstart', function() { manualViewport = true; });
                     var surface = map.getContainer();
-                    surface.addEventListener('wheel', function() { manualViewport = true; }, {passive: true});
                     surface.addEventListener('dblclick', function() { manualViewport = true; });
+                    var regionCircle = null, regionCenter = null, regionRadius = 0, regionEditing = false;
+                    var regionCenterHandle = null, regionEdgeHandle = null, regionEnabled = false;
+                    var regionRouteKey = '', regionFitPending = false, regionDrag = false, regionTouch = false;
+                    var regionZoom = false, regionWheelTimer = null;
+                    var maxDrawRadius = 20000000;
+                    function flushRegionFit() {
+                        if (!regionFitPending || !regionEnabled || !regionCircle || regionEditing ||
+                            regionDrag || regionTouch || regionZoom || regionWheelTimer !== null || pickingDirectionPin) return;
+                        regionFitPending = false;
+                        map.fitBounds(regionCircle.getBounds(), {padding: [40, 40], maxZoom: 18, animate: false});
+                    }
+                    function requestRegionFit() { regionFitPending = true; flushRegionFit(); }
+                    map.on('dragstart', function() { manualViewport = true; regionDrag = true; });
+                    map.on('dragend', function() { regionDrag = false; flushRegionFit(); });
+                    map.on('zoomstart', function() { regionZoom = true; });
+                    map.on('zoomend', function() { regionZoom = false; flushRegionFit(); });
+                    surface.addEventListener('wheel', function() {
+                        manualViewport = true;
+                        if (regionWheelTimer !== null) clearTimeout(regionWheelTimer);
+                        regionWheelTimer = setTimeout(function() { regionWheelTimer = null; flushRegionFit(); }, 120);
+                    }, {passive:true});
                     surface.addEventListener('touchstart', function(event) {
-                        if (event.touches.length > 1) manualViewport = true;
-                    }, {passive: true});
+                        if (event.touches.length > 1) { manualViewport = true; regionTouch = true; }
+                    }, {passive:true});
+                    function endRegionTouch(event) {
+                        if (event.touches.length < 2) { regionTouch = false; flushRegionFit(); }
+                    }
+                    surface.addEventListener('touchend', endRegionTouch, {passive:true});
+                    surface.addEventListener('touchcancel', endRegionTouch, {passive:true});
+                    function edgeOfRegion(center, radius) {
+                        var angle = Math.min(radius, maxDrawRadius) / 6371000;
+                        var phi = center[0] * Math.PI / 180;
+                        var lat = Math.asin(Math.max(-1, Math.min(1, Math.sin(phi) * Math.cos(angle))));
+                        var lon = center[1] + Math.atan2(Math.sin(angle) * Math.cos(phi), Math.cos(angle) - Math.sin(phi) * Math.sin(lat)) * 180 / Math.PI;
+                        return [lat * 180 / Math.PI, lon];
+                    }
+                    function refreshCircle() {
+                        if (!regionCircle) {
+                            regionCircle = L.circle(regionCenter, {radius:Math.min(regionRadius,maxDrawRadius),color:'#38BDF8',
+                                weight:3,fillColor:'#38BDF8',fillOpacity:0.12,interactive:false}).addTo(map);
+                        } else {
+                            regionCircle.setLatLng(regionCenter);
+                            regionCircle.setRadius(Math.min(regionRadius,maxDrawRadius));
+                        }
+                        regionCircle.bringToBack();
+                    }
+                    function clearRegionHandles() {
+                        if (regionCenterHandle) map.removeLayer(regionCenterHandle);
+                        if (regionEdgeHandle) map.removeLayer(regionEdgeHandle);
+                        regionCenterHandle = regionEdgeHandle = null;
+                    }
+                    function makeRegionHandle(coords, label, symbol) {
+                        var icon = L.divIcon({className:'', iconSize:[48,48],iconAnchor:[24,24],
+                            html:'<div style="box-sizing:border-box;width:48px;height:48px;border-radius:50%;background:#075985;color:white;border:3px solid white;display:grid;place-items:center;font-size:23px">' + symbol + '</div>'});
+                        return L.marker(coords, {icon:icon,draggable:true,autoPan:true,title:label,zIndexOffset:2200}).addTo(map);
+                    }
+                    function sendRegionPreview() {
+                        if (AndroidBridge.onRegionPreview) AndroidBridge.onRegionPreview(regionCenter[0], regionCenter[1], regionRadius);
+                    }
+                    window.setRegionFilter = function(enabled, center, radiusMeters, editing) {
+                        var wasEnabled = regionEnabled, wasEditing = regionEditing;
+                        var oldCenter = regionCenter, oldRadius = regionRadius;
+                        regionEnabled = !!enabled;
+                        regionEditing = !!editing;
+                        if (!Array.isArray(center) || !Number.isFinite(center[0]) || !Number.isFinite(center[1]) ||
+                            Math.abs(center[0]) > 90 || Math.abs(center[1]) > 180 ||
+                            !Number.isFinite(radiusMeters) || radiusMeters <= 0 || (!enabled && !editing)) {
+                            clearRegionHandles();
+                            if (regionCircle) map.removeLayer(regionCircle);
+                            regionCircle = null;
+                            regionCenter = null;
+                            regionFitPending = false;
+                            return;
+                        }
+                        regionCenter = center.slice();
+                        regionRadius = radiusMeters;
+                        refreshCircle();
+                        if (editing) {
+                            if (!regionCenterHandle) {
+                                regionCenterHandle = makeRegionHandle(center, 'Mover centro da região', '⊕');
+                                regionEdgeHandle = makeRegionHandle(edgeOfRegion(center,radiusMeters), 'Ajustar raio da região', '↔');
+                                regionCenterHandle.on('drag', function() {
+                                    var p = regionCenterHandle.getLatLng();
+                                    regionCenter = [p.lat, ((p.lng + 180) % 360 + 360) % 360 - 180];
+                                    refreshCircle();
+                                    regionEdgeHandle.setLatLng(edgeOfRegion(regionCenter,regionRadius));
+                                });
+                                regionEdgeHandle.on('drag', function() {
+                                    var p = regionEdgeHandle.getLatLng();
+                                    var radius = map.distance(regionCenter, p);
+                                    if (Number.isFinite(radius) && radius > 0) { regionRadius = radius; refreshCircle(); }
+                                });
+                                regionCenterHandle.on('dragend', sendRegionPreview);
+                                regionEdgeHandle.on('dragend', function() {
+                                    regionEdgeHandle.setLatLng(edgeOfRegion(regionCenter,regionRadius));
+                                    sendRegionPreview();
+                                });
+                            } else {
+                                regionCenterHandle.setLatLng(center);
+                                regionEdgeHandle.setLatLng(edgeOfRegion(center,radiusMeters));
+                            }
+                        } else {
+                            clearRegionHandles();
+                            if (!wasEnabled || wasEditing || oldRadius !== radiusMeters || !oldCenter ||
+                                oldCenter[0] !== center[0] || oldCenter[1] !== center[1]) requestRegionFit();
+                        }
+                    };
+                    function updateRegionRouteKey(identities) {
+                        var key = JSON.stringify(Array.from(new Set(identities)).sort());
+                        if (key === regionRouteKey) return;
+                        var hadKey = regionRouteKey !== '';
+                        regionRouteKey = key;
+                        if (regionEnabled && (hadKey || identities.length)) requestRegionFit();
+                    }
                     function fitOverview() {
+                        if (regionEnabled && regionCircle) return;
                         if (pickingDirectionPin || manualViewport) return;
                         var layers = routeLayers.slice();
                         if (driverLocationMarker) layers.push(driverLocationMarker);
@@ -865,11 +1072,13 @@ class MainActivity : ThemedActivity() {
                             routeLayers = [];
                             routeLinesMap = {};
                             allRoutesData = [];
+                            updateRegionRouteKey([]);
                             fitOverview();
                             return;
                         }
 
                         var nextRouteLayers = [];
+                        var regionIdentities = [];
                         var nextRouteLinesMap = {};
                         var committed = false;
                         function commitRoutes() {
@@ -880,6 +1089,8 @@ class MainActivity : ThemedActivity() {
                             routeLinesMap = nextRouteLinesMap;
                             allRoutesData = routes;
                             routeLayers.forEach(function(layer) { layer.addTo(map); });
+                            if (regionCircle) regionCircle.bringToBack();
+                            updateRegionRouteKey(regionIdentities);
                             fitOverview();
                         }
 
@@ -890,12 +1101,12 @@ class MainActivity : ThemedActivity() {
 
                                 var fare = Number(r.price).toLocaleString('pt-BR', {style: 'currency', currency: 'BRL'});
                                 var nameHtml = '<div class="ride-price-pill" style="border-color: ' + color + ';">' +
-                                    escapeHtml(fare) + (r.pApprox ? ' · aproximado' : '') + '</div>';
+                                    escapeHtml(fare) + (r.pApprox ? ' · aproximado' : '') + (r.regionUnverified ? ' · Não verificada' : '') + '</div>';
                                 function selectOriginalRide(event) {
                                     if (event && event.originalEvent && event.originalEvent.preventDefault) {
                                         event.originalEvent.preventDefault();
                                     }
-                                    if (generation !== mapGeneration) return;
+                                    if (generation !== mapGeneration || r.regionUnverified) return;
                                     // Send the native open request first. Focusing the map is secondary and
                                     // must never delay opening the original inDrive ride.
                                     if (!r.pApprox && !r.dApprox && r.pLat && r.pLng && r.dLat && r.dLng && window.AndroidBridge && AndroidBridge.openRide) {
@@ -912,7 +1123,7 @@ class MainActivity : ThemedActivity() {
                                     '<div class="origin-circle" style="background-color: #16A34A; border: 2px solid ' + color + ';">' + pickupArrow + '</div>' +
                                 '</div>';
 
-                                var dropoffHtml = '<div class="destination-circle" style="background-color: #DC2626; border: 2px solid ' + color + ';">' + dropoffArrow + '</div>';
+                                var dropoffHtml = '<div class="destination-circle" style="background-color: #DC2626; border: 2px solid ' + color + ';">' + dropoffArrow + '</div>' + (r.regionUnverified ? '<div class="ride-price-pill">Não verificada</div>' : '');
 
                                 var pickupIcon = L.divIcon({
                                     className: '',
@@ -930,6 +1141,7 @@ class MainActivity : ThemedActivity() {
                                 var hasPickup = r.pLat && r.pLng && Math.abs(r.pLat) > 0.001 && Math.abs(r.pLng) > 0.001 && isRealAddressJS(r.pickup);
                                 var hasDropoff = r.dLat && r.dLng && Math.abs(r.dLat) > 0.001 && Math.abs(r.dLng) > 0.001 && isRealAddressJS(r.dropoff);
 
+                                if (hasPickup || hasDropoff) regionIdentities.push(JSON.stringify([r.pickup,r.dropoff,r.price]));
                                 if (hasPickup) {
                                     var pMarker = L.marker([r.pLat, r.pLng], {icon: pickupIcon})
                                         .bindTooltip('<b>🟢 EMBARQUE • ' + escapeHtml(fare) + '</b><br>📍 ' + escapeHtml(r.pickup) + (r.pApprox ? (r.pScope === 'rua' ? '<br>Ponto na rua · aproximado, sem número' : '<br>Centro do bairro · aproximado') : ''), {sticky: true}).on('click', selectOriginalRide);
@@ -953,7 +1165,7 @@ class MainActivity : ThemedActivity() {
                                         opacity: 0.95,
                                         smoothFactor: 1
                                     });
-                                    line.bindTooltip(escapeHtml(fare), {permanent: false, sticky: true}).on('click', selectOriginalRide);
+                                    line.bindTooltip(escapeHtml(fare) + (r.regionUnverified ? ' · Não verificada' : ''), {permanent: false, sticky: true}).on('click', selectOriginalRide);
                                     nextRouteLayers.push(line);
                                     nextRouteLinesMap[idx] = line;
                                     streetGeometry(osrmUrl).then(function(latlngs) {
@@ -1085,6 +1297,14 @@ class MainActivity : ThemedActivity() {
             locationManager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
             val locationListener = object : LocationListener {
                 override fun onLocationChanged(location: Location) {
+                    if (location.provider == LocationManager.GPS_PROVIDER &&
+                        location.elapsedRealtimeNanos >= (lastRegionGps?.elapsedRealtimeNanos ?: 0L)) {
+                        lastRegionGps = Location(location)
+                        if (regionDraft != null && stationaryRegionFix() == null) {
+                            cancelRegionDraft()
+                            showStoppedRegionMessage()
+                        }
+                    }
                     val now = android.os.SystemClock.elapsedRealtime()
                     val wasUsable = DirectionLocation.current(this@MainActivity, now) != null
                     DirectionLocation.observe(location)
@@ -1107,6 +1327,7 @@ class MainActivity : ThemedActivity() {
                 locationManager?.requestLocationUpdates(LocationManager.GPS_PROVIDER, 3000L, 0f, locationListener)
                 val lastGps = locationManager?.getLastKnownLocation(LocationManager.GPS_PROVIDER)
                 if (lastGps != null) {
+                    lastRegionGps = Location(lastGps)
                     DirectionLocation.observe(lastGps)
                     userLat = lastGps.latitude
                     userLng = lastGps.longitude
@@ -1146,7 +1367,7 @@ class MainActivity : ThemedActivity() {
         }
     }
 
-    private data class MapPoint(val lat: Double, val lng: Double, val approximate: Boolean = false)
+    private data class MapPoint(val lat: Double, val lng: Double, val approximate: Boolean = false, val regionVerified: Boolean = false)
     private data class MapInput(val pickup: String, val dropoff: String, val price: Double)
     private val geocodeCache = ConcurrentHashMap<String, MapPoint>()
     private val mapGeocoder = java.util.concurrent.ThreadPoolExecutor(
@@ -1327,6 +1548,131 @@ class MainActivity : ThemedActivity() {
         dialog.show()
     }
 
+    private fun regionPoint(latitude: Double, longitude: Double): RegionPoint? =
+        if (latitude.isFinite() && longitude.isFinite() && latitude in -90.0..90.0 && longitude in -180.0..180.0)
+            RegionPoint(latitude, longitude) else null
+
+    private fun readSavedRegion(): RegionSelection? {
+        val latitude = regionPreferences.getString("latitude", null)?.toDoubleOrNull() ?: return null
+        val longitude = regionPreferences.getString("longitude", null)?.toDoubleOrNull() ?: return null
+        val radius = regionPreferences.getString("radius_km", null)?.toDoubleOrNull()
+            ?.takeIf { it.isFinite() && it > 0.0 } ?: return null
+        return regionPoint(latitude, longitude)?.let { RegionSelection(it, radius) }
+    }
+
+    private fun stationaryRegionFix(): RegionPoint? {
+        val fix = lastRegionGps ?: return null
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (DirectionLocation.current(this, now) == null ||
+            !RegionUiSafety.canEdit(
+                now - fix.elapsedRealtimeNanos / 1_000_000L,
+                if (fix.hasAccuracy()) fix.accuracy.toDouble() else Double.NaN,
+                if (fix.hasSpeed()) fix.speed.toDouble() else null,
+                if (fix.hasSpeedAccuracy()) fix.speedAccuracyMetersPerSecond.toDouble() else null
+            )
+        ) return null
+        return regionPoint(fix.latitude, fix.longitude)
+    }
+
+    private fun showStoppedRegionMessage() {
+        Toast.makeText(this, "Pare em segurança e aguarde o GPS confirmar que você está parado.", Toast.LENGTH_LONG).show()
+    }
+
+    private fun showRegionRadiusDialog() {
+        if (stationaryRegionFix() == null) {
+            showStoppedRegionMessage()
+            return
+        }
+        val input = android.widget.EditText(this).apply {
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
+            // Text input accepts both decimal separators across locale-specific keyboards.
+            keyListener = android.text.method.DigitsKeyListener.getInstance("0123456789,.")
+            hint = "Raio em quilômetros"
+            setText((readSavedRegion()?.radiusKm ?: RegionRadiusPolicy.DEFAULT_RADIUS_KM).toString())
+            selectAll()
+        }
+        val dialog = androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("Região")
+            .setMessage("Raio em quilômetros, em torno da sua posição atual.")
+            .setView(input)
+            .setNegativeButton("Cancelar", null)
+            .setPositiveButton("Confirmar", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val radius = RegionRadiusPolicy.parseRadiusKm(input.text.toString())
+                if (radius == null) {
+                    input.error = "Informe um raio positivo."
+                    return@setOnClickListener
+                }
+                val center = stationaryRegionFix()
+                if (center == null) {
+                    showStoppedRegionMessage()
+                    return@setOnClickListener
+                }
+                commitRegion(RegionSelection(center, radius))
+                dialog.dismiss()
+            }
+        }
+        dialog.show()
+    }
+
+    private fun startRegionMapEdit() {
+        val current = regionCommitted ?: return
+        if (stationaryRegionFix() == null) {
+            showStoppedRegionMessage()
+            return
+        }
+        regionDraft = current
+        window.decorView.removeCallbacks(regionMotionGuard)
+        window.decorView.postDelayed(regionMotionGuard, 1000)
+        syncRegionControls()
+        updateRegionMap()
+    }
+
+    private fun cancelRegionDraft() {
+        regionDraft = null
+        window.decorView.removeCallbacks(regionMotionGuard)
+        syncRegionControls()
+        updateRegionMap()
+    }
+
+    private fun commitRegion(selection: RegionSelection) {
+        regionCommitted = selection
+        regionDraft = null
+        window.decorView.removeCallbacks(regionMotionGuard)
+        regionPreferences.edit().putBoolean("enabled", true)
+            .putString("latitude", selection.center.latitude.toString())
+            .putString("longitude", selection.center.longitude.toString())
+            .putString("radius_km", selection.radiusKm.toString()).apply()
+        refreshRegion()
+    }
+
+    private fun syncRegionControls() {
+        if (!::regionSwitch.isInitialized || !::regionEditBar.isInitialized) return
+        syncingRegionSwitch = true
+        regionSwitch.isChecked = regionCommitted != null
+        syncingRegionSwitch = false
+        val draft = regionDraft
+        regionEditBar.visibility = if (draft != null) View.VISIBLE else View.GONE
+        if (draft != null) regionEditLabel.text = String.format(Locale.getDefault(), "%.2f km", draft.radiusKm)
+    }
+
+    private fun updateRegionMap() {
+        if (!::webView.isInitialized || !isMapLoaded) return
+        val selection = regionDraft ?: regionCommitted
+        val point = selection?.center?.let { JSONArray().put(it.latitude).put(it.longitude).toString() } ?: "null"
+        val meters = selection?.let { (it.radiusKm * 1000.0).coerceIn(0.001, 20_015_114.5) } ?: 0.0
+        webView.evaluateJavascript("if(window.setRegionFilter)window.setRegionFilter(${regionCommitted != null}, $point, $meters, ${regionDraft != null});", null)
+    }
+
+    private fun refreshRegion() {
+        syncRegionControls()
+        updateRegionMap()
+        lastMapInputs = null
+        displayRoutesOnMap(latestCapturedRoutes, allowCached = false)
+    }
+
     private fun displayRoutesOnMap(routes: List<RouteData>, allowCached: Boolean = true) {
         if (routes.isNotEmpty() || !allowCached) latestCapturedRoutes = routes.toList()
         val limited = (if (routes.isNotEmpty() || !allowCached) routes else latestCapturedRoutes)
@@ -1345,9 +1691,35 @@ class MainActivity : ThemedActivity() {
         }
 
         // The queue reflects the reader. Slow/offline maps never delay the price or the cards.
-        currentActiveRoutes = limited.toMutableList()
+        val region = regionCommitted
+        fun regionMatch(route: RouteData): RegionMatch {
+            if (region == null) return RegionMatch.INSIDE
+            fun exact(address: String) = geocodeCache[address]?.takeIf { it.regionVerified && !it.approximate }
+                ?.let { RegionPoint(it.lat, it.lng) }
+            return RegionRadiusPolicy.evaluate(region.center, region.radiusKm, exact(route.pickup), exact(route.dropoff))
+        }
+
+        fun projectRoutes(notifyProfit: Boolean) {
+            val classified = limited.map { it to regionMatch(it) }
+            val visible = classified.filter { it.second != RegionMatch.OUTSIDE }.map { it.first }
+            val uncertain = classified.filter { it.second == RegionMatch.UNVERIFIED }.map { it.first }.toSet()
+            val redraw = notifyProfit || visible != currentActiveRoutes || uncertain != unverifiedRegionRoutes
+            currentActiveRoutes = visible.toMutableList()
+            unverifiedRegionRoutes = uncertain
+            if (redraw) {
+                renderCardsUi(visible, notifyProfit)
+                if (visible.isEmpty() && region != null) {
+                    routesCardsContainer.addView(TextView(this@MainActivity).apply {
+                        text = "Nenhuma corrida verificada dentro da região."
+                        setTextColor(UiDesign.palette(this@MainActivity).secondary)
+                        setPadding(dp(12), dp(8), dp(12), dp(8))
+                    })
+                }
+            }
+        }
+
         titleText.text = getAppVersionName()
-        renderCardsUi(limited)
+        projectRoutes(notifyProfit = true)
         if (!isMapLoaded) {
             pendingRoutes = limited
             return
@@ -1364,14 +1736,18 @@ class MainActivity : ThemedActivity() {
         val dropoffs = arrayOfNulls<MapPoint>(inputs.size)
         fun showMap() {
             // Preserve holes so the third offer stays orange even when the second has no pin.
+            if (region != null) projectRoutes(notifyProfit = false)
             val payload = JSONArray()
             inputs.forEachIndexed { index, item ->
+                val match = regionMatch(limited[index])
+                if (match == RegionMatch.OUTSIDE) return@forEachIndexed
                 val pickup = pickups[index]
                 val dropoff = dropoffs[index]
                 payload.put(JSONObject().apply {
                     put("pickup", item.pickup)
                     put("dropoff", item.dropoff)
                     put("price", item.price)
+                    if (match == RegionMatch.UNVERIFIED) put("regionUnverified", true)
                     put("pLat", pickup?.lat ?: 0.0)
                     put("pLng", pickup?.lng ?: 0.0)
                     put("dLat", dropoff?.lat ?: 0.0)
@@ -1414,6 +1790,7 @@ class MainActivity : ThemedActivity() {
 
     private fun renderNoActiveRoutesState(showingAddressFilterResults: Boolean) {
         currentActiveRoutes = mutableListOf()
+        unverifiedRegionRoutes = emptySet()
         routesCardsContainer.removeAllViews()
         if (showingAddressFilterResults) {
             val hasFix = DirectionLocation.current(this, android.os.SystemClock.elapsedRealtime()) != null
@@ -1428,6 +1805,12 @@ class MainActivity : ThemedActivity() {
     }
 
     fun hideTopRideAndCascade(rideIndex: Int = 0) {
+        // The visible Region order is not the same as the accessibility reader order.
+        // Never send an index-only swipe inferred from the filtered map.
+        if (regionCommitted != null) {
+            Toast.makeText(this, "Para ocultar, use a lista do inDrive.", Toast.LENGTH_SHORT).show()
+            return
+        }
         if (com.uberanalyzer.service.UberAccessibilityService.instance == null) {
             Toast.makeText(
                 this,
@@ -1512,7 +1895,7 @@ class MainActivity : ThemedActivity() {
         }
     }
 
-    private fun renderCardsUi(limitedRoutes: List<RouteData>) {
+    private fun renderCardsUi(limitedRoutes: List<RouteData>, notifyProfit: Boolean = true) {
         val dp = { v: Int -> TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt() }
         val visual = UiDesign.palette(this@MainActivity)
         routesCardsContainer.removeAllViews()
@@ -1521,8 +1904,17 @@ class MainActivity : ThemedActivity() {
 
         val highProfitKmThreshold = settingsManager.getHighProfitAlertKm().toDouble()
         val hasHighProfitRide = limitedRoutes.any { route -> route.earningsPerKm >= highProfitKmThreshold && route.earningsPerKm > 0.0 }
-        if (hasHighProfitRide) {
+        if (notifyProfit && hasHighProfitRide) {
             com.uberanalyzer.audio.SoundManager(this).playHighProfitAlert()
+        }
+
+        fun addUnverifiedRegionLabel(container: LinearLayout, route: RouteData) {
+            if (route !in unverifiedRegionRoutes) return
+            container.addView(TextView(this@MainActivity).apply {
+                text = "Região não verificada"
+                setTextColor(visual.warning)
+                textSize = 10f
+            })
         }
 
         limitedRoutes.forEachIndexed { index, route ->
@@ -1572,6 +1964,7 @@ class MainActivity : ThemedActivity() {
                     setTextColor(visual.accent); textSize = 10f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.END
                     setPadding(dp(8), 0, 0, 0)
                 }
+                addUnverifiedRegionLabel(routeInfo, route)
                 line.addView(routeInfo); line.addView(metrics)
                 line.setOnClickListener { webView.evaluateJavascript("focusRouteByIdx($index)", null) }
                 routesCardsContainer.addView(line)
@@ -1656,6 +2049,7 @@ class MainActivity : ThemedActivity() {
                 })
                 card.addView(passengerRow)
                 card.setOnClickListener { webView.evaluateJavascript("focusRouteByIdx($index)", null) }
+                addUnverifiedRegionLabel(card, route)
                 routesCardsContainer.addView(card)
                 return@forEachIndexed
             }
@@ -1811,6 +2205,7 @@ class MainActivity : ThemedActivity() {
                 }
             }
 
+            addUnverifiedRegionLabel(card, route)
             routesCardsContainer.addView(card)
         }
 
@@ -1899,10 +2294,14 @@ class MainActivity : ThemedActivity() {
             if (rawAddress.contains(',')) "$rawAddress, Brasil" else "$rawAddress, São Paulo, SP, Brasil"
         } else cleanAddressForGeocoding(rawAddress)
         if (clean.isBlank()) return null
-        fun result(lat: Double, lng: Double): MapPoint? {
+        val norm = com.uberanalyzer.service.RideSelection::normalize
+        val addressTokens = norm(rawAddress.substringBefore('(').substringBefore(" - "))
+        fun verifiedHouse(street: String?, number: String?) =
+            !area && !streetWithoutNumber && RegionUiSafety.matchesHouse(addressTokens, norm(street.orEmpty()), number?.let(norm))
+        fun result(lat: Double, lng: Double, verified: Boolean = false): MapPoint? {
             if (!lat.isFinite() || !lng.isFinite() || lat !in -90.0..90.0 || lng !in -180.0..180.0 ||
                 lat == 0.0 || lng == 0.0) return null
-            return MapPoint(lat, lng, area || streetWithoutNumber).also {
+            return MapPoint(lat, lng, area || streetWithoutNumber, verified).also {
                 if (geocodeCache.size >= 160) geocodeCache.clear()
                 geocodeCache[rawAddress] = it
             }
@@ -1928,7 +2327,7 @@ class MainActivity : ThemedActivity() {
                     }
                     norm(item.countryCode) == "br" && correctKind && item.hasLatitude() && item.hasLongitude()
                 }.distinctBy { it.latitude to it.longitude }.singleOrNull()
-                if (selected != null) result(selected.latitude, selected.longitude)?.let { return it }
+                if (selected != null) result(selected.latitude, selected.longitude, verifiedHouse(selected.thoroughfare, selected.subThoroughfare))?.let { return it }
             }
         } catch (e: Exception) {
             Log.w("Geocoding", "Consulta do Android indisponível (${e.javaClass.simpleName}).")
@@ -1944,7 +2343,7 @@ class MainActivity : ThemedActivity() {
                 if (wait > 0L) Thread.sleep(wait)
                 lastPublicGeocodeAt = android.os.SystemClock.elapsedRealtime()
                 val query = URLEncoder.encode(clean, "UTF-8")
-                val url = URL("https://nominatim.openstreetmap.org/search?format=json&q=$query&limit=1&countrycodes=br")
+                val url = URL("https://nominatim.openstreetmap.org/search?format=json&q=$query&limit=1&countrycodes=br&addressdetails=1")
                 conn = (url.openConnection() as HttpURLConnection).apply {
                     setRequestProperty("User-Agent", "inDriveAnalyzer1.0 (Android)")
                     connectTimeout = 3000
@@ -1952,7 +2351,11 @@ class MainActivity : ThemedActivity() {
                 }
                 if (conn.responseCode != 200) return@synchronized null
                 val item = JSONArray(conn.inputStream.bufferedReader().use { it.readText() }).optJSONObject(0)
-                item?.let { result(it.getDouble("lat"), it.getDouble("lon")) }
+                item?.let {
+                    val address = it.optJSONObject("address")
+                    result(it.getDouble("lat"), it.getDouble("lon"),
+                        verifiedHouse(address?.optString("road"), address?.optString("house_number")))
+                }
             } catch (e: InterruptedException) {
                 Thread.currentThread().interrupt()
                 null
@@ -2164,6 +2567,14 @@ class MainActivity : ThemedActivity() {
         })
         toolsContainer.addView(splitBtn)
         toolsContainer.addView(advSettingsBtn)
+        toolsContainer.addView(Button(this).apply {
+            text = "Editar região no mapa"
+            isEnabled = regionCommitted != null
+            setOnClickListener {
+                dialog?.dismiss()
+                startRegionMapEdit()
+            }
+        })
         dialogView.addView(toolsContainer)
 
         // --- Seção: Exibição do Mapa ---

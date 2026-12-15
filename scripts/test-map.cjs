@@ -15,6 +15,8 @@ const mapEvents = {};
 const inputEvents = {};
 const mapContainer = {style: {}, addEventListener(type, handler) { inputEvents[type] = handler; }};
 const pins = [];
+const regionPreviews = [];
+const regionBounds = {type:'region'};
 const fits = [];
 const addressRequests = new Map();
 const map = {setView() { return this; }, removeLayer(layer) { layers.delete(layer); }, invalidateSize() {}, flyTo() {},
@@ -26,14 +28,16 @@ let failRoute = false;
 let delayRoute;
 function overlay(kind, options) {
     const layer = {kind, options, events: {}, addTo() { overlays.push(this); return this; },
-        setLatLng(coords) { this.coords = coords; return this; }, bindPopup() { return this; }, bindTooltip(text) { this.tooltip = text; return this; },
+        getLatLng() { return {lat:this.coords[0],lng:this.coords[1]}; }, setLatLng(coords) { this.coords = coords; return this; }, bindPopup() { return this; }, bindTooltip(text) { this.tooltip = text; return this; },
         on(event, fn) { this.events[event] = fn; return this; }, setLatLngs(latlngs) { this.latlngs = latlngs; return this; }, setStyle() {}, bringToFront() {}};
     return layer;
 }
+const wheelTimers = [];
 const context = {
-    console, setTimeout() { return 0; }, clearTimeout() {}, Promise,
+    console, setTimeout(fn, ms) { if (ms === 120) wheelTimers.push(fn); return 0; }, clearTimeout() {}, Promise,
     document: {head: {appendChild() {}}, createElement() { return {}; }, getElementById() { return status; }},
     AndroidBridge: {onMapReady() { ready++; }, openRide(payload) { selections.push(JSON.parse(payload)); },
+        onRegionPreview(...args) { regionPreviews.push(args); },
         proposeDirectionPin(lat, lng) { pins.push([lat, lng]); }},
     fetch(url) {
         if (url.includes('nominatim')) return new Promise(resolve => addressRequests.set(new URL(url).searchParams.get('q'), resolve));
@@ -43,6 +47,7 @@ const context = {
     },
     L: {
         map() { return map; }, divIcon(options) { return options; },
+        circle(coords, options) { return Object.assign(overlay('circle', options).setLatLng(coords), {getBounds:()=>regionBounds, bringToBack(){}, setRadius(radius){this.radius=radius;}}); },
         marker(coords, options) { return overlay('marker', options).setLatLng(coords); },
         polyline(coords, options) { return overlay('line', options); },
         featureGroup: function(layers) { this.getBounds = () => ({ isValid: () => layers.length > 0, layers }); },
@@ -184,4 +189,40 @@ async function viewportTests() {
     context.setDirectionPin(false, manual);
     assert(has(driver) && has(manual), 'changing target re-enables framing with no ride');
 }
-selectionTests().then(viewportTests).catch(error => { console.error(error); process.exitCode = 1; });
+async function regionTests() {
+    mapEvents.dragend();
+    wheelTimers.splice(0).forEach(fn => fn());
+    const center = [-23.51, -46.71];
+    const ride = {pickup:'Rua das Flores, 90', dropoff:'Rua das Pedras, 55', price:21,pLat:-23.61,pLng:-46.66,dLat:-23.67,dLng:-46.54};
+    const render = rows => context.updateMultiRouteMap(JSON.stringify(rows));
+    context.setRegionFilter(true, center, 1200, false);
+    assert.equal(fits.at(-1).bounds, regionBounds, 'activation fits the whole circle');
+    const first = fits.length;
+    context.updateDriverLocation(...center);
+    render([]);
+    assert.equal(fits.length, first, 'GPS and resending the same offers do not refit');
+    mapEvents.dragstart();
+    render([ride]);
+    assert.equal(fits.length, first, 'wait during manual drag');
+    mapEvents.dragend();
+    assert.equal(fits.length, first+1, 'one fit after the drag for new visible offers');
+    render([ride]);
+    assert.equal(fits.length, first+1, 'same offers never fit again');
+    const sent = selections.length;
+    render([{...ride,regionUnverified:true}]);
+    assert.equal(fits.length, first+1,'metadata does not change the visible set');
+    const unverified = overlays.filter(o=>o.options?.icon?.html?.includes('Não verificada')).at(-1);
+    assert(unverified, 'map labels a plotted unverified offer');
+    unverified.events.click();
+    assert.equal(selections.length,sent,'an unverified offer cannot open inDrive');
+    context.setRegionFilter(true, center, 1600, true);
+    const handles = overlays.filter(o=>o.options?.draggable);
+    assert.equal(handles.length,2,'only explicit edit creates handles');
+    handles[0].setLatLng([-23.49,-46.69]);
+    handles[0].events.drag();
+    handles[0].events.dragend();
+    assert.deepEqual(regionPreviews.at(-1),[-23.49,-46.69,1600]);
+    context.setRegionFilter(true, [-23.49,-46.69], 1600, false);
+    assert.equal(fits.at(-1).bounds,regionBounds,'confirmed center fits again');
+}
+selectionTests().then(viewportTests).then(regionTests).catch(error => { console.error(error); process.exitCode = 1; });
