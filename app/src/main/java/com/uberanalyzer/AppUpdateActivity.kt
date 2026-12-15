@@ -3,6 +3,7 @@ package com.uberanalyzer
 import android.app.DownloadManager
 import android.content.ClipData
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -11,11 +12,23 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Typeface
+import android.graphics.drawable.ClipDrawable
+import android.graphics.drawable.LayerDrawable
+import android.graphics.drawable.RippleDrawable
+import android.view.Gravity
+import android.view.View
 import android.widget.Button
+import android.widget.ProgressBar
+import android.widget.Space
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.content.FileProvider
+import com.uberanalyzer.update.AppRelease
 import com.uberanalyzer.update.ReleaseClient
 import com.uberanalyzer.update.ReleasePolicy
 import java.io.File
@@ -28,6 +41,30 @@ class AppUpdateActivity : ThemedActivity() {
     private val worker = Executors.newSingleThreadExecutor()
     private val prefs by lazy { getSharedPreferences("app_update", MODE_PRIVATE) }
     private val downloads by lazy { getSystemService(DOWNLOAD_SERVICE) as DownloadManager }
+    private enum class Phase {
+        CHECKING, CURRENT, AVAILABLE, DOWNLOADING, VALIDATING, READY,
+        PERMISSION, CONFIRM_ANDROID, NOT_INSTALLED, ERROR, CANCELLED
+    }
+
+    private val palette by lazy { UiDesign.palette(this) }
+    // The update screen has a single semantic green treatment in all three layouts.
+    private val dark by lazy { Color.luminance(palette.background) <= .5f }
+    private val screenColor get() = if (dark) palette.background else Color.rgb(250, 251, 250)
+    private val cardColor get() = if (dark) Color.rgb(23, 41, 35) else Color.rgb(241, 247, 243)
+    private val greenText get() = if (dark) Color.rgb(171, 235, 190) else Color.rgb(12, 75, 34)
+    private val greenWash get() = if (dark) Color.rgb(36, 75, 55) else Color.rgb(211, 241, 218)
+    private val greenFill get() = if (dark) Color.rgb(151, 222, 174) else Color.rgb(27, 88, 52)
+    private val greenTrack get() = if (dark) Color.rgb(46, 87, 64) else Color.rgb(211, 232, 217)
+    private var candidate: AppRelease? = null
+    private lateinit var heading: TextView
+    private lateinit var installedVersion: TextView
+    private lateinit var availableVersion: TextView
+    private lateinit var newVersionColumn: LinearLayout
+    private lateinit var versionDivider: View
+    private lateinit var sizeLabel: TextView
+    private lateinit var progressRow: LinearLayout
+    private lateinit var progress: ProgressBar
+    private lateinit var percentLabel: TextView
     private lateinit var status: TextView
     private lateinit var action: Button
     private lateinit var cancel: Button
@@ -45,43 +82,182 @@ class AppUpdateActivity : ThemedActivity() {
         UiDesign.applyWindow(this)
         waitingPermission = savedInstanceState?.getBoolean("permission") ?: false
         installerOpened = savedInstanceState?.getBoolean("installer") ?: false
-        val padding = (24 * resources.displayMetrics.density).toInt()
+        window.statusBarColor = screenColor
+        window.navigationBarColor = screenColor
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(padding, padding, padding, padding)
-            setBackgroundColor(UiDesign.palette(this@AppUpdateActivity).background)
+            setPadding(dp(14), dp(8), dp(14), dp(16))
+            setBackgroundColor(screenColor)
         }
-        root.addView(TextView(this).apply {
-            text = "⬇️ Atualizar aplicativo"
-            textSize = 22f
-            setTextColor(UiDesign.palette(this@AppUpdateActivity).text)
-        })
-        root.addView(TextView(this).apply {
-            text = "v${packageManager.getPackageInfo(packageName, 0).versionName}\nA atualização mantém seus dados. Confirme a instalação quando o Android solicitar."
-            setTextColor(UiDesign.palette(this@AppUpdateActivity).text)
-            setPadding(0, padding, 0, padding)
-        })
-        status = TextView(this).apply { setTextColor(UiDesign.palette(this@AppUpdateActivity).text); textSize = 16f }
-        action = Button(this).apply {
-            text = "Verificar atualização"
-            background = UiDesign.rounded(this@AppUpdateActivity, UiDesign.palette(this@AppUpdateActivity).accent, UiDesign.palette(this@AppUpdateActivity).radiusDp)
-            setTextColor(UiDesign.palette(this@AppUpdateActivity).background)
-            setOnClickListener { installerOpened = false; resumeDownloadOrCheck() }
+        val header = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        header.addView(button(false).apply {
+            text = "‹"
+            textSize = 30f
+            setTextColor(palette.text)
+            contentDescription = "Voltar"
+            setPadding(0, 0, 0, 0)
+            setOnClickListener { finish() }
+        }, LinearLayout.LayoutParams(dp(48), -2))
+        header.addView(label("Atualização do app", 20f, palette.text, true).apply {
+            markHeading(this)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        root.addView(header)
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(16), dp(22), dp(16), dp(18))
+            background = UiDesign.rounded(this@AppUpdateActivity, cardColor, 20)
         }
-        cancel = Button(this).apply {
-            text = "Cancelar download"
-            background = UiDesign.rounded(this@AppUpdateActivity, UiDesign.palette(this@AppUpdateActivity).surface, UiDesign.palette(this@AppUpdateActivity).radiusDp, UiDesign.palette(this@AppUpdateActivity).outline)
-            setTextColor(UiDesign.palette(this@AppUpdateActivity).text)
-            setOnClickListener {
-                handler.removeCallbacks(poll)
-                clearDownload()
-                show("Download cancelado.")
+        val glyph = object : View(this) {
+            private val pen = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = greenText
+                strokeWidth = dp(3).toFloat()
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+            }
+
+            override fun onDraw(canvas: Canvas) {
+                super.onDraw(canvas)
+                val center = width / 2f
+                val middle = height / 2f
+                val wing = dp(8).toFloat()
+                canvas.drawLine(center, middle - dp(12), center, middle + dp(6), pen)
+                canvas.drawLine(center - wing, middle, center, middle + dp(7), pen)
+                canvas.drawLine(center + wing, middle, center, middle + dp(7), pen)
+                canvas.drawLine(center - dp(11), middle + dp(13), center + dp(11), middle + dp(13), pen)
+            }
+        }.apply {
+            background = UiDesign.rounded(this@AppUpdateActivity, greenWash, 32)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        card.addView(glyph, LinearLayout.LayoutParams(dp(62), dp(62)))
+        heading = label("", 24f, palette.text, true).apply { gravity = Gravity.CENTER }
+        markHeading(heading)
+        card.addView(heading, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+
+        val versions = LinearLayout(this).apply { gravity = Gravity.CENTER }
+        val installedColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            addView(label("Instalada", 14f, palette.secondary))
+        }
+        installedVersion = label("", 20f, palette.text, true).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(6), dp(5), dp(6), dp(5))
+        }
+        installedColumn.addView(installedVersion)
+        versionDivider = View(this).apply {
+            setBackgroundColor(greenTrack)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        newVersionColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            addView(label("Nova versão", 14f, greenText))
+        }
+        availableVersion = label("", 20f, greenText, true).apply {
+            gravity = Gravity.CENTER
+            background = UiDesign.rounded(this@AppUpdateActivity, greenWash, 9)
+            setPadding(dp(8), dp(5), dp(8), dp(5))
+        }
+        newVersionColumn.addView(availableVersion)
+        versions.addView(installedColumn, LinearLayout.LayoutParams(0, -2, 1f))
+        versions.addView(versionDivider, LinearLayout.LayoutParams(dp(1), dp(42)))
+        versions.addView(newVersionColumn, LinearLayout.LayoutParams(0, -2, 1f))
+        versions.addOnLayoutChangeListener { _, left, _, right, _, _, _, _, _ ->
+            val stacked = right - left < dp((250 * resources.configuration.fontScale.coerceAtLeast(1f)).toInt())
+            val orientation = if (stacked) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+            if (versions.orientation != orientation) {
+                versions.orientation = orientation
+                installedColumn.layoutParams = if (stacked) LinearLayout.LayoutParams(-1, -2)
+                    else LinearLayout.LayoutParams(0, -2, 1f)
+                newVersionColumn.layoutParams = if (stacked) LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) }
+                    else LinearLayout.LayoutParams(0, -2, 1f)
+                versionDivider.layoutParams = if (stacked) LinearLayout.LayoutParams(dp(48), dp(1)).apply { topMargin = dp(6) }
+                    else LinearLayout.LayoutParams(dp(1), dp(42))
             }
         }
-        root.addView(status)
-        root.addView(action)
-        root.addView(cancel)
-        setContentView(ScrollView(this).apply { addView(root) })
+        card.addView(versions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(22) })
+        sizeLabel = label("", 13f, palette.secondary).apply { gravity = Gravity.CENTER }
+        card.addView(sizeLabel, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
+
+        progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progressDrawable = LayerDrawable(arrayOf(
+                UiDesign.rounded(this@AppUpdateActivity, greenTrack, 8),
+                ClipDrawable(UiDesign.rounded(this@AppUpdateActivity, greenFill, 8), Gravity.START, ClipDrawable.HORIZONTAL)
+            )).apply {
+                setId(0, android.R.id.background)
+                setId(1, android.R.id.progress)
+            }
+            indeterminateTintList = ColorStateList.valueOf(greenFill)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        progressRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        progressRow.addView(progress, LinearLayout.LayoutParams(0, dp(12), 1f))
+        percentLabel = label("", 16f, greenText, true)
+        progressRow.addView(percentLabel, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(12) })
+        card.addView(progressRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(20) })
+
+        action = button(true).apply {
+            setOnClickListener {
+                if (busy) return@setOnClickListener
+                installerOpened = false
+                val release = candidate
+                if (release != null && downloadId == -1L) startDownload(release)
+                else resumeDownloadOrCheck()
+            }
+        }
+        cancel = button(false).apply {
+            text = "Cancelar download"
+            setOnClickListener {
+                if (busy || downloadId == -1L) return@setOnClickListener
+                handler.removeCallbacks(poll)
+                clearDownload()
+                show(Phase.CANCELLED, "Você pode consultar novamente quando quiser.")
+            }
+        }
+        card.addView(action, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
+        card.addView(cancel, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+        status = label("", 14f, palette.secondary).apply {
+            gravity = Gravity.CENTER
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        card.addView(status, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        root.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        setContentView(ScrollView(this).apply {
+            isFillViewport = true
+            addView(root)
+        })
+        show(Phase.CHECKING, "Consultando o repositório oficial.")
+    }
+
+    private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
+
+    private fun markHeading(view: View) {
+        if (Build.VERSION.SDK_INT >= 28) view.isAccessibilityHeading = true
+    }
+
+    private fun label(value: String, size: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
+        text = value
+        textSize = size
+        setTextColor(color)
+        if (bold) typeface = Typeface.DEFAULT_BOLD
+    }
+
+    private fun button(primary: Boolean) = Button(this).apply {
+        isAllCaps = false
+        minHeight = dp(48)
+        setPadding(dp(12), dp(8), dp(12), dp(8))
+        background = RippleDrawable(
+            ColorStateList.valueOf(if (primary && !dark) 0x33FFFFFF else 0x330E7437),
+            if (primary) UiDesign.rounded(this@AppUpdateActivity, greenFill, 11) else null,
+            UiDesign.rounded(this@AppUpdateActivity, Color.WHITE, 11)
+        )
+        typeface = Typeface.DEFAULT_BOLD
+        textSize = 17f
+        setTextColor(if (primary) if (dark) Color.rgb(13, 46, 24) else Color.WHITE else greenText)
     }
 
     override fun onResume() {
@@ -91,9 +267,18 @@ class AppUpdateActivity : ThemedActivity() {
             waitingPermission -> {
                 waitingPermission = false
                 if (packageManager.canRequestPackageInstalls()) resumeDownloadOrCheck()
-                else show("Autorize este app a instalar atualizações para continuar.", "Instalar atualização")
+                else show(Phase.PERMISSION, "Autorize o inDrive Analyzer na tela do Android para continuar.", "Continuar instalação")
             }
-            installerOpened -> show("Se a instalação foi cancelada, toque abaixo para tentar novamente.", "Instalar atualização")
+            installerOpened -> {
+                val tag = prefs.getString("tag", "").orEmpty()
+                if (tag.isNotBlank() && !ReleasePolicy.isNewer(tag, installedCode())) {
+                    installerOpened = false
+                    clearDownload()
+                    show(Phase.CURRENT, "A versão instalada já está atualizada.")
+                } else {
+                    show(Phase.NOT_INSTALLED, "A versão instalada não mudou.", "Tentar instalar")
+                }
+            }
             readyToInstall -> install()
             !started || downloadId != -1L -> { started = true; resumeDownloadOrCheck() }
         }
@@ -117,12 +302,58 @@ class AppUpdateActivity : ThemedActivity() {
         super.onDestroy()
     }
 
-    private fun show(message: String, label: String = "Verificar novamente") {
-        status.text = message
-        action.text = label
+    private fun show(
+        phase: Phase,
+        message: String,
+        label: String? = null,
+        percent: Int? = null
+    ) {
+        heading.text = when (phase) {
+            Phase.CHECKING -> "Verificando atualizações"
+            Phase.CURRENT -> "Você está em dia"
+            Phase.AVAILABLE -> "Atualização disponível"
+            Phase.DOWNLOADING -> "Baixando atualização"
+            Phase.VALIDATING -> "Verificando o arquivo"
+            Phase.READY -> "Pronto para instalar"
+            Phase.PERMISSION -> "Permissão de instalação"
+            Phase.CONFIRM_ANDROID -> "Confirme no Android"
+            Phase.NOT_INSTALLED -> "Atualização ainda não instalada"
+            Phase.ERROR -> "Não foi possível atualizar"
+            Phase.CANCELLED -> "Download cancelado"
+        }
+        val installed = packageManager.getPackageInfo(packageName, 0).versionName ?: installedCode().toString()
+        installedVersion.text = versionLabel(installed)
+        val tag = candidate?.tag ?: prefs.getString("tag", null).takeIf { downloadId != -1L }
+        val size = candidate?.size ?: prefs.getLong("size", -1L)
+        newVersionColumn.visibility = if (tag.isNullOrBlank()) View.GONE else View.VISIBLE
+        versionDivider.visibility = newVersionColumn.visibility
+        availableVersion.text = tag?.let(::versionLabel).orEmpty()
+        sizeLabel.visibility = if (!tag.isNullOrBlank() && size > 0) View.VISIBLE else View.GONE
+        sizeLabel.text = if (size > 0) android.text.format.Formatter.formatShortFileSize(this, size) else ""
+        val detail = if (phase == Phase.AVAILABLE) "Seus dados são mantidos." else message
+        status.visibility = if (detail.isBlank()) View.GONE else View.VISIBLE
+        if (status.text.toString() != detail) status.text = detail
+        val inProgress = phase == Phase.CHECKING || phase == Phase.DOWNLOADING || phase == Phase.VALIDATING
+        progressRow.visibility = if (inProgress) View.VISIBLE else View.GONE
+        val indeterminate = percent == null
+        if (progress.isIndeterminate != indeterminate) progress.isIndeterminate = indeterminate
+        if (percent != null) progress.progress = percent
+        percentLabel.text = percent?.let { "$it%" }.orEmpty()
+        percentLabel.visibility = if (percent != null) View.VISIBLE else View.GONE
+        val primary = label ?: when (phase) {
+            Phase.AVAILABLE -> "Baixar atualização"
+            Phase.CURRENT, Phase.CANCELLED -> "Verificar novamente"
+            Phase.ERROR -> "Tentar novamente"
+            else -> null
+        }
+        action.visibility = if (primary == null) View.GONE else View.VISIBLE
+        if (primary != null) action.text = primary
         action.isEnabled = !busy
+        cancel.visibility = if (phase == Phase.DOWNLOADING && downloadId != -1L) View.VISIBLE else View.GONE
         cancel.isEnabled = !busy && downloadId != -1L
     }
+
+    private fun versionLabel(raw: String) = raw.removePrefix("v").removePrefix("V")
 
     private fun <T> background(task: () -> T, failure: () -> Unit = {}, success: (T) -> Unit) {
         busy = true
@@ -135,7 +366,7 @@ class AppUpdateActivity : ThemedActivity() {
                 busy = false
                 result.fold(success, { error ->
                     failure()
-                    show(if (error is IllegalStateException) error.message ?: "Falha na atualização."
+                    show(Phase.ERROR, if (error is IllegalStateException) error.message ?: "Falha na atualização."
                         else "Não foi possível atualizar. Verifique a conexão e o espaço livre e tente novamente.")
                 })
             }
@@ -147,29 +378,19 @@ class AppUpdateActivity : ThemedActivity() {
         handler.removeCallbacks(poll)
         val id = downloadId
         if (id == -1L) {
-            show("Consultando a release do projeto…")
+            val available = candidate
+            if (available != null && ReleasePolicy.isNewer(available.tag, installedCode())) {
+                show(Phase.AVAILABLE, "A atualização mantém seus dados. Depois do download, confirme a instalação no Android.")
+                return
+            }
+            candidate = null
+            show(Phase.CHECKING, "Consultando o repositório oficial.")
             background(task = { ReleaseClient.latest() }) { release ->
                 if (!ReleasePolicy.isNewer(release.tag, installedCode())) {
-                    show("Seu aplicativo já está atualizado.")
+                    show(Phase.CURRENT, "Seu aplicativo já está atualizado.")
                 } else {
-                    try {
-                        val file = apkFile()
-                        file.parentFile?.mkdirs()
-                        check(!file.exists() || file.delete()) { "Não foi possível preparar o download." }
-                        val request = DownloadManager.Request(Uri.parse(release.url))
-                            .setTitle("Atualização ${release.tag}")
-                            .setDescription("inDrive Mapa Rotas")
-                            .setMimeType("application/vnd.android.package-archive")
-                            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                            .setDestinationUri(Uri.fromFile(file))
-                        val newId = downloads.enqueue(request)
-                        if (!prefs.edit().putLong("download_id", newId).putString("tag", release.tag)
-                                .putString("digest", release.digest).putLong("size", release.size).commit()) {
-                            downloads.remove(newId)
-                            error("Não foi possível salvar o estado do download.")
-                        }
-                        resumeDownloadOrCheck()
-                    } catch (_: Exception) { show("Não foi possível iniciar o download. Verifique o espaço livre.") }
+                    candidate = release
+                    show(Phase.AVAILABLE, "A atualização mantém seus dados. Depois do download, confirme a instalação no Android.")
                 }
             }
             return
@@ -178,31 +399,60 @@ class AppUpdateActivity : ThemedActivity() {
             downloads.query(DownloadManager.Query().setFilterById(id)).use { cursor ->
                 if (cursor == null || !cursor.moveToFirst()) {
                     clearDownload()
-                    show("O download não está mais disponível. Tente novamente.")
+                    show(Phase.ERROR, "O download não está mais disponível. Tente novamente.")
                     return
                 }
                 when (cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))) {
                     DownloadManager.STATUS_SUCCESSFUL -> validateAndInstall()
                     DownloadManager.STATUS_FAILED -> {
                         clearDownload()
-                        show("O download falhou. Verifique a conexão e o espaço livre.")
+                        show(Phase.ERROR, "O download falhou. Verifique a conexão e o espaço livre.")
                     }
                     else -> {
                         val done = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR))
                         val total = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
                         if (done > ReleasePolicy.MAX_APK_BYTES || total > ReleasePolicy.MAX_APK_BYTES) {
                             clearDownload()
-                            show("O arquivo excede o tamanho permitido.")
+                            show(Phase.ERROR, "O arquivo excede o tamanho permitido.")
                             return
                         }
-                        val percent = if (total > 0) " ${(100 * done / total).coerceIn(0, 100)}%" else ""
-                        show("Baixando atualização…$percent\nO download continuará se você sair desta tela.", "Download em andamento")
-                        action.isEnabled = false
+                        val percent = if (total > 0) (100 * done / total).coerceIn(0, 100).toInt() else null
+                        show(Phase.DOWNLOADING, "", percent = percent)
                         if (resumed) handler.postDelayed(poll, 700L)
                     }
                 }
             }
-        } catch (_: Exception) { show("Não foi possível consultar o download. Tente novamente.") }
+        } catch (_: Exception) { show(Phase.ERROR, "Não foi possível consultar o download. Tente novamente.") }
+    }
+
+    private fun startDownload(release: AppRelease) {
+        if (busy || downloadId != -1L) return
+        if (!ReleasePolicy.isNewer(release.tag, installedCode())) {
+            candidate = null
+            show(Phase.CURRENT, "Seu aplicativo já está atualizado.")
+            return
+        }
+        try {
+            val file = apkFile()
+            file.parentFile?.mkdirs()
+            check(!file.exists() || file.delete()) { "Não foi possível preparar o download." }
+            val request = DownloadManager.Request(Uri.parse(release.url))
+                .setTitle("Atualização ${release.tag}")
+                .setDescription("inDrive Mapa Rotas")
+                .setMimeType("application/vnd.android.package-archive")
+                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                .setDestinationUri(Uri.fromFile(file))
+            val newId = downloads.enqueue(request)
+            if (!prefs.edit().putLong("download_id", newId).putString("tag", release.tag)
+                    .putString("digest", release.digest).putLong("size", release.size).commit()) {
+                downloads.remove(newId)
+                error("Não foi possível salvar o estado do download.")
+            }
+            candidate = null
+            resumeDownloadOrCheck()
+        } catch (_: Exception) {
+            show(Phase.ERROR, "Não foi possível iniciar o download. Verifique o espaço livre.")
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -228,12 +478,12 @@ class AppUpdateActivity : ThemedActivity() {
         val tag = prefs.getString("tag", "").orEmpty()
         if (!ReleasePolicy.isNewer(tag, installedCode())) {
             clearDownload()
-            show("Seu aplicativo já está atualizado.")
+            show(Phase.CURRENT, "Seu aplicativo já está atualizado.")
             return
         }
         val expectedSize = prefs.getLong("size", -1L)
         val expectedDigest = prefs.getString("digest", "").orEmpty()
-        show("Verificando o APK baixado…")
+        show(Phase.VALIDATING, "Conferindo a integridade e a assinatura do arquivo.")
         background(task = {
             val file = apkFile()
             check(file.isFile && file.length() == expectedSize && file.length() in 1..ReleasePolicy.MAX_APK_BYTES) {
@@ -256,7 +506,7 @@ class AppUpdateActivity : ThemedActivity() {
             check((archive.applicationInfo?.minSdkVersion ?: Int.MAX_VALUE) <= Build.VERSION.SDK_INT) { "Esta atualização exige uma versão mais recente do Android." }
         }, failure = { clearDownload() }) {
             readyToInstall = true
-            if (resumed) install() else show("Download concluído. Pronto para instalar.", "Instalar atualização")
+            if (resumed) install() else show(Phase.READY, "Arquivo verificado. Confirme a instalação no Android.", "Instalar atualização")
         }
     }
 
@@ -265,7 +515,7 @@ class AppUpdateActivity : ThemedActivity() {
         try {
             if (!packageManager.canRequestPackageInstalls()) {
                 waitingPermission = true
-                show("Permita atualizações deste aplicativo na tela do Android para continuar.", "Instalar atualização")
+                show(Phase.PERMISSION, "Permita atualizações deste aplicativo na tela do Android para continuar.")
                 startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
                 return
             }
@@ -276,11 +526,12 @@ class AppUpdateActivity : ThemedActivity() {
                 clipData = ClipData.newRawUri("Atualização", uri)
             }
             installerOpened = true
+            show(Phase.CONFIRM_ANDROID, "Toque em Instalar na janela do Android para concluir.")
             startActivity(intent)
         } catch (_: Exception) {
             waitingPermission = false
             installerOpened = false
-            show("Não foi possível abrir o instalador. Verifique se a instalação de apps está permitida.", "Tentar instalar")
+            show(Phase.ERROR, "Não foi possível abrir o instalador. Verifique se a instalação de apps está permitida.", "Tentar instalar")
         }
     }
 
