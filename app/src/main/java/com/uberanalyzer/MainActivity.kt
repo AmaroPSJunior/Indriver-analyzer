@@ -87,6 +87,7 @@ class MainActivity : ThemedActivity() {
     private data class RegionSelection(val center: RegionPoint, val radiusKm: Double)
     private val regionPreferences by lazy { getSharedPreferences("region_filter", MODE_PRIVATE) }
     private var regionCommitted: RegionSelection? = null
+    private var regionProof: Pair<String, (String) -> Unit>? = null
     private var regionDraft: RegionSelection? = null
     private var lastRegionGps: Location? = null
     private lateinit var regionFilterButton: Button
@@ -653,6 +654,15 @@ class MainActivity : ThemedActivity() {
             }
 
             @android.webkit.JavascriptInterface
+            fun onRegionGeometryVerdicts(token: String, verdicts: String) {
+                runOnUiThread {
+                    if (isDestroyed || isFinishing || webView.url != "https://indrive-analyzer.invalid/") return@runOnUiThread
+                    if (verdicts.length > 16_384) return@runOnUiThread
+                    regionProof?.takeIf { it.first == token }?.second?.invoke(verdicts)
+                }
+            }
+
+            @android.webkit.JavascriptInterface
             fun onRegionPreview(latitude: Double, longitude: Double, radiusMeters: Double) {
                 runOnUiThread {
                     if (regionDraft == null || isDestroyed || isFinishing) return@runOnUiThread
@@ -723,8 +733,12 @@ class MainActivity : ThemedActivity() {
                 callback?.invoke(origin, true, false)
             }
         }
-        webView.webViewClient = WebViewClient()
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: android.webkit.WebResourceRequest): Boolean =
+                request.isForMainFrame && request.url.toString() != "https://indrive-analyzer.invalid/"
+        }
         val mapProvidersJs = assets.open("map-providers.js").bufferedReader().use { it.readText() }
+        val regionGeometryJs = assets.open("region-geometry.js").bufferedReader().use { it.readText() }
         val mapPalette = UiDesign.palette(this)
         val cssColor = { value: Int -> String.format(Locale.US, "#%06X", value and 0xFFFFFF) }
         val mapBgCss = cssColor(mapPalette.background)
@@ -802,6 +816,7 @@ class MainActivity : ThemedActivity() {
                     function initializeMap() {
                     var map = L.map('map', {zoomControl: false}).setView([-23.56168, -46.65598], 13);
                     ${mapProvidersJs}
+                    ${regionGeometryJs}
 
                     function escapeHtml(value) {
                         return String(value).replace(/[&<>"']/g, function(c) {
@@ -1038,13 +1053,45 @@ class MainActivity : ThemedActivity() {
                         return request;
                     }
 
+                    var regionProofBatch = null;
+                    function geometryUrl(r) {
+                        return 'https://router.project-osrm.org/route/v1/driving/' + r.pLng + ',' + r.pLat + ';' + r.dLng + ',' + r.dLat + '?overview=full&geometries=geojson';
+                    }
+                    window.verifyRegionGeometry = function(token, center, radiusMeters, json) {
+                        var rows;
+                        try { rows = JSON.parse(json); } catch(e) { return; }
+                        var batch = {token:token, rows:rows, verified:new Map()};
+                        regionProofBatch = batch;
+                        Promise.all(rows.map(function(row) {
+                            return streetGeometry(geometryUrl(row)).then(function(coords) {
+                                if (!regionGeometryInside(center,radiusMeters,coords) ||
+                                    map.distance([row.pLat,row.pLng],coords[0]) > 100 ||
+                                    map.distance([row.dLat,row.dLng],coords[coords.length-1]) > 100 ||
+                                    !regionGeometryInside(center,radiusMeters,[[row.pLat,row.pLng],coords[0]]) ||
+                                    !regionGeometryInside(center,radiusMeters,[coords[coords.length-1],[row.dLat,row.dLng]])) return null;
+                                batch.verified.set(row.regionId,coords);
+                                return row.regionId;
+                            }).catch(function() { return null; });
+                        })).then(function(ids) {
+                            if (batch !== regionProofBatch || !AndroidBridge.onRegionGeometryVerdicts) return;
+                            AndroidBridge.onRegionGeometryVerdicts(token,JSON.stringify(ids.filter(function(id){return id!==null;})));
+                        });
+                    };
+                    window.commitRegionGeometry = function(token, ids) {
+                        var batch = regionProofBatch;
+                        if (!batch || batch.token !== token) return;
+                        var accepted = new Set(ids);
+                        var rows = batch.rows.filter(function(r) { return accepted.has(r.regionId) && batch.verified.has(r.regionId); });
+                        updateMultiRouteMap(JSON.stringify(rows),batch.verified);
+                    };
                     var lastRouteJson = '[]';
                     var needsStreetRetry = false;
                     window.addEventListener('online', function() {
                         if (needsStreetRetry) updateMultiRouteMap(lastRouteJson);
                     });
-                    function updateMultiRouteMap(routesJsonStr) {
-                        lastRouteJson = routesJsonStr;
+                    function updateMultiRouteMap(routesJsonStr, approvedGeometry) {
+                        lastRouteJson = approvedGeometry ? '[]' : routesJsonStr;
+                        if (!approvedGeometry) regionProofBatch = null;
                         needsStreetRetry = false;
                         var generation = ++mapGeneration;
                         var routes = [];
@@ -1126,8 +1173,8 @@ class MainActivity : ThemedActivity() {
                                     iconAnchor: [16, 16]
                                 });
 
-                                var hasPickup = r.pLat && r.pLng && Math.abs(r.pLat) > 0.001 && Math.abs(r.pLng) > 0.001 && isRealAddressJS(r.pickup);
-                                var hasDropoff = r.dLat && r.dLng && Math.abs(r.dLat) > 0.001 && Math.abs(r.dLng) > 0.001 && isRealAddressJS(r.dropoff);
+                                var hasPickup = approvedGeometry || (r.pLat && r.pLng && Math.abs(r.pLat) > 0.001 && Math.abs(r.pLng) > 0.001 && isRealAddressJS(r.pickup));
+                                var hasDropoff = approvedGeometry || (r.dLat && r.dLng && Math.abs(r.dLat) > 0.001 && Math.abs(r.dLng) > 0.001 && isRealAddressJS(r.dropoff));
 
                                 if (hasPickup || hasDropoff) regionIdentities.push(JSON.stringify([r.pickup,r.dropoff,r.price]));
                                 if (hasPickup) {
@@ -1144,7 +1191,7 @@ class MainActivity : ThemedActivity() {
 
                                 // A neighborhood center is a hint, not an endpoint for a street route.
                                 if (hasPickup && hasDropoff && !r.pApprox && !r.dApprox) {
-                                    var osrmUrl = 'https://router.project-osrm.org/route/v1/driving/' + r.pLng + ',' + r.pLat + ';' + r.dLng + ',' + r.dLat + '?overview=full&geometries=geojson';
+                                    var osrmUrl = geometryUrl(r);
                                     // Keep a hit target available immediately, but do not draw a
                                     // misleading straight route while the street geometry is loading.
                                     var line = L.polyline([], {
@@ -1156,6 +1203,10 @@ class MainActivity : ThemedActivity() {
                                     line.bindTooltip(escapeHtml(fare) + (r.regionUnverified ? ' · Não verificada' : ''), {permanent: false, sticky: true}).on('click', selectOriginalRide);
                                     nextRouteLayers.push(line);
                                     nextRouteLinesMap[idx] = line;
+                                    if (approvedGeometry) {
+                                        line.setLatLngs(approvedGeometry.get(r.regionId));
+                                        return;
+                                    }
                                     streetGeometry(osrmUrl).then(function(latlngs) {
                                         if (generation === mapGeneration) {
                                             line.setLatLngs(latlngs);
@@ -1710,36 +1761,15 @@ class MainActivity : ThemedActivity() {
             return
         }
 
-        // The queue reflects the reader. Slow/offline maps never delay the price or the cards.
+        // Outside Region, keep cards independent of map/geocoding latency.
         val region = regionCommitted
-        fun regionMatch(route: RouteData): RegionMatch {
-            if (region == null) return RegionMatch.INSIDE
-            fun exact(address: String) = geocodeCache[address]?.takeIf { it.regionVerified && !it.approximate }
-                ?.let { RegionPoint(it.lat, it.lng) }
-            return RegionRadiusPolicy.evaluate(region.center, region.radiusKm, exact(route.pickup), exact(route.dropoff))
-        }
-
-        fun projectRoutes(notifyProfit: Boolean) {
-            val classified = limited.map { it to regionMatch(it) }
-            val visible = classified.filter { it.second != RegionMatch.OUTSIDE }.map { it.first }
-            val uncertain = classified.filter { it.second == RegionMatch.UNVERIFIED }.map { it.first }.toSet()
-            val redraw = notifyProfit || visible != currentActiveRoutes || uncertain != unverifiedRegionRoutes
-            currentActiveRoutes = visible.toMutableList()
-            unverifiedRegionRoutes = uncertain
-            if (redraw) {
-                renderCardsUi(visible, notifyProfit)
-                if (visible.isEmpty() && region != null) {
-                    routesCardsContainer.addView(TextView(this@MainActivity).apply {
-                        text = "Nenhuma corrida verificada dentro da região."
-                        setTextColor(UiDesign.palette(this@MainActivity).secondary)
-                        setPadding(dp(12), dp(8), dp(12), dp(8))
-                    })
-                }
-            }
-        }
-
         titleText.text = getAppVersionName()
-        projectRoutes(notifyProfit = true)
+        if (region == null) {
+            regionProof = null
+            currentActiveRoutes = limited.toMutableList()
+            unverifiedRegionRoutes = emptySet()
+            renderCardsUi(limited)
+        }
         if (!isMapLoaded) {
             pendingRoutes = limited
             return
@@ -1754,20 +1784,35 @@ class MainActivity : ThemedActivity() {
         mapGeocoder.queue.clear()
         val pickups = arrayOfNulls<MapPoint>(inputs.size)
         val dropoffs = arrayOfNulls<MapPoint>(inputs.size)
+        var regionCandidateSignature: String? = null
+        var regionPendingGeocodes = 0
+        var regionEverAnnounced = false
+        fun renderRegionCards(confirmed: List<RouteData>, waiting: Boolean) {
+            currentActiveRoutes = confirmed.toMutableList()
+            unverifiedRegionRoutes = emptySet()
+            renderCardsUi(confirmed, notifyProfit = confirmed.isNotEmpty() && !regionEverAnnounced)
+            if (confirmed.isNotEmpty()) regionEverAnnounced = true
+            if (confirmed.isEmpty()) routesCardsContainer.addView(TextView(this@MainActivity).apply {
+                text = if (waiting) "Verificando rotas…" else "Nenhuma corrida verificada dentro da região."
+                setTextColor(UiDesign.palette(this@MainActivity).secondary)
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+            })
+        }
         fun showMap() {
-            // Preserve holes so the third offer stays orange even when the second has no pin.
-            if (region != null) projectRoutes(notifyProfit = false)
             val payload = JSONArray()
             inputs.forEachIndexed { index, item ->
-                val match = regionMatch(limited[index])
-                if (match == RegionMatch.OUTSIDE) return@forEachIndexed
                 val pickup = pickups[index]
                 val dropoff = dropoffs[index]
+                if (region != null) {
+                    if (RideAddressParser.isApproximate(item.pickup) || RideAddressParser.isApproximate(item.dropoff)) return@forEachIndexed
+                    fun exact(p: MapPoint?) = p?.takeIf { it.regionVerified && !it.approximate }?.let { RegionPoint(it.lat, it.lng) }
+                    if (RegionRadiusPolicy.evaluate(region.center, region.radiusKm, exact(pickup), exact(dropoff)) != RegionMatch.INSIDE) return@forEachIndexed
+                }
                 payload.put(JSONObject().apply {
                     put("pickup", item.pickup)
                     put("dropoff", item.dropoff)
                     put("price", item.price)
-                    if (match == RegionMatch.UNVERIFIED) put("regionUnverified", true)
+                    if (region != null) put("regionId", index)
                     put("pLat", pickup?.lat ?: 0.0)
                     put("pLng", pickup?.lng ?: 0.0)
                     put("dLat", dropoff?.lat ?: 0.0)
@@ -1778,28 +1823,61 @@ class MainActivity : ThemedActivity() {
                     put("dScope", if (RideAddressParser.isStreetWithoutNumber(item.dropoff)) "rua" else "bairro")
                 })
             }
-            pushMapRoutes(payload)
+            if (region == null) {
+                pushMapRoutes(payload)
+                return
+            }
+            val signature = payload.toString()
+            if (signature == regionCandidateSignature) {
+                if (regionProof == null && currentActiveRoutes.isEmpty()) renderRegionCards(emptyList(), regionPendingGeocodes > 0)
+                return
+            }
+            regionCandidateSignature = signature
+            regionProof = null
+            pushMapRoutes(JSONArray())
+            renderRegionCards(emptyList(), payload.length() > 0 || regionPendingGeocodes > 0)
+            if (payload.length() == 0) return
+            val token = java.util.UUID.randomUUID().toString()
+            val candidates = (0 until payload.length()).map { payload.getJSONObject(it).getInt("regionId") }.toSet()
+            regionProof = token to proof@{ raw ->
+                if (regionCommitted != region || routeRenderGeneration != generation) return@proof
+                val ids = runCatching {
+                    val json = JSONArray(raw)
+                    (0 until json.length()).map { json.getInt(it) }.distinct().filter { it in candidates }.sorted()
+                }.getOrElse { emptyList() }
+                regionProof = null
+                if (ids.size < candidates.size) nextMapRetryAt = minOf(nextMapRetryAt, android.os.SystemClock.elapsedRealtime() + 20_000L)
+                renderRegionCards(ids.map { limited[it] }, regionPendingGeocodes > 0)
+                webView.evaluateJavascript("window.commitRegionGeometry(${JSONObject.quote(token)}, ${JSONArray(ids)})", null)
+            }
+            val center = JSONArray().put(region.center.latitude).put(region.center.longitude)
+            val radiusMeters = region.radiusKm.coerceAtMost(21_000.0) * 1000
+            webView.evaluateJavascript(
+                "window.verifyRegionGeometry(${JSONObject.quote(token)}, $center, $radiusMeters, ${JSONObject.quote(signature)})",
+                null
+            )
         }
         inputs.forEachIndexed { index, item ->
             pickups[index] = geocodeCache[item.pickup]
             dropoffs[index] = geocodeCache[item.dropoff]
         }
-        showMap()
         fun queue(index: Int, address: String, points: Array<MapPoint?>) {
             val cached = points[index]
             if (address.isBlank() || (cached != null && (region == null ||
                     cached.regionChecked || cached.regionVerified || cached.approximate))) return
+            if (region != null) regionPendingGeocodes++
             mapGeocoder.execute {
                 if (generation != routeRenderGeneration) return@execute
                 val point = resolveCoordinates(address, verifyRegion = region != null)
                 runOnUiThread {
                     if (generation != routeRenderGeneration || !isMapLoaded || isDestroyed) return@runOnUiThread
+                    if (region != null) regionPendingGeocodes--
                     if (point == null) {
                         nextMapRetryAt = minOf(nextMapRetryAt, android.os.SystemClock.elapsedRealtime() + 20_000L)
                     } else {
                         points[index] = point
-                        showMap()
                     }
+                    if (point != null || region != null) showMap()
                 }
             }
         }
@@ -1808,9 +1886,11 @@ class MainActivity : ThemedActivity() {
             queue(index, item.pickup, pickups)
             queue(index, item.dropoff, dropoffs)
         }
+        showMap()
     }
 
     private fun renderNoActiveRoutesState(showingAddressFilterResults: Boolean) {
+        regionProof = null
         currentActiveRoutes = mutableListOf()
         unverifiedRegionRoutes = emptySet()
         routesCardsContainer.removeAllViews()
