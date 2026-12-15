@@ -107,6 +107,8 @@ class MainActivity : ThemedActivity() {
         }
     }
     private var lastRegionGps: Location? = null
+    private var displayedRegionMarker: RegionUiSafety.MarkerFix? = null
+    private val regionMarkerHistory by lazy { getSharedPreferences("region_marker_history", MODE_PRIVATE) }
     private lateinit var regionFilterButton: Button
     private lateinit var regionEditBar: LinearLayout
     private lateinit var regionEditLabel: TextView
@@ -1040,7 +1042,7 @@ class MainActivity : ThemedActivity() {
                     });
 
                     function updateDriverLocation(lat, lng) {
-                        if (!lat || !lng) return;
+                        if (!Number.isFinite(lat) || !Number.isFinite(lng) || (lat === 0 && lng === 0)) return;
                         var userIcon = L.divIcon({
                             className: '',
                             html: '<div style="display:flex;align-items:center;justify-content:center;box-sizing:border-box;width:30px;height:30px;background:#2563EB;border:2px solid #FFFFFF;border-radius:50%;box-shadow:0 2px 4px rgba(0,0,0,0.6);font-size:18px;">🚘</div>',
@@ -1427,10 +1429,6 @@ class MainActivity : ThemedActivity() {
             locationManager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
             val locationListener = object : LocationListener {
                 override fun onLocationChanged(location: Location) {
-                    if (location.provider == LocationManager.GPS_PROVIDER &&
-                        location.elapsedRealtimeNanos >= (lastRegionGps?.elapsedRealtimeNanos ?: 0L)) {
-                        lastRegionGps = Location(location)
-                    }
                     val now = android.os.SystemClock.elapsedRealtime()
                     val wasUsable = DirectionLocation.current(this@MainActivity, now) != null
                     DirectionLocation.observe(location)
@@ -1438,9 +1436,7 @@ class MainActivity : ThemedActivity() {
                         DirectionLocation.current(this@MainActivity, now) != null) {
                         UberAccessibilityService.triggerScan(this@MainActivity)
                     }
-                    userLat = location.latitude
-                    userLng = location.longitude
-                    updateDriverLocationOnMap(location.latitude, location.longitude)
+                    showLocatedDriver(location)
                 }
                 @Deprecated("Deprecated in Java")
                 override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
@@ -1453,13 +1449,8 @@ class MainActivity : ThemedActivity() {
                 locationManager?.requestLocationUpdates(LocationManager.GPS_PROVIDER, 3000L, 0f, locationListener)
                 val lastGps = locationManager?.getLastKnownLocation(LocationManager.GPS_PROVIDER)
                 if (lastGps != null) {
-                    if (lastGps.elapsedRealtimeNanos >= (lastRegionGps?.elapsedRealtimeNanos ?: 0L)) {
-                        lastRegionGps = Location(lastGps)
-                    }
                     DirectionLocation.observe(lastGps)
-                    userLat = lastGps.latitude
-                    userLng = lastGps.longitude
-                    updateDriverLocationOnMap(lastGps.latitude, lastGps.longitude)
+                    showLocatedDriver(lastGps)
                 }
             }
             if (locationManager?.isProviderEnabled(LocationManager.NETWORK_PROVIDER) == true) {
@@ -1467,14 +1458,33 @@ class MainActivity : ThemedActivity() {
                 locationManager?.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 3000L, 0f, locationListener)
                 val lastNet = locationManager?.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
                 if (lastNet != null) DirectionLocation.observe(lastNet)
-                if (lastNet != null && userLat == null) {
-                    userLat = lastNet.latitude
-                    userLng = lastNet.longitude
-                    updateDriverLocationOnMap(lastNet.latitude, lastNet.longitude)
-                }
+                if (lastNet != null && userLat == null) showLocatedDriver(lastNet)
             }
         } catch (e: Exception) {
             Log.e("Location", "Error setting up location listener: ${e.message}")
+        }
+    }
+
+    private fun showLocatedDriver(location: Location) {
+        val gps = location.provider == LocationManager.GPS_PROVIDER
+        if (!gps && location.provider != LocationManager.NETWORK_PROVIDER) return
+        val accuracy = location.accuracy.toDouble().takeIf { location.hasAccuracy() }
+        val fix = RegionUiSafety.recordMarker(location.latitude, location.longitude, location.time,
+            accuracy, gps, androidx.core.location.LocationCompat.isMock(location)) ?: return
+        if (gps && !fix.approximate && location.elapsedRealtimeNanos in 1L..android.os.SystemClock.elapsedRealtimeNanos() &&
+            location.elapsedRealtimeNanos >= (lastRegionGps?.elapsedRealtimeNanos ?: 0L)) {
+            lastRegionGps = Location(location)
+        }
+        displayedRegionMarker = fix
+        userLat = fix.point.latitude
+        userLng = fix.point.longitude
+        updateDriverLocationOnMap(fix.point.latitude, fix.point.longitude)
+
+        // One private point, no route history; application backup is disabled.
+        val previous = RegionUiSafety.decodeLastMarker(regionMarkerHistory.getString("last_fix", null))
+        if (previous == null || (fix.timeMs >= previous.timeMs &&
+                (fix.point != previous.point || fix.gps != previous.gps || fix.approximate != previous.approximate))) {
+            regionMarkerHistory.edit().putString("last_fix", RegionUiSafety.encodeLastMarker(fix)).apply()
         }
     }
 
@@ -1691,13 +1701,26 @@ class MainActivity : ThemedActivity() {
         return regionPoint(latitude, longitude)?.let { RegionSelection(it, radius) }
     }
 
-    private fun currentRegionFix(): RegionPoint? {
-        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED ||
-            locationManager?.isProviderEnabled(LocationManager.GPS_PROVIDER) != true) return null
-        val fix = lastRegionGps ?: return null
-        val age = android.os.SystemClock.elapsedRealtime() - fix.elapsedRealtimeNanos / 1_000_000L
-        if (!RegionUiSafety.usableActivationFix(age, fix.accuracy.toDouble().takeIf { fix.hasAccuracy() })) return null
-        return regionPoint(fix.latitude, fix.longitude)
+    private fun regionCenterForActivation(keepCenter: RegionPoint?): RegionUiSafety.RegionCenter? {
+        val fine = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val coarse = checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val fresh = lastRegionGps?.takeIf { fix ->
+            fine && locationManager?.isProviderEnabled(LocationManager.GPS_PROVIDER) == true &&
+                RegionUiSafety.usableActivationFix(
+                    android.os.SystemClock.elapsedRealtime() - fix.elapsedRealtimeNanos / 1_000_000L,
+                    fix.accuracy.toDouble().takeIf { fix.hasAccuracy() }
+                )
+        }?.let { RegionUiSafety.recordMarker(it.latitude, it.longitude, it.time, it.accuracy.toDouble(), gps = true, mock = false) }
+        val stored = if (fine || coarse) RegionUiSafety.decodeLastMarker(regionMarkerHistory.getString("last_fix", null)) else null
+        return RegionUiSafety.pickRegionCenter(keepCenter, fresh, displayedRegionMarker, stored, fine, coarse)
+    }
+
+    private fun regionCenterMessage(source: RegionUiSafety.CenterSource?): String = when (source) {
+        RegionUiSafety.CenterSource.SAVED -> "Alterar o raio sem mover o centro salvo."
+        RegionUiSafety.CenterSource.CURRENT_GPS -> "Raio em quilômetros, em torno da sua posição atual."
+        RegionUiSafety.CenterSource.LAST_KNOWN -> "Última posição conhecida. O raio ficará em torno da localização que o app registrou."
+        RegionUiSafety.CenterSource.APPROXIMATE -> "Posição aproximada. O raio ficará em torno da localização que o app registrou."
+        null -> "Nenhuma posição disponível. Confira a permissão de localização e aguarde o carrinho aparecer no mapa."
     }
 
     private fun showRegionRadiusDialog(keepCenter: RegionPoint? = null) {
@@ -1709,9 +1732,10 @@ class MainActivity : ThemedActivity() {
             setText((readSavedRegion()?.radiusKm ?: RegionRadiusPolicy.DEFAULT_RADIUS_KM).toString())
             selectAll()
         }
+        var displayedSource = regionCenterForActivation(keepCenter)?.source
         val dialog = androidx.appcompat.app.AlertDialog.Builder(this)
             .setTitle("Região")
-            .setMessage(if (keepCenter == null) "Raio em quilômetros, em torno da sua posição atual." else "Alterar o raio sem mover o centro salvo.")
+            .setMessage(regionCenterMessage(displayedSource))
             .setView(input)
             .setNegativeButton("Cancelar", null)
             .setPositiveButton("Confirmar", null)
@@ -1723,12 +1747,18 @@ class MainActivity : ThemedActivity() {
                     input.error = "Informe um raio positivo."
                     return@setOnClickListener
                 }
-                val center = keepCenter ?: currentRegionFix()
+                val center = regionCenterForActivation(keepCenter)
+                if (center?.source != displayedSource) {
+                    displayedSource = center?.source
+                    dialog.setMessage(regionCenterMessage(displayedSource))
+                    // Show a newly available fallback (or lost permission) before confirmation.
+                    if (displayedSource != RegionUiSafety.CenterSource.CURRENT_GPS) return@setOnClickListener
+                }
                 if (center == null) {
-                    Toast.makeText(this, "Localização GPS indisponível. Confira a permissão de localização e aguarde uma leitura atual para confirmar.", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, regionCenterMessage(null), Toast.LENGTH_LONG).show()
                     return@setOnClickListener
                 }
-                commitRegion(RegionSelection(center, radius))
+                commitRegion(RegionSelection(center.point, radius))
                 dialog.dismiss()
             }
         }
