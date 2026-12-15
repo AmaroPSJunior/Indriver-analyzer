@@ -1,0 +1,52 @@
+name: QA isolated Region marker PR 51
+on:
+  push:
+    branches: [qa/regiao-posicao-pr51]
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 4a1ed5b6a8252cab04ad0666087de8d6cdecf158
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: temurin
+      - name: RED baseline lacks persisted marker fallback
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "4a1ed5b6a8252cab04ad0666087de8d6cdecf158"
+          TEST=app/src/test/java/com/uberanalyzer/RegionUiSafetyTest.kt
+          cp "$TEST" "$RUNNER_TEMP/region-test.kt"
+          git checkout --detach "6e28e3cea70e4d500892fce37f4ce9f5ac1d09a7"
+          cp "$RUNNER_TEMP/region-test.kt" "$TEST"
+          if bash gradlew --no-daemon :app:compileDebugUnitTestKotlin > "$RUNNER_TEMP/region-red.log" 2>&1; then
+            cat "$RUNNER_TEMP/region-red.log"
+            exit 1
+          fi
+          grep -Ei 'unresolved reference.*(pickRegionCenter|recordMarker|decodeLastMarker)' "$RUNNER_TEMP/region-red.log"
+          git checkout --force --detach "4a1ed5b6a8252cab04ad0666087de8d6cdecf158"
+      - name: GREEN exact checkout compiles and passes regressions
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "4a1ed5b6a8252cab04ad0666087de8d6cdecf158"
+          test -z "$(git status --porcelain)"
+          node scripts/test-map.cjs
+          node scripts/test-startup-split.cjs
+          bash gradlew --no-daemon :app:compileDebugSources :app:testDebugUnitTest
+      - name: Report Android unit counts
+        run: |
+          python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+          files = glob.glob('app/build/test-results/testDebugUnitTest/TEST-*.xml')
+          assert files, 'no Android JVM unit test reports'
+          reports = [ET.parse(f).getroot() for f in files]
+          for key in ('tests','failures','errors','skipped'):
+              print(key, sum(int(x.attrib.get(key, '0')) for x in reports))
+          PY
