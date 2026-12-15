@@ -11,10 +11,16 @@ import android.view.View
 import android.widget.*
 import com.uberanalyzer.settings.SettingsManager
 
-class SettingsActivity : ThemedActivity() {
+class SettingsActivity : androidx.appcompat.app.AppCompatActivity() {
 
     private lateinit var settings: SettingsManager
     private val selectedColors = mutableMapOf<String, String>()
+    private var pendingInputs: (() -> Bundle)? = null
+    private var settingsDraft: Bundle? = null
+    private var screen: SettingsScreen? = null
+    private val savedColors = mutableMapOf<String, String>()
+    private fun settingsPalette() = UiDesign.settingsPaletteFor(this, UiDesign.selectedId(this))
+    private var hasUnsavedSettings: (() -> Boolean)? = null
     private var persistForm: (() -> Unit)? = null
     
     // Accessible presets for service categories and passenger ratings.
@@ -25,79 +31,146 @@ class SettingsActivity : ThemedActivity() {
     )
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        delegate.localNightMode = androidx.appcompat.app.AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
         super.onCreate(savedInstanceState)
-        UiDesign.applyWindow(this)
+        settingsDraft = savedInstanceState?.getBundle("settings_draft")
+        UiDesign.applyWindow(this, settingsPalette())
         settings = SettingsManager(this)
-        setContentView(buildUI())
+        setContentView(buildUI(savedInstanceState?.getString("settings_page")))
+        onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() { screen?.back() ?: finish() }
+        })
     }
 
-    private fun buildUI(): View {
+    override fun onSaveInstanceState(outState: Bundle) {
+        pendingInputs?.let { outState.putBundle("settings_draft", it()) }
+        outState.putString("settings_page", screen?.screen?.name)
+        super.onSaveInstanceState(outState)
+    }
+
+    private fun buildUI(restoredPage: String?): View {
         val dp = { value: Int -> (value * resources.displayMetrics.density).toInt() }
-        val visual = UiDesign.palette(this)
+        val visual = settingsPalette()
         val currentLayout = UiDesign.selectedId(this)
 
-        val title = TextView(this).apply {
-            text = when (currentLayout) {
-                LayoutId.COCKPIT -> "Ajustes do painel"
-                LayoutId.FLOW -> "Preferências"
-                else -> "Seu centro de operação"
-            }
-            setTextColor(visual.text); textSize = 25f; typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, 0, 0, dp(4))
+        val heading = TextView(this).apply {
+            text = "Controles do Analyzer"
+            setTextColor(visual.text); textSize = 24f; typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, 0, 0, dp(12))
+            if (android.os.Build.VERSION.SDK_INT >= 28) isAccessibilityHeading = true
         }
-        val description = TextView(this).apply {
-            text = when (currentLayout) {
-                LayoutId.COCKPIT -> "Defina os limites e alertas que orientam suas decisões na rua."
-                LayoutId.FLOW -> "Ajuste critérios, automações e identificação visual da sua fila."
-                else -> "Configure sua régua de ganhos e deixe as oportunidades mais fáceis de ler."
+        val br = java.text.NumberFormat.getCurrencyInstance(java.util.Locale("pt", "BR"))
+        val savedKm = br.format(settings.getMinKmValue())
+        val savedHour = br.format(settings.getMinHourValue())
+        val gains = object : LinearLayout(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val available = View.MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
+                val gap = dp(12)
+                val minWidth = (0 until childCount).maxOfOrNull { index ->
+                    val cell = getChildAt(index) as LinearLayout
+                    (0 until cell.childCount).maxOf { row ->
+                        val line = cell.getChildAt(row) as TextView
+                        kotlin.math.ceil(line.paint.measureText(line.text.toString())).toInt()
+                    }
+                } ?: 0
+                val sideBySide = View.MeasureSpec.getMode(widthMeasureSpec) != View.MeasureSpec.UNSPECIFIED &&
+                    available >= minWidth * 2 + gap
+                val target = if (sideBySide) HORIZONTAL else VERTICAL
+                if (orientation != target) {
+                    orientation = if (sideBySide) HORIZONTAL else VERTICAL
+                    for (i in 0 until childCount) getChildAt(i).layoutParams =
+                        if (sideBySide) LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = if (i == 0) 0 else gap }
+                        else LinearLayout.LayoutParams(-1, -2).apply { topMargin = if (i == 0) 0 else dp(6) }
+                }
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
             }
-            setTextColor(visual.secondary); textSize = 14f; setPadding(0, 0, 0, dp(12))
+        }.apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(8), 0, dp(10))
+            fun addMetric(value: String, label: String, access: String) {
+                addView(LinearLayout(this@SettingsActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(0, 0, 0, dp(5))
+                    contentDescription = access
+                    addView(TextView(this@SettingsActivity).apply {
+                        text = value; textSize = 20f; setTextColor(visual.text); typeface = Typeface.DEFAULT_BOLD
+                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    })
+                    addView(TextView(this@SettingsActivity).apply {
+                        text = label; textSize = 13f; setTextColor(visual.secondary)
+                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    })
+                }, LinearLayout.LayoutParams(-1, -2))
+            }
+            addMetric(savedKm, "Piso por quilômetro", "Piso salvo: $savedKm por quilômetro")
+            addMetric(savedHour, "Meta por hora", "Meta salva: $savedHour por hora")
+        }
+        val editGains = Button(this).apply {
+            text = "Editar metas e alertas  ›"; setAllCaps(false); minHeight = dp(48)
+            setTextColor(visual.background)
+            background = UiDesign.rounded(this@SettingsActivity, visual.accent, visual.radiusDp)
         }
         val layoutButton = Button(this).apply {
             text = "${currentLayout.uppercase()}  ·  Comparar interfaces"
             textSize = 13f; setTextColor(visual.background)
             background = UiDesign.rounded(this@SettingsActivity, visual.accent, visual.radiusDp)
-            minHeight = dp(50); setOnClickListener { showDesignChooser() }
+            setAllCaps(false); minHeight = dp(50); setOnClickListener { showDesignChooser() }
         }
-        val updateButton = Button(this).apply {
-            text = "Verificar atualizações"
-            textSize = 13f; setTextColor(visual.accent)
-            background = UiDesign.rounded(this@SettingsActivity, visual.raisedSurface, visual.radiusDp, visual.outline)
-            setOnClickListener { startActivity(android.content.Intent(this@SettingsActivity, AppUpdateActivity::class.java)) }
-        }
-
         val kmInput = createEditText(settings.getMinKmValue().toString(), InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL)
         val hourInput = createEditText(settings.getMinHourValue().toString(), InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL)
         val highProfitInput = createEditText(settings.getHighProfitAlertKm().toString(), InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL)
         val protectRateInput = createEditText(settings.getProtectHighProfitRate().toString(), InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL)
-        val protectHighProfitCheck = CheckBox(this).apply {
+        val protectHighProfitCheck = androidx.appcompat.widget.SwitchCompat(this).apply {
             setTextColor(visual.text); textSize = 14f
-            text = "Proteger corridas rentáveis do descarte automático"
+            text = "Proteger alto valor"
             isChecked = settings.getProtectHighProfitEnabled()
+            thumbTintList = android.content.res.ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(visual.accent, visual.secondary))
+            minHeight = dp(52); setPadding(0, dp(5), 0, dp(5))
         }
         val decisionRules = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(createLabel("Piso de ganho · R$/km")); addView(kmInput)
-            addView(createLabel("Meta de produtividade · R$/hora")); addView(hourInput)
-            addView(createLabel("Avisar a partir de · R$/km")); addView(highProfitInput)
-            addView(protectHighProfitCheck)
-            addView(createLabel("Proteger a partir de · R$/km")); addView(protectRateInput)
+            addView(createLabel("Piso de ganho · R$/km", kmInput)); addView(kmInput)
+            addView(createLabel("Meta de produtividade · R$/hora", hourInput)); addView(hourInput)
+            addView(createLabel("Avisar a partir de · R$/km", highProfitInput)); addView(highProfitInput)
         }
-        val autoHideCheck = CheckBox(this).apply {
-            text = "Ocultar automaticamente corridas abaixo do piso de R$/km"
+        val autoHideCheck = androidx.appcompat.widget.SwitchCompat(this).apply {
+            text = "Ocultar abaixo do piso"
             setTextColor(visual.text); textSize = 14f; isChecked = settings.getAutoHideEnabled()
-            buttonTintList = android.content.res.ColorStateList.valueOf(visual.accent)
+            thumbTintList = android.content.res.ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(visual.accent, visual.secondary))
             minHeight = dp(52); setPadding(0, dp(5), 0, dp(5))
         }
-        val confirmHideCheck = CheckBox(this).apply {
-            text = "Pedir confirmação ao ocultar uma corrida abaixo da meta"
+        val confirmHideCheck = androidx.appcompat.widget.SwitchCompat(this).apply {
+            text = "Pedir confirmação"
             setTextColor(visual.text); textSize = 14f; isChecked = settings.getConfirmHideBelowMinKm()
-            buttonTintList = android.content.res.ColorStateList.valueOf(visual.accent)
+            thumbTintList = android.content.res.ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(visual.accent, visual.secondary))
             minHeight = dp(52); setPadding(0, dp(5), 0, dp(5))
+        }
+        fun automationCard(toggle: View, hint: String, child: View? = null) = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val inset = if (currentLayout == LayoutId.COCKPIT) 8 else 10
+            setPadding(dp(inset), dp(2), dp(inset), dp(4))
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) }
+            background = when (currentLayout) {
+                LayoutId.COCKPIT -> UiDesign.rounded(this@SettingsActivity, visual.surface, 8, visual.outline)
+                LayoutId.FLOW -> UiDesign.rounded(this@SettingsActivity, visual.surface, 2, visual.outline)
+                else -> UiDesign.rounded(this@SettingsActivity, visual.surface, visual.radiusDp)
+            }
+            addView(toggle, LinearLayout.LayoutParams(-1, -2))
+            addView(createHint(hint))
+            if (child != null) addView(child)
         }
         val automation = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(autoHideCheck); addView(confirmHideCheck)
+            addView(automationCard(autoHideCheck, "Dispensa ofertas abaixo da meta por km."))
+            addView(automationCard(confirmHideCheck, "Confirma antes de ocultar uma oferta abaixo da meta."))
+            val rate = LinearLayout(this@SettingsActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(createLabel("Proteger a partir de · R$/km", protectRateInput)); addView(protectRateInput)
+            }
+            addView(automationCard(protectHighProfitCheck, "Preserva ofertas que atingem o valor de proteção.", rate))
         }
         val categoryColors = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -113,6 +186,22 @@ class SettingsActivity : ThemedActivity() {
             addView(createColorPickerSection("Média / OK", SettingsManager.KEY_COLOR_AVERAGE, SettingsManager.DEFAULT_AVERAGE_COLOR, dp))
             addView(createColorPickerSection("Ruim", SettingsManager.KEY_COLOR_BAD, SettingsManager.DEFAULT_BAD_COLOR, dp))
         }
+        settingsDraft?.let { draft ->
+            val fields = listOf(kmInput, hourInput, highProfitInput, protectRateInput)
+            draft.getStringArrayList("inputs")?.zip(fields)?.forEach { (value, input) -> input.setText(value) }
+            autoHideCheck.isChecked = draft.getBoolean("hide", autoHideCheck.isChecked)
+            confirmHideCheck.isChecked = draft.getBoolean("confirm", confirmHideCheck.isChecked)
+            protectHighProfitCheck.isChecked = draft.getBoolean("protect", protectHighProfitCheck.isChecked)
+        }
+        pendingInputs = {
+            Bundle().apply {
+                putStringArrayList("inputs", ArrayList(listOf(kmInput, hourInput, highProfitInput, protectRateInput).map { it.text.toString() }))
+                putBoolean("hide", autoHideCheck.isChecked)
+                putBoolean("confirm", confirmHideCheck.isChecked)
+                putBoolean("protect", protectHighProfitCheck.isChecked)
+                putBundle("colors", Bundle().apply { selectedColors.forEach { (key, color) -> putString(key, color) } })
+            }
+        }
         persistForm = {
             settings.setMinKmValue(kmInput.text.toString().toFloatOrNull() ?: 2.0f)
             settings.setAutoHideEnabled(autoHideCheck.isChecked)
@@ -126,21 +215,32 @@ class SettingsActivity : ThemedActivity() {
                 else settings.setCategoryColor(key, color)
             }
         }
+        fun hasDraft() = kmInput.text.toString() != settings.getMinKmValue().toString() ||
+            hourInput.text.toString() != settings.getMinHourValue().toString() ||
+            highProfitInput.text.toString() != settings.getHighProfitAlertKm().toString() ||
+            protectRateInput.text.toString() != settings.getProtectHighProfitRate().toString() ||
+            autoHideCheck.isChecked != settings.getAutoHideEnabled() ||
+            confirmHideCheck.isChecked != settings.getConfirmHideBelowMinKm() ||
+            protectHighProfitCheck.isChecked != settings.getProtectHighProfitEnabled() || selectedColors != savedColors
+        hasUnsavedSettings = ::hasDraft
         val saveButton = Button(this).apply {
-            text = "Salvar preferências"; textSize = 15f; typeface = Typeface.DEFAULT_BOLD
+            text = "Salvar preferências"; setAllCaps(false); textSize = 15f; typeface = Typeface.DEFAULT_BOLD
             background = UiDesign.rounded(this@SettingsActivity, visual.accent, visual.radiusDp)
             setTextColor(visual.background); minHeight = dp(56)
-            layoutParams = LinearLayout.LayoutParams(-1, dp(58)).apply { setMargins(0, dp(16), 0, dp(10)) }
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, dp(16), 0, dp(10)) }
             setOnClickListener {
                 persistForm?.invoke()
                 Toast.makeText(this@SettingsActivity, "Preferências salvas", Toast.LENGTH_SHORT).show()
                 finish()
             }
         }
+        val initial = runCatching { SettingsPage.valueOf(restoredPage ?: "") }.getOrDefault(SettingsPage.HOME)
+        val layoutName = currentLayout.replaceFirstChar { it.titlecase(java.util.Locale("pt", "BR")) }
         return SettingsLayoutRenderers.forId(currentLayout).render(this, visual, SettingsUiParts(
-            title, description, layoutButton, updateButton, decisionRules, automation,
-            categoryColors, ratingColors, saveButton
-        ))
+            heading, gains, editGains, decisionRules, automation, layoutButton,
+            categoryColors, ratingColors, updater = { AppUpdateActivity.open(this@SettingsActivity) },
+            save = saveButton, layoutLabel = "Layout atual: $layoutName", dirty = ::hasDraft, exit = { finish() }
+        ), initial).also { screen = it }.view
     }
 
     private fun showDesignChooser() {
@@ -158,7 +258,7 @@ class SettingsActivity : ThemedActivity() {
         }
         val scroll = ScrollView(this).apply { addView(list) }
         proposals.forEach { (id, name, description) ->
-            val colors = UiDesign.paletteFor(this@SettingsActivity, id)
+            val colors = UiDesign.settingsPaletteFor(this@SettingsActivity, id)
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(14), dp(12), dp(14), dp(12))
@@ -177,18 +277,21 @@ class SettingsActivity : ThemedActivity() {
                 setTextColor(colors.secondary)
                 setPadding(0, dp(5), 0, dp(7))
             })
-            card.addView(UiDesign.layoutPreview(this@SettingsActivity, id))
+            card.addView(UiDesign.layoutPreview(this@SettingsActivity, id, colors))
             card.addView(Button(this).apply {
                 text = if (id == selected) "Interface selecionada" else "Experimentar este layout"
+                setAllCaps(false)
+                minHeight = dp(48)
                 isEnabled = id != selected
                 setTextColor(if (isEnabled) colors.background else colors.secondary)
                 background = UiDesign.rounded(this@SettingsActivity, colors.accent, colors.radiusDp)
-                layoutParams = LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(10) }
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) }
                 setOnClickListener {
                     if (id == selected) return@setOnClickListener
                     androidx.appcompat.app.AlertDialog.Builder(this@SettingsActivity)
                         .setTitle("Aplicar $name?")
-                        .setMessage("A tela principal será reorganizada e receberá outra identidade visual. Corridas, filtros e configurações ficam preservados.")
+                        .setMessage("A tela principal será reorganizada e receberá outra identidade visual. Corridas e filtros ficam preservados." +
+                            if (hasUnsavedSettings?.invoke() == true) " Suas preferências pendentes também serão salvas ao confirmar." else "")
                         .setNegativeButton("Continuar comparando", null)
                         .setPositiveButton("Confirmar interface") { _, _ ->
                             persistForm?.invoke()
@@ -209,65 +312,69 @@ class SettingsActivity : ThemedActivity() {
     }
 
     private fun createColorPickerSection(label: String, key: String, default: String, dp: (Int) -> Int): LinearLayout {
-        val section = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(10), 0, dp(10)) }
-        section.addView(createLabel(label))
-        
-        val currentColor = settings.let { if (key.contains("rating")) it.getRatingColor(key, default) else it.getCategoryColor(key, default) }
-        selectedColors[key] = currentColor
-
-        val paletteContainer = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
-        val colorRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        
-        palette.forEach { colorStr ->
-            val colorView = View(this).apply {
-                val size = dp(48)
-                contentDescription = "Selecionar cor $colorStr para $label"
-                isClickable = true; isFocusable = true
-                layoutParams = LinearLayout.LayoutParams(size, size).apply { setMargins(0, 0, dp(8), 0) }
-                
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(Color.parseColor(colorStr))
-                    if (colorStr.lowercase() == selectedColors[key]?.lowercase()) {
-                        setStroke(dp(3), Color.WHITE)
-                    } else {
-                        setStroke(dp(1), Color.parseColor("#444444"))
-                    }
-                }
-                
-                setOnClickListener {
-                    selectedColors[key] = colorStr
-                    // Refresh current row
-                    for (i in 0 until colorRow.childCount) {
-                        val child = colorRow.getChildAt(i)
-                        val childColor = palette[i]
-                        child.background = GradientDrawable().apply {
-                            shape = GradientDrawable.OVAL
-                            setColor(Color.parseColor(childColor))
-                            if (childColor == colorStr) {
-                                setStroke(dp(3), Color.WHITE)
-                            } else {
-                                setStroke(dp(1), Color.parseColor("#444444"))
-                            }
-                        }
-                    }
-                }
-            }
-            colorRow.addView(colorView)
+        val section = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(4), 0, dp(4)) }
+        val stored = if (key.contains("rating")) settings.getRatingColor(key, default) else settings.getCategoryColor(key, default)
+        savedColors[key] = stored
+        selectedColors[key] = settingsDraft?.getBundle("colors")?.getString(key) ?: stored
+        val visual = settingsPalette()
+        val button = Button(this).apply {
+            text = label; setAllCaps(false); textSize = 14f
+            gravity = Gravity.CENTER_VERTICAL or Gravity.START
+            minHeight = dp(48); setTextColor(visual.text)
+            background = UiDesign.rounded(this@SettingsActivity, visual.input, visual.radiusDp)
         }
-        
-        paletteContainer.addView(colorRow)
-        section.addView(paletteContainer)
+        fun describe() {
+            button.contentDescription = "$label, mudar cor. Cor atual ${selectedColors[key]}"
+            val swatch = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(runCatching { Color.parseColor(selectedColors[key] ?: default) }.getOrDefault(visual.outline))
+                setStroke(dp(1), visual.outline); setBounds(0, 0, dp(20), dp(20))
+            }
+            button.setCompoundDrawablesRelative(swatch, null, null, null)
+            button.compoundDrawablePadding = dp(10)
+        }
+        describe()
+        button.setOnClickListener {
+            val picker = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            val pickerScroll = ScrollView(this).apply { addView(picker) }
+            val dialog = androidx.appcompat.app.AlertDialog.Builder(this).setTitle(label).setView(pickerScroll)
+                .setNegativeButton("Cancelar", null).create()
+            palette.forEach { color ->
+                picker.addView(Button(this).apply {
+                    val selected = color.equals(selectedColors[key], ignoreCase = true)
+                    text = if (selected) "$color  ✓" else color
+                    contentDescription = if (selected) "Cor $color, selecionada" else "Selecionar cor $color"
+                    setAllCaps(false); minHeight = dp(48); setTextColor(visual.text)
+                    val icon = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(Color.parseColor(color)); setStroke(dp(1), visual.outline); setBounds(0, 0, dp(22), dp(22))
+                    }
+                    setCompoundDrawablesRelative(icon, null, null, null)
+                    compoundDrawablePadding = dp(10)
+                    setOnClickListener { selectedColors[key] = color; describe(); dialog.dismiss() }
+                }, LinearLayout.LayoutParams(-1, -2))
+            }
+            dialog.show()
+        }
+        section.addView(button, LinearLayout.LayoutParams(-1, -2))
         return section
     }
 
-    private fun createLabel(text: String) = TextView(this).apply { 
+    private fun createHint(value: String) = TextView(this).apply {
         val density = resources.displayMetrics.density
-        this.text = text; setTextColor(UiDesign.palette(this@SettingsActivity).secondary); setPadding(0, (8 * density).toInt(), 0, (6 * density).toInt()); textSize = 14f
+        text = value; textSize = 13f; setTextColor(settingsPalette().secondary)
+        setPadding(0, 0, 0, (8 * density).toInt())
+    }
+
+    private fun createLabel(text: String, field: EditText) = TextView(this).apply {
+        labelFor = field.id 
+        val density = resources.displayMetrics.density
+        this.text = text; setTextColor(settingsPalette().secondary); setPadding(0, (8 * density).toInt(), 0, (6 * density).toInt()); textSize = 14f
     }
 
     private fun createEditText(value: String, inputType: Int) = EditText(this).apply {
-        setText(value); setTextColor(UiDesign.palette(this@SettingsActivity).text); setBackground(UiDesign.rounded(this@SettingsActivity, UiDesign.palette(this@SettingsActivity).input, UiDesign.palette(this@SettingsActivity).radiusDp, UiDesign.palette(this@SettingsActivity).outline))
+        id = View.generateViewId()
+        setText(value); setTextColor(settingsPalette().text); setBackground(UiDesign.rounded(this@SettingsActivity, settingsPalette().input, settingsPalette().radiusDp, settingsPalette().outline))
         val density = resources.displayMetrics.density
         this.inputType = inputType; setPadding((16 * density).toInt(), (10 * density).toInt(), (16 * density).toInt(), (10 * density).toInt())
         minHeight = (52 * density).toInt(); textSize = 16f

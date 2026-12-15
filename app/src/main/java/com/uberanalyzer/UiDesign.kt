@@ -53,11 +53,19 @@ object UiDesign {
     fun palette(context: Context): Palette = paletteFor(context, selectedId(context))
 
     fun paletteFor(context: Context, rawId: String): Palette {
-        val id = LayoutId.normalize(rawId)
         val mode = context.getSharedPreferences("uber_analyzer_prefs", Context.MODE_PRIVATE).getInt("theme_mode", -1)
         val systemDark = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-        val dark = ThemeMode.isDark(mode, systemDark)
-        return when (id) {
+        return resolvePalette(rawId, ThemeMode.isDark(mode, systemDark))
+    }
+
+    /** New Settings follows the OS without touching the legacy app-theme preference. */
+    fun settingsPaletteFor(context: Context, rawId: String): Palette {
+        val systemDark = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        return resolvePalette(rawId, systemDark)
+    }
+
+    private fun resolvePalette(rawId: String, dark: Boolean): Palette {
+        return when (LayoutId.normalize(rawId)) {
             LayoutId.COCKPIT -> if (dark) Palette(Color.rgb(9, 17, 20), Color.rgb(15, 29, 32), Color.rgb(22, 43, 45), Color.rgb(45, 212, 191), Color.rgb(236, 253, 250), Color.rgb(161, 194, 190), Color.rgb(20, 39, 42), Color.rgb(45, 86, 84), Color.rgb(74, 222, 128), Color.rgb(251, 191, 36), Color.rgb(248, 113, 113), 14) else Palette(Color.rgb(235, 245, 243), Color.WHITE, Color.rgb(220, 239, 234), Color.rgb(15, 118, 110), Color.rgb(12, 35, 34), Color.rgb(68, 101, 97), Color.rgb(226, 240, 237), Color.rgb(180, 210, 203), Color.rgb(21, 128, 61), Color.rgb(161, 98, 7), Color.rgb(185, 28, 28), 14)
             LayoutId.FLOW -> if (dark) Palette(Color.rgb(15, 19, 27), Color.rgb(24, 31, 43), Color.rgb(34, 43, 58), Color.rgb(96, 165, 250), Color.rgb(241, 245, 249), Color.rgb(166, 180, 199), Color.rgb(31, 40, 54), Color.rgb(59, 73, 94), Color.rgb(74, 222, 128), Color.rgb(251, 191, 36), Color.rgb(248, 113, 113), 10) else Palette(Color.rgb(244, 247, 251), Color.WHITE, Color.rgb(232, 239, 247), Color.rgb(29, 78, 137), Color.rgb(22, 36, 54), Color.rgb(92, 107, 124), Color.rgb(236, 241, 247), Color.rgb(208, 218, 230), Color.rgb(21, 128, 61), Color.rgb(161, 98, 7), Color.rgb(185, 28, 28), 10)
             else -> if (dark) Palette(Color.rgb(9, 17, 31), Color.rgb(18, 30, 49), Color.rgb(27, 43, 66), Color.rgb(56, 189, 248), Color.rgb(241, 245, 249), Color.rgb(163, 180, 199), Color.rgb(25, 40, 61), Color.rgb(52, 75, 103), Color.rgb(74, 222, 128), Color.rgb(251, 191, 36), Color.rgb(248, 113, 113), 18) else Palette(Color.rgb(238, 246, 251), Color.WHITE, Color.rgb(224, 238, 248), Color.rgb(3, 105, 161), Color.rgb(17, 36, 56), Color.rgb(76, 99, 120), Color.rgb(230, 239, 247), Color.rgb(190, 210, 226), Color.rgb(21, 128, 61), Color.rgb(161, 98, 7), Color.rgb(185, 28, 28), 16)
@@ -70,9 +78,9 @@ object UiDesign {
     }
 
     /** Selector thumbnails preview the hierarchy and information density of each experience. */
-    fun layoutPreview(context: Context, rawId: String): View {
+    fun layoutPreview(context: Context, rawId: String, settingsPalette: Palette? = null): View {
         val id = LayoutId.normalize(rawId)
-        val p = paletteFor(context, id)
+        val p = settingsPalette ?: paletteFor(context, id)
         val dp = { n: Int -> (n * context.resources.displayMetrics.density).toInt() }
         fun text(value: String, size: Float, color: Int, bold: Boolean = false) = TextView(context).apply {
             text = value; textSize = size; setTextColor(color)
@@ -138,8 +146,8 @@ object UiDesign {
         return root
     }
 
-    fun applyWindow(activity: Activity) {
-        val p = palette(activity); activity.window.statusBarColor = p.background; activity.window.navigationBarColor = p.background
+    fun applyWindow(activity: Activity, p: Palette = palette(activity)) {
+         activity.window.statusBarColor = p.background; activity.window.navigationBarColor = p.background
         val light = Color.luminance(p.background) > .5f
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
             var flags = activity.window.decorView.systemUiVisibility
