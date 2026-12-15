@@ -18,34 +18,32 @@ class RegionDismissPolicyTest {
         assertFalse(RegionDismissPolicy.canDismiss(region, null, outside))
     }
 
-    @Test fun protectionRevalidationFailsClosedForHighOrUnknownRate() {
-        assertFalse(RegionDismissPolicy.allowedByRate(true, 4.0, 4.0))
-        assertFalse(RegionDismissPolicy.allowedByRate(true, 5.0, 4.0))
-        assertFalse(RegionDismissPolicy.allowedByRate(true, Double.NaN, 4.0))
-        assertFalse(RegionDismissPolicy.allowedByRate(true, 0.0, 4.0))
-        assertFalse(RegionDismissPolicy.allowedByRate(true, 2.0, Double.NaN))
-        assertTrue(RegionDismissPolicy.allowedByRate(true, 2.0, 4.0))
-        assertTrue(RegionDismissPolicy.allowedByRate(false, Double.NaN, 4.0))
+    @Test fun protectionRevalidationRequiresExplicitRateAndPreservesDiscordantSignals() {
+        assertFalse(RegionDismissPolicy.allowedByRate(true, 4.0, null, 4.0))
+        assertFalse(RegionDismissPolicy.allowedByRate(true, 5.0, null, 4.0))
+        assertFalse(RegionDismissPolicy.allowedByRate(true, null, 2.0, 4.0))
+        assertFalse(RegionDismissPolicy.allowedByRate(true, Double.NaN, null, 4.0))
+        assertFalse(RegionDismissPolicy.allowedByRate(true, 0.0, null, 4.0))
+        assertFalse(RegionDismissPolicy.allowedByRate(true, 2.0, null, Double.NaN))
+        assertFalse(RegionDismissPolicy.allowedByRate(true, 2.0, 3.10, 4.0))
+        assertFalse(RegionDismissPolicy.allowedByRate(true, 3.99, 4.0, 4.0))
+        assertTrue(RegionDismissPolicy.allowedByRate(true, 2.0, 2.03, 4.0))
+        assertTrue(RegionDismissPolicy.allowedByRate(true, 2.0, null, 4.0))
+        assertTrue(RegionDismissPolicy.allowedByRate(false, null, null, 4.0))
     }
 
-    @Test fun holdAfterSuccessOrFailureUntilFreshListAdvancesAndTargetDisappears() {
+    @Test fun holdAfterSuccessOrFailureUntilCompleteFreshListProvesTargetDisappeared() {
         val ledger = RegionDismissPolicy.AttemptLedger<String>()
-        assertTrue(ledger.mayAttempt("A", listOf("A", "B"), 1000))
-        ledger.recordAttempt("A", listOf("A", "B"), 1000)
-        assertFalse(ledger.mayAttempt("B", listOf("A", "B"), 3000))
-        assertFalse(ledger.mayAttempt("A", listOf("B", "A"), 3000))
-        assertFalse(ledger.mayAttempt("B", listOf("B"), 1000))
-        assertTrue(ledger.mayAttempt("B", listOf("B"), 3000))
-        assertTrue(ledger.mayAttempt("A", listOf("A", "B"), 5000))
-    }
-
-    @Test fun anotherAttemptDoesNotUnlockAStillVisibleCancelledTarget() {
-        val ledger = RegionDismissPolicy.AttemptLedger<String>()
-        ledger.recordAttempt("A", listOf("A", "B"), 1000)
-        assertTrue(ledger.mayAttempt("B", listOf("B", "A"), 2000))
-        ledger.recordAttempt("B", listOf("B", "A"), 2000)
-        assertFalse(ledger.mayAttempt("A", listOf("A"), 3000))
-        assertTrue(ledger.mayAttempt("C", listOf("C"), 4000))
-        assertTrue(ledger.mayAttempt("A", listOf("C", "A"), 5000))
+        assertTrue(ledger.mayAttempt(null, 1000))
+        ledger.recordAttempt("A", 1000)
+        assertFalse(ledger.mayAttempt(listOf("A", "B"), 2000))
+        assertFalse(ledger.mayAttempt(listOf("B", "A"), 3000))
+        assertFalse(ledger.mayAttempt(null, 4000))
+        assertFalse(ledger.mayAttempt(listOf("B"), 1000))
+        assertFalse(ledger.mayAttempt(listOf("B"), 3500))
+        assertTrue(ledger.mayAttempt(listOf("B"), 5000))
+        ledger.recordAttempt("B", 5000)
+        assertFalse(ledger.mayAttempt(listOf("B", "C"), 6000))
+        assertTrue(ledger.mayAttempt(listOf("A", "C"), 7000))
     }
 }
