@@ -1252,7 +1252,10 @@ class MainActivity : ThemedActivity() {
         }
     }
 
-    private data class MapPoint(val lat: Double, val lng: Double, val approximate: Boolean = false, val regionVerified: Boolean = false)
+    private data class MapPoint(
+        val lat: Double, val lng: Double, val approximate: Boolean = false,
+        val regionVerified: Boolean = false, val regionChecked: Boolean = false
+    )
     private data class MapInput(val pickup: String, val dropoff: String, val price: Double)
     private val geocodeCache = ConcurrentHashMap<String, MapPoint>()
     private val mapGeocoder = java.util.concurrent.ThreadPoolExecutor(
@@ -1460,7 +1463,7 @@ class MainActivity : ThemedActivity() {
     }
 
     private fun showStoppedRegionMessage() {
-        Toast.makeText(this, "Pare em segurança e aguarde o GPS confirmar que você está parado.", Toast.LENGTH_LONG).show()
+        Toast.makeText(this, "O GPS ainda não confirmou que você está parado. Pare em segurança e tente novamente; a região salva não muda.", Toast.LENGTH_LONG).show()
     }
 
     private fun showRegionRadiusDialog() {
@@ -1651,10 +1654,12 @@ class MainActivity : ThemedActivity() {
         }
         showMap()
         fun queue(index: Int, address: String, points: Array<MapPoint?>) {
-            if (points[index] != null || address.isBlank()) return
+            val cached = points[index]
+            if (address.isBlank() || (cached != null && (region == null ||
+                    cached.regionChecked || cached.regionVerified || cached.approximate))) return
             mapGeocoder.execute {
                 if (generation != routeRenderGeneration) return@execute
-                val point = resolveCoordinates(address)
+                val point = resolveCoordinates(address, verifyRegion = region != null)
                 runOnUiThread {
                     if (generation != routeRenderGeneration || !isMapLoaded || isDestroyed) return@runOnUiThread
                     if (point == null) {
@@ -2171,8 +2176,9 @@ class MainActivity : ThemedActivity() {
         return result
     }
 
-    private fun resolveCoordinates(rawAddress: String): MapPoint? {
-        geocodeCache[rawAddress]?.let { return it }
+    private fun resolveCoordinates(rawAddress: String, verifyRegion: Boolean = false): MapPoint? {
+        val prior = geocodeCache[rawAddress]
+        if (prior != null && (!verifyRegion || prior.regionVerified || prior.regionChecked || prior.approximate)) return prior
         val area = RideAddressParser.isArea(rawAddress)
         val streetWithoutNumber = RideAddressParser.isStreetWithoutNumber(rawAddress)
         val clean = if (area) {
@@ -2180,13 +2186,27 @@ class MainActivity : ThemedActivity() {
         } else cleanAddressForGeocoding(rawAddress)
         if (clean.isBlank()) return null
         val norm = com.uberanalyzer.service.RideSelection::normalize
-        val addressTokens = norm(rawAddress.substringBefore('(').substringBefore(" - "))
-        fun verifiedHouse(street: String?, number: String?) =
-            !area && !streetWithoutNumber && RegionUiSafety.matchesHouse(addressTokens, norm(street.orEmpty()), number?.let(norm))
+        val addressTokens = norm(rawAddress)
+        fun verifiedHouse(street: String?, number: String?, countryCode: String?, state: String?, places: List<String?>): Boolean {
+            if (area || streetWithoutNumber || norm(countryCode.orEmpty()) != "br") return false
+            val stateName = norm(state.orEmpty())
+            val context = places.filterNotNull().map(norm).toMutableList()
+            context.add("brasil")
+            if (stateName.isNotBlank()) {
+                context.add(stateName)
+                context.add("estado de $stateName")
+                if (stateName == "sao paulo" || stateName == "sp") {
+                    context.add("sao paulo")
+                    context.add("estado de sao paulo")
+                    context.add("sp")
+                }
+            }
+            return RegionUiSafety.matchesHouse(addressTokens, norm(street.orEmpty()), number?.let(norm), context)
+        }
         fun result(lat: Double, lng: Double, verified: Boolean = false): MapPoint? {
             if (!lat.isFinite() || !lng.isFinite() || lat !in -90.0..90.0 || lng !in -180.0..180.0 ||
                 lat == 0.0 || lng == 0.0) return null
-            return MapPoint(lat, lng, area || streetWithoutNumber, verified).also {
+            return MapPoint(lat, lng, area || streetWithoutNumber, verified, verifyRegion).also {
                 if (geocodeCache.size >= 160) geocodeCache.clear()
                 geocodeCache[rawAddress] = it
             }
@@ -2198,8 +2218,18 @@ class MainActivity : ThemedActivity() {
         try {
             if (Geocoder.isPresent()) {
                 @Suppress("DEPRECATION")
-                val addresses = Geocoder(this, Locale("pt", "BR")).getFromLocationName(clean, if (area || streetWithoutNumber) 5 else 1).orEmpty()
-                val selected = if (!area && !streetWithoutNumber) addresses.firstOrNull() else addresses.filter { item ->
+                val addresses = Geocoder(this, Locale("pt", "BR")).getFromLocationName(clean, if (area || streetWithoutNumber || verifyRegion) 5 else 1).orEmpty()
+                if (!area && !streetWithoutNumber) {
+                    val candidates = addresses.filter { it.hasLatitude() && it.hasLongitude() &&
+                        it.latitude in -90.0..90.0 && it.longitude in -180.0..180.0 &&
+                        it.latitude != 0.0 && it.longitude != 0.0 }
+                    val selected = RegionUiSafety.preferredCandidate(candidates, { it.latitude to it.longitude }) { item ->
+                        verifiedHouse(item.thoroughfare, item.subThoroughfare, item.countryCode, item.adminArea,
+                            listOf(item.subLocality, item.locality, item.subAdminArea, item.postalCode))
+                    }
+                    selected?.let { (place, verified) -> result(place.latitude, place.longitude, verified)?.let { return it } }
+                }
+                val approximate = if (area || streetWithoutNumber) addresses.filter { item ->
                     fun norm(value: String?) = com.uberanalyzer.service.RideSelection.normalize(value.orEmpty())
                     // Do not use a result labeled only by the city or a street in that neighborhood.
                     val correctKind = if (area) {
@@ -2211,8 +2241,8 @@ class MainActivity : ThemedActivity() {
                         norm(originalStreet) == norm(actualStreet) && item.subThoroughfare.isNullOrBlank()
                     }
                     norm(item.countryCode) == "br" && correctKind && item.hasLatitude() && item.hasLongitude()
-                }.distinctBy { it.latitude to it.longitude }.singleOrNull()
-                if (selected != null) result(selected.latitude, selected.longitude, verifiedHouse(selected.thoroughfare, selected.subThoroughfare))?.let { return it }
+                }.distinctBy { it.latitude to it.longitude }.singleOrNull() else null
+                if (approximate != null) result(approximate.latitude, approximate.longitude)?.let { return it }
             }
         } catch (e: Exception) {
             Log.w("Geocoding", "Consulta do Android indisponível (${e.javaClass.simpleName}).")
@@ -2221,7 +2251,13 @@ class MainActivity : ThemedActivity() {
         // cannot verify the neighborhood in the same city, keep the text and omit its pin.
         if (area || streetWithoutNumber || Thread.currentThread().isInterrupted) return null
         return synchronized(publicGeocoderLock) {
-            geocodeCache[rawAddress]?.let { return@synchronized it }
+            // If the map already had a position, never share the address with a
+            // second provider just to reclassify it for Region.
+            geocodeCache[rawAddress]?.let { existing ->
+                val checked = if (verifyRegion) existing.copy(regionChecked = true) else existing
+                geocodeCache[rawAddress] = checked
+                return@synchronized checked
+            }
             var conn: HttpURLConnection? = null
             try {
                 val wait = 1050L - (android.os.SystemClock.elapsedRealtime() - lastPublicGeocodeAt)
@@ -2239,7 +2275,10 @@ class MainActivity : ThemedActivity() {
                 item?.let {
                     val address = it.optJSONObject("address")
                     result(it.getDouble("lat"), it.getDouble("lon"),
-                        verifiedHouse(address?.optString("road"), address?.optString("house_number")))
+                        verifiedHouse(address?.optString("road"), address?.optString("house_number"),
+                            address?.optString("country_code"), address?.optString("state"),
+                            listOf("neighbourhood", "suburb", "city_district", "city", "town", "municipality", "postcode")
+                                .map { key -> address?.optString(key) }))
                 }
             } catch (e: InterruptedException) {
                 Thread.currentThread().interrupt()
