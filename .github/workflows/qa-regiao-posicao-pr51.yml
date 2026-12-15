@@ -11,8 +11,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 4a1ed5b6a8252cab04ad0666087de8d6cdecf158
-          fetch-depth: 2
+          ref: c85e51842a2a105e4cb8c0eab37c3159167f2879
+          fetch-depth: 4
           persist-credentials: false
       - uses: actions/setup-java@v4
         with:
@@ -21,7 +21,7 @@ jobs:
       - name: RED baseline lacks persisted marker fallback
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "4a1ed5b6a8252cab04ad0666087de8d6cdecf158"
+          test "$(git rev-parse HEAD)" = "c85e51842a2a105e4cb8c0eab37c3159167f2879"
           TEST=app/src/test/java/com/uberanalyzer/RegionUiSafetyTest.kt
           cp "$TEST" "$RUNNER_TEMP/region-test.kt"
           git checkout --detach "6e28e3cea70e4d500892fce37f4ce9f5ac1d09a7"
@@ -31,11 +31,11 @@ jobs:
             exit 1
           fi
           grep -Ei 'unresolved reference.*(pickRegionCenter|recordMarker|decodeLastMarker)' "$RUNNER_TEMP/region-red.log"
-          git checkout --force --detach "4a1ed5b6a8252cab04ad0666087de8d6cdecf158"
+          git checkout --force --detach "c85e51842a2a105e4cb8c0eab37c3159167f2879"
       - name: GREEN exact checkout compiles and passes regressions
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "4a1ed5b6a8252cab04ad0666087de8d6cdecf158"
+          test "$(git rev-parse HEAD)" = "c85e51842a2a105e4cb8c0eab37c3159167f2879"
           test -z "$(git status --porcelain)"
           node scripts/test-map.cjs
           node scripts/test-startup-split.cjs

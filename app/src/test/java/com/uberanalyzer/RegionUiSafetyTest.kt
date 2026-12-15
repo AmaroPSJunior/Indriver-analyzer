@@ -20,8 +20,8 @@ class RegionUiSafetyTest {
 
     @Test fun regionActivationPrefersSavedThenFreshGpsThenDisplayedAndLastRecorded() {
         val center = RegionPoint(-23.3, -46.3)
-        val fresh = RegionUiSafety.recordMarker(-23.4, -46.4, 20_000, 15.0, gps = true, mock = false)!!
-        val shown = RegionUiSafety.recordMarker(-23.5, -46.5, 10_000, 80.0, gps = false, mock = false)!!
+        val fresh = RegionUiSafety.recordMarker(-23.4, -46.4, 20_000, 15.0, gps = true, mock = false, finePermission = false)!!
+        val shown = RegionUiSafety.recordMarker(-23.5, -46.5, 10_000, 80.0, gps = false, mock = false, finePermission = false)!!
         val restored = RegionUiSafety.decodeLastMarker(RegionUiSafety.encodeLastMarker(shown))
         assertEquals(shown, restored)
         assertEquals(center, RegionUiSafety.pickRegionCenter(center, fresh, shown, restored, fine = false, coarse = false)?.point)
@@ -33,16 +33,21 @@ class RegionUiSafetyTest {
             RegionUiSafety.pickRegionCenter(null, null, null, fresh, fine = true, coarse = true)?.source)
         assertNull(RegionUiSafety.pickRegionCenter(null, null, shown, restored, fine = false, coarse = false))
         assertNull(RegionUiSafety.pickRegionCenter(null, fresh, null, fresh, fine = false, coarse = true))
+        val capturedWithFine = RegionUiSafety.recordMarker(-23.5, -46.5, 10_000, 20.0, gps = false, mock = false, finePermission = true)!!
+        val storedPreciseProvider = RegionUiSafety.decodeLastMarker(RegionUiSafety.encodeLastMarker(capturedWithFine))
+        assertEquals(capturedWithFine, storedPreciseProvider)
+        assertNull(RegionUiSafety.pickRegionCenter(null, null, capturedWithFine, storedPreciseProvider, fine = false, coarse = true))
+        assertEquals(shown.point, RegionUiSafety.pickRegionCenter(null, null, shown, storedPreciseProvider, fine = false, coarse = true)?.point)
         assertNull(RegionUiSafety.pickRegionCenter(null, null, null, null, fine = true, coarse = true))
     }
 
     @Test fun neverRecordMockMissingOrInvalidPointsFromTheMarker() {
-        assertNull(RegionUiSafety.recordMarker(-23.5, -46.5, 1000, 10.0, gps = true, mock = true))
-        assertNull(RegionUiSafety.recordMarker(Double.NaN, -46.5, 1000, 10.0, gps = true, mock = false))
-        assertNull(RegionUiSafety.recordMarker(-23.5, 181.0, 1000, 10.0, gps = true, mock = false))
-        assertNull(RegionUiSafety.recordMarker(-23.5, -46.5, 0, 10.0, gps = true, mock = false))
+        assertNull(RegionUiSafety.recordMarker(-23.5, -46.5, 1000, 10.0, gps = true, mock = true, finePermission = true))
+        assertNull(RegionUiSafety.recordMarker(Double.NaN, -46.5, 1000, 10.0, gps = true, mock = false, finePermission = false))
+        assertNull(RegionUiSafety.recordMarker(-23.5, 181.0, 1000, 10.0, gps = true, mock = false, finePermission = false))
+        assertNull(RegionUiSafety.recordMarker(-23.5, -46.5, 0, 10.0, gps = true, mock = false, finePermission = false))
         assertNull(RegionUiSafety.decodeLastMarker("corrupted"))
-        assertNull(RegionUiSafety.decodeLastMarker("NaN,-46.5,123,true,false"))
+        assertNull(RegionUiSafety.decodeLastMarker("NaN,-46.5,123,true,false,true"))
     }
 
     @Test fun streetAndNumberMustMatchBeforeUsingAResultForRegion() {
