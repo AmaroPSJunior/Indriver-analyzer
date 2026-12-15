@@ -118,6 +118,7 @@ class MainActivity : ThemedActivity() {
     private val LOCATION_PERMISSION_REQUEST_CODE = 1001
 
     companion object {
+        private const val MAP_PAGE_URL = "https://indrive-analyzer.invalid/"
         val ROUTE_COLORS = listOf(
             "#00E5FF", // 1: Cyan Neon
             "#22C55E", // 2: Verde Esmeralda
@@ -705,7 +706,7 @@ class MainActivity : ThemedActivity() {
             @android.webkit.JavascriptInterface
             fun onRegionGeometryVerdicts(token: String, verdicts: String) {
                 runOnUiThread {
-                    if (isDestroyed || isFinishing || webView.url != "https://indrive-analyzer.invalid/") return@runOnUiThread
+                    if (isDestroyed || isFinishing || webView.url != MAP_PAGE_URL) return@runOnUiThread
                     if (verdicts.length > 16_384) return@runOnUiThread
                     regionProof?.takeIf { it.first == token }?.second?.invoke(verdicts)
                 }
@@ -784,7 +785,7 @@ class MainActivity : ThemedActivity() {
         }
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: android.webkit.WebResourceRequest): Boolean =
-                request.isForMainFrame && request.url.toString() != "https://indrive-analyzer.invalid/"
+                request.isForMainFrame && request.url.toString() != MAP_PAGE_URL
         }
         val mapProvidersJs = assets.open("map-providers.js").bufferedReader().use { it.readText() }
         val regionGeometryJs = assets.open("region-geometry.js").bufferedReader().use { it.readText() }
@@ -1407,7 +1408,8 @@ class MainActivity : ThemedActivity() {
             </html>
         """.trimIndent()
 
-        webView.loadDataWithBaseURL("https://indrive-analyzer.invalid/", mapHtml, "text/html", "UTF-8", null)
+        // getUrl() exposes the history URL, not the base URL for an inline document.
+        webView.loadDataWithBaseURL(MAP_PAGE_URL, mapHtml, "text/html", "UTF-8", MAP_PAGE_URL)
     }
 
     private fun setupLocationTracking() {
