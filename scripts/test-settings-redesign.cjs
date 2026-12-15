@@ -1,0 +1,21 @@
+const fs=require('node:fs'), assert=require('node:assert/strict');
+const read=n=>fs.readFileSync('app/src/main/java/com/uberanalyzer/'+n+'.kt','utf8');
+const ui=read('SettingsActivity'), renderer=read('SettingsLayoutRenderer'), design=read('UiDesign');
+for (const label of ['Ajustes','Controles do Analyzer','Metas de ganho','Editar metas e alertas','Filtros e automações','Aparência','Cores e legendas','Atualizações','Aplicar preferências']) assert.ok((ui+renderer).includes('"'+label+'"'),label);
+for (const [name,style] of [['AURORA','Aurora'],['COCKPIT','Cockpit'],['FLOW','Flow']]) {
+  assert.ok(renderer.includes(style+'Settings'));
+  assert.ok(design.includes('LayoutId.'+name)||name==='AURORA');
+}
+assert.equal((design.match(/if \(dark\) Palette\(/g)||[]).length,3);
+assert.match(ui,/val visual = settingsPalette\(\)/);
+assert.match(ui,/MODE_NIGHT_FOLLOW_SYSTEM/);
+assert.doesNotMatch(ui,/getThemeMode\(|setThemeMode\(/);
+assert.match(design,/fun settingsPaletteFor[\s\S]+return resolvePalette\(rawId, systemDark\)/);
+assert.doesNotMatch(ui,/HorizontalScrollView/);
+assert.match(ui,/AppUpdateActivity\.open\(this@SettingsActivity\)/);
+assert.match(ui,/override fun onSaveInstanceState/);
+assert.match(ui,/pendingInputs|settingsDraft/);
+assert.match(ui,/labelFor = field\.id/);
+for (const key of ['MinKmValue','MinHourValue','HighProfitAlertKm','ProtectHighProfitEnabled','ProtectHighProfitRate','AutoHideEnabled','ConfirmHideBelowMinKm','RatingColor','CategoryColor']) assert.ok(ui.includes('settings.set'+key),key);
+assert.match(renderer,/minHeight = dp\(context, 48\)/);
+console.log('Settings hierarchy, theme pairs, controls, narrow layout and draft wiring verified');
