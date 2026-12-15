@@ -5,13 +5,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RegionUiSafetyTest {
-    @Test fun editingRequiresRecentAccurateEvidenceOfStandingStill() {
-        assertTrue(RegionUiSafety.canEdit(500, 15.0, 0.0, 0.15))
-        assertFalse(RegionUiSafety.canEdit(30_000, 15.0, 0.0, 0.15))
-        assertFalse(RegionUiSafety.canEdit(500, 100.0, 0.0, 0.15))
-        assertFalse(RegionUiSafety.canEdit(500, 15.0, null, null))
-        assertFalse(RegionUiSafety.canEdit(500, 15.0, 0.0, 0.6))
-        assertFalse(RegionUiSafety.canEdit(500, 15.0, 5.0, 0.15))
+    @Test fun activationChecksOnlySpatialQualityAndFreshness() {
+        assertTrue(RegionUiSafety.usableActivationFix(500, 15.0))
+        assertTrue(RegionUiSafety.usableActivationFix(10_000, 50.0))
+        assertFalse(RegionUiSafety.usableActivationFix(10_001, 15.0))
+        assertFalse(RegionUiSafety.usableActivationFix(-1, 15.0))
+        assertFalse(RegionUiSafety.usableActivationFix(500, 50.1))
+        assertFalse(RegionUiSafety.usableActivationFix(500, null))
+        assertFalse(RegionUiSafety.usableActivationFix(500, Double.NaN))
     }
 
     @Test fun streetAndNumberMustMatchBeforeUsingAResultForRegion() {
