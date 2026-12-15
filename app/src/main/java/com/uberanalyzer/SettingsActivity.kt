@@ -17,6 +17,8 @@ class SettingsActivity : androidx.appcompat.app.AppCompatActivity() {
     private val selectedColors = mutableMapOf<String, String>()
     private var pendingInputs: (() -> Bundle)? = null
     private var settingsDraft: Bundle? = null
+    private var screen: SettingsScreen? = null
+    private val savedColors = mutableMapOf<String, String>()
     private fun settingsPalette() = UiDesign.settingsPaletteFor(this, UiDesign.selectedId(this))
     private var persistForm: (() -> Unit)? = null
     
@@ -33,15 +35,19 @@ class SettingsActivity : androidx.appcompat.app.AppCompatActivity() {
         settingsDraft = savedInstanceState?.getBundle("settings_draft")
         UiDesign.applyWindow(this, settingsPalette())
         settings = SettingsManager(this)
-        setContentView(buildUI())
+        setContentView(buildUI(savedInstanceState?.getString("settings_page")))
+        onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() { screen?.back() ?: finish() }
+        })
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         pendingInputs?.let { outState.putBundle("settings_draft", it()) }
+        outState.putString("settings_page", screen?.screen?.name)
         super.onSaveInstanceState(outState)
     }
 
-    private fun buildUI(): View {
+    private fun buildUI(restoredPage: String?): View {
         val dp = { value: Int -> (value * resources.displayMetrics.density).toInt() }
         val visual = settingsPalette()
         val currentLayout = UiDesign.selectedId(this)
@@ -68,7 +74,7 @@ class SettingsActivity : androidx.appcompat.app.AppCompatActivity() {
             })
         }
         val editGains = Button(this).apply {
-            text = "Editar metas e alertas"; setAllCaps(false); minHeight = dp(48)
+            text = "Editar metas e alertas  ›"; setAllCaps(false); minHeight = dp(48)
             setTextColor(visual.background)
             background = UiDesign.rounded(this@SettingsActivity, visual.accent, visual.radiusDp)
         }
@@ -78,22 +84,16 @@ class SettingsActivity : androidx.appcompat.app.AppCompatActivity() {
             background = UiDesign.rounded(this@SettingsActivity, visual.accent, visual.radiusDp)
             setAllCaps(false); minHeight = dp(50); setOnClickListener { showDesignChooser() }
         }
-        val updateButton = Button(this).apply {
-            text = "Atualizações"; setAllCaps(false); minHeight = dp(48)
-            textSize = 13f; setTextColor(visual.accent)
-            background = UiDesign.rounded(this@SettingsActivity, visual.raisedSurface, visual.radiusDp, visual.outline)
-            setOnClickListener { AppUpdateActivity.open(this@SettingsActivity) }
-        }
-
         val kmInput = createEditText(settings.getMinKmValue().toString(), InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL)
         val hourInput = createEditText(settings.getMinHourValue().toString(), InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL)
         val highProfitInput = createEditText(settings.getHighProfitAlertKm().toString(), InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL)
         val protectRateInput = createEditText(settings.getProtectHighProfitRate().toString(), InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL)
-        val protectHighProfitCheck = CheckBox(this).apply {
+        val protectHighProfitCheck = androidx.appcompat.widget.SwitchCompat(this).apply {
             setTextColor(visual.text); textSize = 14f
-            text = "Proteger corridas rentáveis do descarte automático"
+            text = "Proteger alto valor"
             isChecked = settings.getProtectHighProfitEnabled()
-            buttonTintList = android.content.res.ColorStateList.valueOf(visual.accent)
+            thumbTintList = android.content.res.ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(visual.accent, visual.secondary))
             minHeight = dp(52); setPadding(0, dp(5), 0, dp(5))
         }
         val decisionRules = LinearLayout(this).apply {
@@ -102,21 +102,28 @@ class SettingsActivity : androidx.appcompat.app.AppCompatActivity() {
             addView(createLabel("Meta de produtividade · R$/hora", hourInput)); addView(hourInput)
             addView(createLabel("Avisar a partir de · R$/km", highProfitInput)); addView(highProfitInput)
         }
-        val autoHideCheck = CheckBox(this).apply {
-            text = "Ocultar automaticamente corridas abaixo do piso de R$/km"
+        val autoHideCheck = androidx.appcompat.widget.SwitchCompat(this).apply {
+            text = "Ocultar abaixo do piso"
             setTextColor(visual.text); textSize = 14f; isChecked = settings.getAutoHideEnabled()
-            buttonTintList = android.content.res.ColorStateList.valueOf(visual.accent)
+            thumbTintList = android.content.res.ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(visual.accent, visual.secondary))
             minHeight = dp(52); setPadding(0, dp(5), 0, dp(5))
         }
-        val confirmHideCheck = CheckBox(this).apply {
-            text = "Pedir confirmação ao ocultar uma corrida abaixo da meta"
+        val confirmHideCheck = androidx.appcompat.widget.SwitchCompat(this).apply {
+            text = "Pedir confirmação"
             setTextColor(visual.text); textSize = 14f; isChecked = settings.getConfirmHideBelowMinKm()
-            buttonTintList = android.content.res.ColorStateList.valueOf(visual.accent)
+            thumbTintList = android.content.res.ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(visual.accent, visual.secondary))
             minHeight = dp(52); setPadding(0, dp(5), 0, dp(5))
         }
         val automation = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(autoHideCheck); addView(confirmHideCheck); addView(protectHighProfitCheck)
+            addView(autoHideCheck)
+            addView(createHint("Dispensa ofertas abaixo da meta por km."))
+            addView(confirmHideCheck)
+            addView(createHint("Confirma antes de ocultar uma oferta abaixo da meta."))
+            addView(protectHighProfitCheck)
+            addView(createHint("Preserva ofertas que atingem o valor de proteção."))
             addView(createLabel("Proteger a partir de · R$/km", protectRateInput)); addView(protectRateInput)
         }
         val categoryColors = LinearLayout(this).apply {
@@ -162,8 +169,15 @@ class SettingsActivity : androidx.appcompat.app.AppCompatActivity() {
                 else settings.setCategoryColor(key, color)
             }
         }
+        fun hasDraft() = kmInput.text.toString() != settings.getMinKmValue().toString() ||
+            hourInput.text.toString() != settings.getMinHourValue().toString() ||
+            highProfitInput.text.toString() != settings.getHighProfitAlertKm().toString() ||
+            protectRateInput.text.toString() != settings.getProtectHighProfitRate().toString() ||
+            autoHideCheck.isChecked != settings.getAutoHideEnabled() ||
+            confirmHideCheck.isChecked != settings.getConfirmHideBelowMinKm() ||
+            protectHighProfitCheck.isChecked != settings.getProtectHighProfitEnabled() || selectedColors != savedColors
         val saveButton = Button(this).apply {
-            text = "Aplicar preferências"; setAllCaps(false); textSize = 15f; typeface = Typeface.DEFAULT_BOLD
+            text = "Salvar preferências"; setAllCaps(false); textSize = 15f; typeface = Typeface.DEFAULT_BOLD
             background = UiDesign.rounded(this@SettingsActivity, visual.accent, visual.radiusDp)
             setTextColor(visual.background); minHeight = dp(56)
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, dp(16), 0, dp(10)) }
@@ -173,10 +187,13 @@ class SettingsActivity : androidx.appcompat.app.AppCompatActivity() {
                 finish()
             }
         }
+        val initial = runCatching { SettingsPage.valueOf(restoredPage ?: "") }.getOrDefault(SettingsPage.HOME)
+        val layoutName = currentLayout.replaceFirstChar { it.titlecase(java.util.Locale("pt", "BR")) }
         return SettingsLayoutRenderers.forId(currentLayout).render(this, visual, SettingsUiParts(
             heading, gains, editGains, decisionRules, automation, layoutButton,
-            categoryColors, ratingColors, updateButton, saveButton, back = { finish() }
-        ))
+            categoryColors, ratingColors, updater = { AppUpdateActivity.open(this@SettingsActivity) },
+            save = saveButton, layoutLabel = "Layout atual: $layoutName", dirty = ::hasDraft, exit = { finish() }
+        ), initial).also { screen = it }.view
     }
 
     private fun showDesignChooser() {
@@ -249,6 +266,7 @@ class SettingsActivity : androidx.appcompat.app.AppCompatActivity() {
     private fun createColorPickerSection(label: String, key: String, default: String, dp: (Int) -> Int): LinearLayout {
         val section = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(4), 0, dp(4)) }
         val stored = if (key.contains("rating")) settings.getRatingColor(key, default) else settings.getCategoryColor(key, default)
+        savedColors[key] = stored
         selectedColors[key] = settingsDraft?.getBundle("colors")?.getString(key) ?: stored
         val visual = settingsPalette()
         val button = Button(this).apply {
@@ -292,6 +310,12 @@ class SettingsActivity : androidx.appcompat.app.AppCompatActivity() {
         }
         section.addView(button, LinearLayout.LayoutParams(-1, -2))
         return section
+    }
+
+    private fun createHint(value: String) = TextView(this).apply {
+        val density = resources.displayMetrics.density
+        text = value; textSize = 13f; setTextColor(settingsPalette().secondary)
+        setPadding(0, 0, 0, (8 * density).toInt())
     }
 
     private fun createLabel(text: String, field: EditText) = TextView(this).apply {
