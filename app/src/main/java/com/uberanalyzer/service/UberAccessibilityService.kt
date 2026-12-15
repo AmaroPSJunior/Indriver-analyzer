@@ -691,16 +691,17 @@ class UberAccessibilityService : AccessibilityService() {
             prefs.getString("radius_km", null)?.toDoubleOrNull() == session.geometry.radiusKm
         if (!geometryMatches() || findRegionWindow() != snapshot.scan.window) return
         val rows = snapshot.rides.mapNotNull { ride ->
-            val index = ride.screenListIndex ?: return@mapNotNull null
+            val index = ride.regionOriginalRowIndex ?: return@mapNotNull null
             val y = ride.screenRowY ?: return@mapNotNull null
-            if (!RideCaptureRecovery.hasBothAddresses(ride)) return@mapNotNull null
+            if (!ride.regionIdentityUnique || !RideCaptureRecovery.hasBothAddresses(ride)) return@mapNotNull null
             val identity = RideSelection.Identity(ride.pickupAddress, ride.dropoffAddress, ride.price)
             val key = regionKey(identity) ?: return@mapNotNull null
             Triple(ride, key, index to y)
         }.sortedBy { it.third.first }
         if (rows.isEmpty()) return
         val completeOrder = rows.takeIf {
-            rows.size == snapshot.rides.size && rows.map { row -> row.second }.distinct().size == rows.size &&
+            snapshot.rides.all { ride -> ride.regionCaptureComplete } &&
+                rows.size == snapshot.rides.size && rows.map { row -> row.second }.distinct().size == rows.size &&
                 rows.map { row -> row.third.first } == rows.indices.toList() &&
                 rows.zipWithNext().all { (a, b) -> a.third.second < b.third.second }
         }?.map { it.second }
@@ -714,7 +715,8 @@ class UberAccessibilityService : AccessibilityService() {
             if (index !in 0..2 || !RegionDismissPolicy.canDismiss(session.geometry, proof.pickup, proof.dropoff)) continue
             val matched = RideSelection.findUnique(proof.identity, identities) ?: continue
             if (snapshot.rides.getOrNull(matched) !== ride ||
-                snapshot.rides.singleOrNull { it.screenListIndex == index } !== ride) continue
+                snapshot.rides.singleOrNull { it.regionOriginalRowIndex == index } !== ride ||
+                snapshot.rides.singleOrNull { it.screenRowY == y } !== ride) continue
             if (!regionAttempts.mayAttempt(completeOrder, captureAt)) continue
             val now = android.os.SystemClock.elapsedRealtime()
             val target = SwipeTarget.plan(
