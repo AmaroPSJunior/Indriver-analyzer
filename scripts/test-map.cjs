@@ -18,8 +18,10 @@ const pins = [];
 const regionPreviews = [];
 const regionBounds = {type:'region'};
 const fits = [];
+const windowEvents = {};
+let invalidations = 0;
 const addressRequests = new Map();
-const map = {setView() { return this; }, removeLayer(layer) { layers.delete(layer); }, invalidateSize() {}, flyTo() {},
+const map = {setView() { return this; }, removeLayer(layer) { layers.delete(layer); }, invalidateSize() { invalidations++; }, flyTo() {},
     fitBounds(bounds, options) { fits.push({bounds,options}); }, getContainer() { return mapContainer; }, on(type, handler) { mapEvents[type] = handler; }};
 const created = [];
 const overlays = [];
@@ -58,7 +60,7 @@ const context = {
     },
 };
 context.window = context;
-context.addEventListener = () => {};
+context.addEventListener = (type, handler) => { windowEvents[type] = handler; };
 vm.createContext(context);
 compiled.runInContext(context);
 assert.equal(ready, 0, 'document load is not map readiness');
@@ -231,5 +233,26 @@ async function regionTests() {
     assert.deepEqual(regionPreviews.at(-1),[-23.49,-46.69,1600]);
     context.setRegionFilter(true, [-23.49,-46.69], 1600, false);
     assert.equal(fits.at(-1).bounds,regionBounds,'confirmed center fits again');
+    const previousFits = fits.length;
+    const previousInvalidations = invalidations;
+    windowEvents.resize();
+    assert.equal(invalidations, previousInvalidations + 1, 'resize always invalidates the Leaflet viewport');
+    assert.equal(fits.length, previousFits + 1, 'resize fits the active circle in automatic viewport mode');
+    assert.equal(fits.at(-1).bounds, regionBounds);
+    inputEvents.wheel();
+    wheelTimers.splice(0).forEach(fn => fn());
+    windowEvents.resize();
+    render([ride]);
+    assert.equal(fits.length, previousFits + 1, 'wheel zoom survives resize and unchanged offers');
+    render([{...ride, price:22}]);
+    assert.equal(fits.length, previousFits + 2, 'a different visible offer allows framing again');
+    windowEvents.resize();
+    assert.equal(fits.length, previousFits + 3, 'resize fits after a relevant update has restored automatic mode');
+    mapEvents.zoomstart();
+    windowEvents.resize();
+    inputEvents.touchstart({touches:[{},{}]});
+    inputEvents.touchend({touches:[]});
+    mapEvents.zoomend();
+    assert.equal(fits.length, previousFits + 3, 'a deferred resize must not override a manual pinch');
 }
 selectionTests().then(viewportTests).then(regionTests).catch(error => { console.error(error); process.exitCode = 1; });
