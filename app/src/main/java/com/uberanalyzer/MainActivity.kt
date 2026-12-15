@@ -744,14 +744,124 @@ class MainActivity : ThemedActivity() {
                     var manualViewport = false;
                     var directionPinKey = '';
                     var interestGeneration = 0;
-                    map.on('dragstart', function() { manualViewport = true; });
                     var surface = map.getContainer();
-                    surface.addEventListener('wheel', function() { manualViewport = true; }, {passive: true});
                     surface.addEventListener('dblclick', function() { manualViewport = true; });
+                    var regionCircle = null, regionCenter = null, regionRadius = 0, regionEditing = false;
+                    var regionCenterHandle = null, regionEdgeHandle = null, regionEnabled = false;
+                    var regionRouteKey = '', regionFitPending = false, regionDrag = false, regionTouch = false;
+                    var regionZoom = false, regionWheelTimer = null;
+                    var maxDrawRadius = 20000000;
+                    function flushRegionFit() {
+                        if (!regionFitPending || !regionEnabled || !regionCircle || regionEditing ||
+                            regionDrag || regionTouch || regionZoom || regionWheelTimer !== null || pickingDirectionPin) return;
+                        regionFitPending = false;
+                        map.fitBounds(regionCircle.getBounds(), {padding: [40, 40], maxZoom: 18, animate: false});
+                    }
+                    function requestRegionFit() { regionFitPending = true; flushRegionFit(); }
+                    map.on('dragstart', function() { manualViewport = true; regionDrag = true; });
+                    map.on('dragend', function() { regionDrag = false; flushRegionFit(); });
+                    map.on('zoomstart', function() { regionZoom = true; });
+                    map.on('zoomend', function() { regionZoom = false; flushRegionFit(); });
+                    surface.addEventListener('wheel', function() {
+                        manualViewport = true;
+                        if (regionWheelTimer !== null) clearTimeout(regionWheelTimer);
+                        regionWheelTimer = setTimeout(function() { regionWheelTimer = null; flushRegionFit(); }, 120);
+                    }, {passive:true});
                     surface.addEventListener('touchstart', function(event) {
-                        if (event.touches.length > 1) manualViewport = true;
-                    }, {passive: true});
+                        if (event.touches.length > 1) { manualViewport = true; regionTouch = true; }
+                    }, {passive:true});
+                    function endRegionTouch(event) {
+                        if (event.touches.length < 2) { regionTouch = false; flushRegionFit(); }
+                    }
+                    surface.addEventListener('touchend', endRegionTouch, {passive:true});
+                    surface.addEventListener('touchcancel', endRegionTouch, {passive:true});
+                    function edgeOfRegion(center, radius) {
+                        var angle = Math.min(radius, maxDrawRadius) / 6371000;
+                        var phi = center[0] * Math.PI / 180;
+                        var lat = Math.asin(Math.max(-1, Math.min(1, Math.sin(phi) * Math.cos(angle))));
+                        var lon = center[1] + Math.atan2(Math.sin(angle) * Math.cos(phi), Math.cos(angle) - Math.sin(phi) * Math.sin(lat)) * 180 / Math.PI;
+                        return [lat * 180 / Math.PI, lon];
+                    }
+                    function refreshCircle() {
+                        if (!regionCircle) {
+                            regionCircle = L.circle(regionCenter, {radius:Math.min(regionRadius,maxDrawRadius),color:'#38BDF8',
+                                weight:3,fillColor:'#38BDF8',fillOpacity:0.12,interactive:false}).addTo(map);
+                        } else {
+                            regionCircle.setLatLng(regionCenter);
+                            regionCircle.setRadius(Math.min(regionRadius,maxDrawRadius));
+                        }
+                        regionCircle.bringToBack();
+                    }
+                    function clearRegionHandles() {
+                        if (regionCenterHandle) map.removeLayer(regionCenterHandle);
+                        if (regionEdgeHandle) map.removeLayer(regionEdgeHandle);
+                        regionCenterHandle = regionEdgeHandle = null;
+                    }
+                    function makeRegionHandle(coords, label, symbol) {
+                        var icon = L.divIcon({className:'', iconSize:[48,48],iconAnchor:[24,24],
+                            html:'<div style="box-sizing:border-box;width:48px;height:48px;border-radius:50%;background:#075985;color:white;border:3px solid white;display:grid;place-items:center;font-size:23px">' + symbol + '</div>'});
+                        return L.marker(coords, {icon:icon,draggable:true,autoPan:true,title:label,zIndexOffset:2200}).addTo(map);
+                    }
+                    function sendRegionPreview() {
+                        if (AndroidBridge.onRegionPreview) AndroidBridge.onRegionPreview(regionCenter[0], regionCenter[1], regionRadius);
+                    }
+                    window.setRegionFilter = function(enabled, center, radiusMeters, editing) {
+                        var wasEnabled = regionEnabled, wasEditing = regionEditing;
+                        var oldCenter = regionCenter, oldRadius = regionRadius;
+                        regionEnabled = !!enabled;
+                        regionEditing = !!editing;
+                        if (!Array.isArray(center) || !Number.isFinite(center[0]) || !Number.isFinite(center[1]) ||
+                            Math.abs(center[0]) > 90 || Math.abs(center[1]) > 180 ||
+                            !Number.isFinite(radiusMeters) || radiusMeters <= 0 || (!enabled && !editing)) {
+                            clearRegionHandles();
+                            if (regionCircle) map.removeLayer(regionCircle);
+                            regionCircle = null;
+                            regionCenter = null;
+                            regionFitPending = false;
+                            return;
+                        }
+                        regionCenter = center.slice();
+                        regionRadius = radiusMeters;
+                        refreshCircle();
+                        if (editing) {
+                            if (!regionCenterHandle) {
+                                regionCenterHandle = makeRegionHandle(center, 'Mover centro da região', '⊕');
+                                regionEdgeHandle = makeRegionHandle(edgeOfRegion(center,radiusMeters), 'Ajustar raio da região', '↔');
+                                regionCenterHandle.on('drag', function() {
+                                    var p = regionCenterHandle.getLatLng();
+                                    regionCenter = [p.lat, ((p.lng + 180) % 360 + 360) % 360 - 180];
+                                    refreshCircle();
+                                    regionEdgeHandle.setLatLng(edgeOfRegion(regionCenter,regionRadius));
+                                });
+                                regionEdgeHandle.on('drag', function() {
+                                    var p = regionEdgeHandle.getLatLng();
+                                    var radius = map.distance(regionCenter, p);
+                                    if (Number.isFinite(radius) && radius > 0) { regionRadius = radius; refreshCircle(); }
+                                });
+                                regionCenterHandle.on('dragend', sendRegionPreview);
+                                regionEdgeHandle.on('dragend', function() {
+                                    regionEdgeHandle.setLatLng(edgeOfRegion(regionCenter,regionRadius));
+                                    sendRegionPreview();
+                                });
+                            } else {
+                                regionCenterHandle.setLatLng(center);
+                                regionEdgeHandle.setLatLng(edgeOfRegion(center,radiusMeters));
+                            }
+                        } else {
+                            clearRegionHandles();
+                            if (!wasEnabled || wasEditing || oldRadius !== radiusMeters || !oldCenter ||
+                                oldCenter[0] !== center[0] || oldCenter[1] !== center[1]) requestRegionFit();
+                        }
+                    };
+                    function updateRegionRouteKey(identities) {
+                        var key = JSON.stringify(Array.from(new Set(identities)).sort());
+                        if (key === regionRouteKey) return;
+                        var hadKey = regionRouteKey !== '';
+                        regionRouteKey = key;
+                        if (regionEnabled && (hadKey || identities.length)) requestRegionFit();
+                    }
                     function fitOverview() {
+                        if (regionEnabled && regionCircle) return;
                         if (pickingDirectionPin || manualViewport) return;
                         var layers = routeLayers.slice();
                         if (driverLocationMarker) layers.push(driverLocationMarker);
@@ -865,11 +975,13 @@ class MainActivity : ThemedActivity() {
                             routeLayers = [];
                             routeLinesMap = {};
                             allRoutesData = [];
+                            updateRegionRouteKey([]);
                             fitOverview();
                             return;
                         }
 
                         var nextRouteLayers = [];
+                        var regionIdentities = [];
                         var nextRouteLinesMap = {};
                         var committed = false;
                         function commitRoutes() {
@@ -880,6 +992,8 @@ class MainActivity : ThemedActivity() {
                             routeLinesMap = nextRouteLinesMap;
                             allRoutesData = routes;
                             routeLayers.forEach(function(layer) { layer.addTo(map); });
+                            if (regionCircle) regionCircle.bringToBack();
+                            updateRegionRouteKey(regionIdentities);
                             fitOverview();
                         }
 
@@ -930,6 +1044,7 @@ class MainActivity : ThemedActivity() {
                                 var hasPickup = r.pLat && r.pLng && Math.abs(r.pLat) > 0.001 && Math.abs(r.pLng) > 0.001 && isRealAddressJS(r.pickup);
                                 var hasDropoff = r.dLat && r.dLng && Math.abs(r.dLat) > 0.001 && Math.abs(r.dLng) > 0.001 && isRealAddressJS(r.dropoff);
 
+                                if (hasPickup || hasDropoff) regionIdentities.push(JSON.stringify([r.pickup,r.dropoff,r.price]));
                                 if (hasPickup) {
                                     var pMarker = L.marker([r.pLat, r.pLng], {icon: pickupIcon})
                                         .bindTooltip('<b>🟢 EMBARQUE • ' + escapeHtml(fare) + '</b><br>📍 ' + escapeHtml(r.pickup) + (r.pApprox ? (r.pScope === 'rua' ? '<br>Ponto na rua · aproximado, sem número' : '<br>Centro do bairro · aproximado') : ''), {sticky: true}).on('click', selectOriginalRide);
