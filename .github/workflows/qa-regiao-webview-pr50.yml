@@ -1,4 +1,4 @@
-name: QA isolated PR 50
+name: QA compilation and JVM tests for PR 50
 on:
   push:
     branches: [qa/regiao-webview-pr50]
