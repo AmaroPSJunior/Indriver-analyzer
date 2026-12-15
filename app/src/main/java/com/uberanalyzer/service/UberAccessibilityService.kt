@@ -135,7 +135,7 @@ class UberAccessibilityService : AccessibilityService() {
             if (destroyed) return
             val settings = com.uberanalyzer.settings.SettingsManager(this@UberAccessibilityService)
             if (pendingSelection != null || settings.getAutoHideEnabled() || settings.getDestinationDirectionFilterEnabled() ||
-                RegionDismissSession.active != null) {
+                RegionDismissSession.needsVisualScan || RegionDismissSession.active != null) {
                 requestImmediateInDriverScan()
             }
             scanHandler.postDelayed(this, 1800L)

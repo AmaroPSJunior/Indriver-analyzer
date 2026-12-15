@@ -8,6 +8,14 @@ internal object RegionDismissSession {
     @Volatile var active: Active? = null
         private set
 
+    @Volatile private var visualOwner: Any? = null
+    val needsVisualScan: Boolean get() = visualOwner != null
+
+    fun setVisualWatch(owner: Any, enabled: Boolean) {
+        if (enabled) visualOwner = owner
+        else if (visualOwner === owner) visualOwner = null
+    }
+
     fun set(owner: Any, geometry: RegionDismissPolicy.Geometry?) {
         if (geometry == null) {
             if (active?.owner === owner) active = null
