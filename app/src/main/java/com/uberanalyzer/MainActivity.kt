@@ -52,6 +52,9 @@ import com.uberanalyzer.service.DirectionFilterPolicy
 import com.uberanalyzer.service.DirectionLocation
 import com.uberanalyzer.service.DirectionPoint
 import com.uberanalyzer.service.RegionPoint
+import com.uberanalyzer.service.RegionDismissPolicy
+import com.uberanalyzer.service.RegionDismissSession
+import com.uberanalyzer.service.RideSelection
 import com.uberanalyzer.service.RegionMatch
 import com.uberanalyzer.service.RegionRadiusPolicy
 import com.uberanalyzer.service.UberAccessibilityService
@@ -88,6 +91,9 @@ class MainActivity : ThemedActivity() {
     private val regionPreferences by lazy { getSharedPreferences("region_filter", MODE_PRIVATE) }
     private var regionCommitted: RegionSelection? = null
     private var regionDraft: RegionSelection? = null
+    private val regionGestureOwner = Any()
+    private var regionGestureVisible = false
+    private var regionGestureCaptureAt = 0L
     private var lastRegionGps: Location? = null
     private lateinit var regionFilterButton: Button
     private lateinit var regionEditBar: LinearLayout
@@ -229,6 +235,7 @@ class MainActivity : ThemedActivity() {
             if (routesList.isEmpty() && verifiedTarget == null) return
             latestRoutesDirectionFilterAddress = verifiedTarget
 
+            regionGestureCaptureAt = intent?.getLongExtra("region_capture_at", 0L) ?: 0L
             val topRoutes = routesList.take(settingsManager.getMaxRoutes())
             displayRoutesOnMap(topRoutes, allowCached = verifiedTarget == null)
         }
@@ -246,7 +253,7 @@ class MainActivity : ThemedActivity() {
 
         val filter = IntentFilter("com.uberanalyzer.ACTION_INDRIVE_ROUTE_DETECTED")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(routeReceiver, filter, Context.RECEIVER_EXPORTED)
+            registerReceiver(routeReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
         } else {
             registerReceiver(routeReceiver, filter)
         }
@@ -360,6 +367,30 @@ class MainActivity : ThemedActivity() {
 
     private fun showSplitScreenUnavailable() {
         Toast.makeText(this, "Não foi possível dividir a tela. Tente pelo menu Recentes do Android.", Toast.LENGTH_LONG).show()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        regionGestureVisible = true
+        syncRegionDismissSession()
+    }
+
+    override fun onStop() {
+        regionGestureVisible = false
+        syncRegionDismissSession()
+        super.onStop()
+    }
+
+    override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: android.content.res.Configuration) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
+        syncRegionDismissSession(isInMultiWindowMode)
+    }
+
+    private fun syncRegionDismissSession(split: Boolean = isInMultiWindowMode) {
+        val region = regionCommitted?.takeIf { regionGestureVisible && split && regionDraft == null }
+        RegionDismissSession.set(regionGestureOwner, region?.let {
+            RegionDismissPolicy.Geometry(it.center, it.radiusKm)
+        })
     }
 
     override fun onDestroy() {
@@ -1679,6 +1710,7 @@ class MainActivity : ThemedActivity() {
     }
 
     private fun updateRegionMap() {
+        syncRegionDismissSession()
         if (!::webView.isInitialized || !isMapLoaded) return
         val selection = regionDraft ?: regionCommitted
         val point = selection?.center?.let { JSONArray().put(it.latitude).put(it.longitude).toString() } ?: "null"
@@ -1691,6 +1723,21 @@ class MainActivity : ThemedActivity() {
         updateRegionMap()
         lastMapInputs = null
         displayRoutesOnMap(latestCapturedRoutes, allowCached = false)
+    }
+
+    private fun emitRegionEvidence(routes: List<RouteData>) {
+        if (regionGestureCaptureAt <= 0L) return
+        val session = RegionDismissSession.active?.takeIf { it.owner === regionGestureOwner } ?: return
+        val service = UberAccessibilityService.instance ?: return
+        fun exact(address: String) = geocodeCache[address]?.takeIf { it.regionVerified && !it.approximate }
+            ?.let { RegionPoint(it.lat, it.lng) }
+        val evidence = routes.mapNotNull { route ->
+            val pickup = exact(route.pickup) ?: return@mapNotNull null
+            val dropoff = exact(route.dropoff) ?: return@mapNotNull null
+            if (!RegionDismissPolicy.canDismiss(session.geometry, pickup, dropoff)) return@mapNotNull null
+            RegionDismissSession.Endpoints(RideSelection.Identity(route.pickup, route.dropoff, route.price), pickup, dropoff)
+        }
+        if (evidence.isNotEmpty()) service.requestRegionDismiss(session, regionGestureCaptureAt, evidence)
     }
 
     private fun displayRoutesOnMap(routes: List<RouteData>, allowCached: Boolean = true) {
@@ -1740,6 +1787,7 @@ class MainActivity : ThemedActivity() {
 
         titleText.text = getAppVersionName()
         projectRoutes(notifyProfit = true)
+        if (region != null) emitRegionEvidence(limited)
         if (!isMapLoaded) {
             pendingRoutes = limited
             return
@@ -1799,6 +1847,7 @@ class MainActivity : ThemedActivity() {
                     } else {
                         points[index] = point
                         showMap()
+                        if (region != null) emitRegionEvidence(limited)
                     }
                 }
             }
