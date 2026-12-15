@@ -1,0 +1,22 @@
+name: Validate startup split and icon (temporary)
+on:
+  push:
+    branches: [dot/analyzer-split-validation]
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: e3ecaf459393a82e11d4923762299355906e1b5f
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: temurin
+      - run: node scripts/test-map.cjs
+      - run: sdkmanager "platforms;android-34"
+      - run: ./gradlew --no-daemon :app:testDebugUnitTest :app:compileDebugSources
