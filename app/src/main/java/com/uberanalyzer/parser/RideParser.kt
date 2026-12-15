@@ -3,6 +3,7 @@ package com.uberanalyzer.parser
 import com.uberanalyzer.model.InDriverRide
 import com.uberanalyzer.model.RideCategory
 import com.uberanalyzer.model.RideData
+import com.uberanalyzer.service.RideSelection
 import java.util.Locale
 
 object RideParser {
@@ -251,12 +252,22 @@ object RideParser {
             index++
         }
 
-        // Deduplicate and limit to up to 10
+        // Region dismissal retains evidence before display deduplication/reindexing.
+        fun regionIdentity(ride: InDriverRide) = Triple(
+            RideSelection.normalize(ride.pickupAddress),
+            RideSelection.normalize(ride.dropoffAddress),
+            kotlin.math.round(ride.price * 100).toLong()
+        )
+        val identityCounts = rides.groupingBy(::regionIdentity).eachCount()
         val uniqueRides = rides.distinctBy(::rideFingerprint)
+        val complete = uniqueRides.size == rides.size && rides.size <= 10
 
         return uniqueRides.take(10).mapIndexed { i, ride ->
             val num = i + 1
-            ride.copy(id = "IND-${System.currentTimeMillis() % 100000}-$num", screenListIndex = i)
+            ride.copy(id = "IND-${System.currentTimeMillis() % 100000}-$num", screenListIndex = i,
+                regionOriginalRowIndex = ride.screenListIndex,
+                regionIdentityUnique = identityCounts[regionIdentity(ride)] == 1,
+                regionCaptureComplete = complete)
         }
     }
 
