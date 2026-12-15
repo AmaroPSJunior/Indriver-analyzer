@@ -89,10 +89,9 @@ class MainActivity : ThemedActivity() {
     private var regionCommitted: RegionSelection? = null
     private var regionDraft: RegionSelection? = null
     private var lastRegionGps: Location? = null
-    private lateinit var regionSwitch: androidx.appcompat.widget.SwitchCompat
+    private lateinit var regionFilterButton: Button
     private lateinit var regionEditBar: LinearLayout
     private lateinit var regionEditLabel: TextView
-    private var syncingRegionSwitch = false
     private var unverifiedRegionRoutes: Set<RouteData> = emptySet()
     private var userLat: Double? = null
     private var userLng: Double? = null
@@ -307,6 +306,15 @@ class MainActivity : ThemedActivity() {
         ).firstNotNullOfOrNull { packageManager.getLaunchIntentForPackage(it) }
     }
 
+    private var lastManualSplitAt: Long? = null
+
+    private fun requestManualSplitScreen() {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (lastManualSplitAt?.let { now - it < 1_500L } == true) return
+        lastManualSplitAt = now
+        launchSplitScreenWithInDrive(force = true)
+    }
+
     private fun launchSplitScreenWithInDrive(force: Boolean = false) {
         if (!force && isInMultiWindowMode) return
         val inDriveIntent = getInDriveLaunchIntent()
@@ -398,10 +406,10 @@ class MainActivity : ThemedActivity() {
         return enabled.contains(expected)
     }
 
-    private fun buildUI(): View {
+    private fun buildUI(existingMap: WebView? = null): View {
         val visual = UiDesign.palette(this)
         val preferences = getSharedPreferences("map_layout", MODE_PRIVATE)
-        cardsMinimized = preferences.getBoolean("cards_minimized", false)
+        cardsMinimized = preferences.getBoolean("cards_minimized", true)
         uiLayoutMode = UiDesign.selectedId(this)
         val density = resources.displayMetrics.density
         val dp = { n: Int -> (n * density).toInt() }
@@ -409,23 +417,21 @@ class MainActivity : ThemedActivity() {
         titleText = TextView(this).apply { text = getAppVersionName(); setTextColor(visual.text) }
         autoHideSwitch = androidx.appcompat.widget.SwitchCompat(this).apply {
             contentDescription = "Ativar ou desativar o filtro de valor por quilômetro"
-            text = "Valor/km"; textSize = 12f; setTextColor(visual.text); minHeight = dp(48)
-            thumbTintList = android.content.res.ColorStateList.valueOf(visual.accent)
-            trackTintList = android.content.res.ColorStateList.valueOf(visual.outline)
-            isChecked = settingsManager.getAutoHideEnabled(); setPadding(dp(5), 0, dp(5), 0)
+            isChecked = settingsManager.getAutoHideEnabled()
+            configureCompactSwitch(this, "Valor/km")
             setOnCheckedChangeListener { _, checked ->
+                configureCompactSwitch(this, "Valor/km")
                 settingsManager.setAutoHideEnabled(checked)
                 UberAccessibilityService.triggerScan(this@MainActivity)
                 Toast.makeText(this@MainActivity, if (checked) "Auto-ocultar ativado" else "Auto-ocultar desativado", Toast.LENGTH_SHORT).show()
             }
         }
         destinationDirectionFilterSwitch = androidx.appcompat.widget.SwitchCompat(this).apply {
-            text = "Endereço"; contentDescription = "Filtrar viagens pela direção do endereço selecionado"
-            textSize = 12f; setTextColor(visual.text); minHeight = dp(48)
-            thumbTintList = android.content.res.ColorStateList.valueOf(visual.accent)
-            trackTintList = android.content.res.ColorStateList.valueOf(visual.outline)
-            isChecked = settingsManager.getDestinationDirectionFilterEnabled(); setPadding(dp(5), 0, dp(5), 0)
+            contentDescription = "Filtrar viagens pela direção do endereço selecionado"
+            isChecked = settingsManager.getDestinationDirectionFilterEnabled()
+            configureCompactSwitch(this, "Endereço")
             setOnCheckedChangeListener { _, checked ->
+                configureCompactSwitch(this, "Endereço")
                 if (checked) showDestinationDirectionFilterDialog() else {
                     pickingDirectionPoint = false
                     settingsManager.setDestinationDirectionFilterEnabled(false)
@@ -437,29 +443,15 @@ class MainActivity : ThemedActivity() {
                 }
             }
         }
-        regionSwitch = androidx.appcompat.widget.SwitchCompat(this).apply {
-            text = "Região"
-            contentDescription = "Filtrar corridas por região"
-            textSize = 12f; setTextColor(visual.text); minHeight = dp(48)
-            thumbTintList = android.content.res.ColorStateList.valueOf(visual.accent)
-            trackTintList = android.content.res.ColorStateList.valueOf(visual.outline)
-            isChecked = regionCommitted != null
-            setOnCheckedChangeListener { _, checked ->
-                if (!syncingRegionSwitch) {
-                    if (checked) {
-                        syncRegionControls()
-                        showRegionRadiusDialog()
-                    } else {
-                        regionDraft = null
-                        regionCommitted = null
-                        regionPreferences.edit().putBoolean("enabled", false).apply()
-                        refreshRegion()
-                    }
-                }
-            }
-            setOnLongClickListener {
-                if (regionCommitted != null) startRegionMapEdit() else showRegionRadiusDialog()
-                true
+        regionFilterButton = Button(this).apply {
+            isAllCaps = false
+            textSize = 11f
+            minWidth = 0
+            minimumWidth = 0
+            minimumHeight = dp(48)
+            setPadding(dp(4), dp(3), dp(4), dp(3))
+            setOnClickListener {
+                if (regionCommitted == null) showRegionRadiusDialog() else showActiveRegionActions()
             }
         }
         regionEditLabel = TextView(this).apply {
@@ -486,7 +478,7 @@ class MainActivity : ThemedActivity() {
             visibility = View.GONE
         }
         syncRegionControls()
-        val layoutButton = Button(this).apply { text = "Layout"; contentDescription = "Escolher experiência visual" }
+        val splitScreenButton = Button(this).apply { contentDescription = "Dividir tela com inDrive" }
         val configButton = Button(this).apply { text = "Ajustes"; contentDescription = "Abrir configurações" }
         val permissionButton = Button(this).apply {
             text = "Ativar leitor de corridas"; textSize = 13f; setTextColor(visual.background)
@@ -495,7 +487,7 @@ class MainActivity : ThemedActivity() {
         }
         accButton = permissionButton
         val cardsToggle = Button(this).apply { contentDescription = if (cardsMinimized) "Expandir cards" else "Recolher cards" }
-        val controls = MainUiControls(titleText, autoHideSwitch, destinationDirectionFilterSwitch, regionSwitch, regionEditBar, layoutButton, configButton, permissionButton, cardsToggle)
+        val controls = MainUiControls(autoHideSwitch, destinationDirectionFilterSwitch, regionFilterButton, regionEditBar, splitScreenButton, configButton, permissionButton, cardsToggle)
         val priority = currentActiveRoutes.firstOrNull() ?: latestCapturedRoutes.firstOrNull()
         val state = MainUiState(
             layoutId = uiLayoutMode, version = getAppVersionName(),
@@ -514,12 +506,16 @@ class MainActivity : ThemedActivity() {
             priorityScore = priority?.score,
             priorityDestination = priority?.dropoff.orEmpty()
         )
-        webView = WebView(this).apply { setBackgroundColor(visual.background) }
-        webView.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
-            if (isMapLoaded && (right-left != oldRight-oldLeft || bottom-top != oldBottom-oldTop)) webView.evaluateJavascript("window.dispatchEvent(new Event('resize'));", null)
+        webView = existingMap ?: WebView(this).apply {
+            addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+                if (isMapLoaded && (right-left != oldRight-oldLeft || bottom-top != oldBottom-oldTop)) {
+                    evaluateJavascript("window.dispatchEvent(new Event('resize'));", null)
+                }
+            }
         }
+        webView.setBackgroundColor(visual.background)
         val rendered = MainLayoutRenderers.forId(uiLayoutMode).render(this, state, controls, webView, object : MainUiCallbacks {
-            override fun onChooseLayout() = showLayoutSelectionDialog()
+            override fun onSplitScreen() = requestManualSplitScreen()
             override fun onOpenSettings() = showMapSettingsDialog()
             override fun onToggleCards() {
                 cardsMinimized = !cardsMinimized
@@ -531,6 +527,7 @@ class MainActivity : ThemedActivity() {
         })
         routesCardsContainer = rendered.cards
         mainLayoutRoot = rendered.root
+        applyCardsDisplayMode()
         return rendered.root
     }
 
@@ -602,16 +599,15 @@ class MainActivity : ThemedActivity() {
         getSharedPreferences("map_layout", MODE_PRIVATE).edit().putString("main_ui_layout", resolvedMode).apply()
         UiDesign.applyWindow(this)
         val oldMap = if (::webView.isInitialized) webView else null
-        pendingRoutes = latestCapturedRoutes
-        isMapLoaded = false
-        oldMap?.let {
-            it.stopLoading()
-            it.removeJavascriptInterface("AndroidBridge")
-            (it.parent as? android.view.ViewGroup)?.removeView(it)
-            it.destroy()
+        (oldMap?.parent as? android.view.ViewGroup)?.removeView(oldMap)
+        setContentView(buildUI(oldMap))
+        if (oldMap == null) {
+            pendingRoutes = latestCapturedRoutes
+            setupWebView()
+        } else if (isMapLoaded) {
+            applyMapProvider()
         }
-        setContentView(buildUI())
-        setupWebView()
+        renderCardsUi(currentActiveRoutes.toList(), notifyProfit = false)
         updateStatusView()
     }
 
@@ -744,14 +740,15 @@ class MainActivity : ThemedActivity() {
                 <meta charset="utf-8">
                 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
                 <style>
-                    #map-status { position: absolute; top: 8px; left: 8px; right: 8px; z-index: 1000; padding: 8px; border-radius: 6px; background: $mapSurfaceCss; color: $mapTextCss; font: 13px sans-serif; }
-                    body, html, #map { margin: 0; padding: 0; width: 100%; height: 100%; background: $mapBgCss; }
-                    .leaflet-popup-content-wrapper { background: $mapSurfaceCss; color: $mapTextCss; border-radius: 8px; border: 1px solid $mapAccentCss; font-family: sans-serif; font-size: 13px; }
+                    :root { --map-bg: $mapBgCss; --map-surface: $mapSurfaceCss; --map-text: $mapTextCss; --map-accent: $mapAccentCss; }
+                    #map-status { position: absolute; top: 8px; left: 8px; right: 8px; z-index: 1000; padding: 8px; border-radius: 6px; background: var(--map-surface); color: var(--map-text); font: 13px sans-serif; }
+                    body, html, #map { margin: 0; padding: 0; width: 100%; height: 100%; background: var(--map-bg); }
+                    .leaflet-popup-content-wrapper { background: var(--map-surface); color: var(--map-text); border-radius: 8px; border: 1px solid var(--map-accent); font-family: sans-serif; font-size: 13px; }
                     /* Only OSM base tiles are filtered; route colors and markers stay intact. */
                     .osm-dark-tiles { filter: invert(1) hue-rotate(180deg) brightness(0.85) contrast(0.9); }
-                    .leaflet-control-attribution { background: $mapSurfaceCss !important; color: $mapTextCss; }
-                    .leaflet-control-attribution a { color: $mapAccentCss; }
-                    .leaflet-popup-tip { background: $mapSurfaceCss; }
+                    .leaflet-control-attribution { background: var(--map-surface) !important; color: var(--map-text); }
+                    .leaflet-control-attribution a { color: var(--map-accent); }
+                    .leaflet-popup-tip { background: var(--map-surface); }
                     .custom-badge {
                         width: 32px; height: 32px; border-radius: 50%;
                         display: flex; align-items: center; justify-content: center;
@@ -1552,7 +1549,7 @@ class MainActivity : ThemedActivity() {
         return regionPoint(fix.latitude, fix.longitude)
     }
 
-    private fun showRegionRadiusDialog() {
+    private fun showRegionRadiusDialog(keepCenter: RegionPoint? = null) {
         val input = android.widget.EditText(this).apply {
             inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
             // Text input accepts both decimal separators across locale-specific keyboards.
@@ -1563,7 +1560,7 @@ class MainActivity : ThemedActivity() {
         }
         val dialog = androidx.appcompat.app.AlertDialog.Builder(this)
             .setTitle("Região")
-            .setMessage("Raio em quilômetros, em torno da sua posição atual.")
+            .setMessage(if (keepCenter == null) "Raio em quilômetros, em torno da sua posição atual." else "Alterar o raio sem mover o centro salvo.")
             .setView(input)
             .setNegativeButton("Cancelar", null)
             .setPositiveButton("Confirmar", null)
@@ -1575,7 +1572,7 @@ class MainActivity : ThemedActivity() {
                     input.error = "Informe um raio positivo."
                     return@setOnClickListener
                 }
-                val center = currentRegionFix()
+                val center = keepCenter ?: currentRegionFix()
                 if (center == null) {
                     Toast.makeText(this, "Localização GPS indisponível. Confira a permissão de localização e aguarde uma leitura atual para confirmar.", Toast.LENGTH_LONG).show()
                     return@setOnClickListener
@@ -1610,14 +1607,62 @@ class MainActivity : ThemedActivity() {
         refreshRegion()
     }
 
+    private fun configureCompactSwitch(control: androidx.appcompat.widget.SwitchCompat, label: String) {
+        val visual = UiDesign.palette(this)
+        control.thumbDrawable = null
+        control.trackDrawable = null
+        control.showText = false
+        control.switchMinWidth = 0
+        control.switchPadding = 0
+        control.gravity = Gravity.CENTER
+        control.minHeight = dp(48)
+        control.setPadding(dp(4), dp(3), dp(4), dp(3))
+        control.textSize = 11f
+        control.text = if (control.isChecked) "✓ $label" else label
+        control.setTextColor(if (control.isChecked) visual.accent else visual.text)
+        control.background = UiDesign.rounded(this, visual.raisedSurface, 10, visual.outline)
+    }
+
+    private fun showActiveRegionActions() {
+        val active = regionCommitted ?: return
+        val radiusText = formatRegionRadius(active.radiusKm)
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("Região · $radiusText km")
+            .setItems(arrayOf("Editar raio", "Mover centro no mapa", "Desligar filtro")) { _, action ->
+                when (action) {
+                    0 -> showRegionRadiusDialog(keepCenter = active.center)
+                    1 -> startRegionMapEdit()
+                    2 -> {
+                        regionDraft = null
+                        regionCommitted = null
+                        regionPreferences.edit().putBoolean("enabled", false).apply()
+                        refreshRegion()
+                    }
+                }
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun formatRegionRadius(radiusKm: Double): String =
+        java.text.NumberFormat.getNumberInstance(Locale("pt", "BR")).apply {
+            isGroupingUsed = false
+            maximumFractionDigits = 3
+        }.format(radiusKm)
+
     private fun syncRegionControls() {
-        if (!::regionSwitch.isInitialized || !::regionEditBar.isInitialized) return
-        syncingRegionSwitch = true
-        regionSwitch.isChecked = regionCommitted != null
-        syncingRegionSwitch = false
+        if (!::regionFilterButton.isInitialized || !::regionEditBar.isInitialized) return
+        val visual = UiDesign.palette(this)
+        val active = regionCommitted
+        regionFilterButton.text = active?.let { "Região · ${formatRegionRadius(it.radiusKm)} km" } ?: "Região"
+        regionFilterButton.contentDescription = active?.let {
+            "Filtro Região ativo, raio de ${formatRegionRadius(it.radiusKm)} quilômetros. Editar ou desligar."
+        } ?: "Filtro Região desativado. Configurar região."
+        regionFilterButton.setTextColor(if (active == null) visual.text else visual.accent)
+        regionFilterButton.background = UiDesign.rounded(this, visual.raisedSurface, 10, visual.outline)
         val draft = regionDraft
         regionEditBar.visibility = if (draft != null) View.VISIBLE else View.GONE
-        if (draft != null) regionEditLabel.text = String.format(Locale.getDefault(), "%.2f km", draft.radiusKm)
+        if (draft != null) regionEditLabel.text = "${formatRegionRadius(draft.radiusKm)} km"
     }
 
     private fun updateRegionMap() {
@@ -1813,50 +1858,72 @@ class MainActivity : ThemedActivity() {
     }
 
     private fun applyCardsDisplayMode() {
-        val dp = { v: Int -> (v * resources.displayMetrics.density).toInt() }
-        (routesCardsContainer.parent as? View)?.let { holder ->
-            val holderParams = holder.layoutParams
-            if (holderParams is LinearLayout.LayoutParams && uiLayoutMode in listOf(LayoutId.COCKPIT, LayoutId.FLOW) && !cardsMinimized) {
-                holderParams.height = 0
-                holderParams.weight = 1f
+        val layout = mainLayoutRoot ?: return
+        layout.findViewWithTag<View>("expanded_decision")?.visibility = if (cardsMinimized) View.GONE else View.VISIBLE
+        layout.findViewWithTag<CompactQueueViewport>("route_queue_viewport")?.let { viewport ->
+            viewport.compact = cardsMinimized
+            if (uiLayoutMode == LayoutId.AURORA) {
+                viewport.layoutParams = viewport.layoutParams.apply {
+                    height = if (cardsMinimized) -2 else dp((resources.configuration.screenHeightDp / 3).coerceIn(110, 210))
+                }
             } else {
-                holderParams.height = dp(if (cardsMinimized && uiLayoutMode == LayoutId.FLOW) 70 else if (cardsMinimized) 58 else 166)
-                if (holderParams is LinearLayout.LayoutParams) holderParams.weight = 0f
+                (viewport.layoutParams as? LinearLayout.LayoutParams)?.let {
+                    it.height = if (cardsMinimized) -2 else 0
+                    it.weight = if (cardsMinimized) 0f else 1f
+                    viewport.layoutParams = it
+                }
             }
-            holder.layoutParams = holderParams
-            val panel = holder.parent as? View
-            val overlayRoot = panel?.parent as? ViewGroup
-            if (uiLayoutMode == LayoutId.AURORA && panel != null && overlayRoot is android.widget.FrameLayout) {
-                panel.layoutParams = panel.layoutParams.apply { height = dp(if (cardsMinimized) 108 else 226) }
+            viewport.requestLayout()
+        }
+        layout.findViewWithTag<View>("route_queue_panel")?.let { panel ->
+            (panel.layoutParams as? LinearLayout.LayoutParams)?.let {
+                it.height = if (cardsMinimized || uiLayoutMode == LayoutId.AURORA) -2 else 0
+                it.weight = if (cardsMinimized || uiLayoutMode == LayoutId.AURORA) 0f else 1f
+                panel.layoutParams = it
+            }
+        }
+        layout.findViewWithTag<View>("route_map_strip")?.let { strip ->
+            (strip.layoutParams as? LinearLayout.LayoutParams)?.let {
+                it.height = if (cardsMinimized) 0 else dp((resources.configuration.screenHeightDp / 5).coerceIn(65, 120))
+                it.weight = if (cardsMinimized) 1f else 0f
+                strip.layoutParams = it
             }
         }
         for (index in 0 until routesCardsContainer.childCount) {
             val card = routesCardsContainer.getChildAt(index) as? LinearLayout ?: continue
             if (card.tag != "ride_card") continue
-            if (uiLayoutMode == LayoutId.FLOW) {
-                card.layoutParams = (card.layoutParams as LinearLayout.LayoutParams).apply { width = -1; height = if (cardsMinimized) dp(64) else -2 }
-                card.setPadding(dp(10), dp(5), dp(10), dp(5))
-                listOf("flow_passenger", "flow_pickup", "flow_dropoff").forEach { tag ->
-                    card.findViewWithTag<View>(tag)?.visibility = if (cardsMinimized) View.GONE else View.VISIBLE
-                }
-                card.findViewWithTag<TextView>("flow_metrics")?.maxLines = if (cardsMinimized) 1 else 3
-                continue
+            card.layoutParams = card.layoutParams.apply {
+                width = if (uiLayoutMode == LayoutId.AURORA) dp(if (cardsMinimized) 152 else 230) else -1
+                height = -2
             }
-            card.layoutParams = (card.layoutParams as LinearLayout.LayoutParams).apply {
-                width = if (uiLayoutMode == LayoutId.COCKPIT) -1
-                    else dp(if (cardsMinimized) 150 else 230)
-                if (uiLayoutMode == LayoutId.COCKPIT) setMargins(0, 0, 0, dp(7))
-            }
-            card.setPadding(dp(10), dp(if (cardsMinimized) 4 else 8), dp(10), dp(if (cardsMinimized) 4 else 8))
-            card.findViewWithTag<View>("card_badge")?.visibility = if (cardsMinimized) View.GONE else View.VISIBLE
+            card.minimumHeight = 0
+            card.setPadding(dp(10), dp(if (cardsMinimized) 5 else 8), dp(10), dp(if (cardsMinimized) 5 else 8))
             for (childIndex in 0 until card.childCount) {
                 val child = card.getChildAt(childIndex)
-                when (child.tag) {
-                    "card_detail" -> child.visibility = if (cardsMinimized) View.GONE else View.VISIBLE
-                    "card_compact_metric" -> child.visibility = if (cardsMinimized) View.VISIBLE else View.GONE
-                }
+                child.visibility = if ((child.tag == "compact_ride_summary") == cardsMinimized) View.VISIBLE else View.GONE
             }
         }
+    }
+
+    private fun addCompactRideSummary(card: LinearLayout, route: RouteData, visual: UiDesign.Palette) {
+        val rate = route.earningsPerKm.takeIf { it.isFinite() && it > 0.0 }
+            ?: (route.price / route.distanceKm).takeIf { route.distanceKm > 0.0 && it.isFinite() && it > 0.0 }
+        card.addView(LinearLayout(this).apply {
+            tag = "compact_ride_summary"
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(-1, -2)
+            addView(TextView(context).apply {
+                text = String.format(Locale.getDefault(), "R$ %.2f", route.price)
+                setTextColor(visual.text)
+                textSize = 16f
+                typeface = Typeface.DEFAULT_BOLD
+            })
+            addView(TextView(context).apply {
+                text = rate?.let { String.format(Locale.getDefault(), "R$ %.2f/km", it) } ?: "R$ —/km"
+                setTextColor(visual.text)
+                textSize = 13f
+            })
+        })
     }
 
     private fun renderCardsUi(limitedRoutes: List<RouteData>, notifyProfit: Boolean = true) {
@@ -1931,6 +1998,7 @@ class MainActivity : ThemedActivity() {
                 addUnverifiedRegionLabel(routeInfo, route)
                 line.addView(routeInfo); line.addView(metrics)
                 line.setOnClickListener { webView.evaluateJavascript("focusRouteByIdx($index)", null) }
+                addCompactRideSummary(line, route, visual)
                 routesCardsContainer.addView(line)
                 return@forEachIndexed
             }
@@ -2014,6 +2082,7 @@ class MainActivity : ThemedActivity() {
                 card.addView(passengerRow)
                 card.setOnClickListener { webView.evaluateJavascript("focusRouteByIdx($index)", null) }
                 addUnverifiedRegionLabel(card, route)
+                addCompactRideSummary(card, route, visual)
                 routesCardsContainer.addView(card)
                 return@forEachIndexed
             }
@@ -2064,16 +2133,6 @@ class MainActivity : ThemedActivity() {
             topRow.addView(badge)
             topRow.addView(priceTitle)
             card.addView(topRow)
-
-            val compactValuePerKm = route.earningsPerKm.takeIf { it.isFinite() && it > 0.0 }
-                ?: (route.price / route.distanceKm).takeIf { route.distanceKm > 0.0 && it.isFinite() && it > 0.0 }
-            card.addView(TextView(this).apply {
-                tag = "card_compact_metric"
-                text = compactValuePerKm?.let { String.format(Locale.getDefault(), "R$ %.2f/km", it) } ?: "R$ —/km"
-                setTextColor(visual.text)
-                textSize = if (uiLayoutMode == LayoutId.COCKPIT) 17f else 13f
-                typeface = Typeface.DEFAULT_BOLD
-            })
 
             val perHour = if (route.timeMin > 0) route.price * 60.0 / route.timeMin else 0.0
             card.addView(TextView(this).apply {
@@ -2170,6 +2229,7 @@ class MainActivity : ThemedActivity() {
             }
 
             addUnverifiedRegionLabel(card, route)
+            addCompactRideSummary(card, route, visual)
             routesCardsContainer.addView(card)
         }
 
@@ -2213,7 +2273,7 @@ class MainActivity : ThemedActivity() {
         }
         val perHour = first?.let { if (it.timeMin > 0) it.price * 60.0 / it.timeMin else null }
         fun set(tag: String, value: String) { root.findViewWithTag<TextView>(tag)?.text = value }
-        set("aurora_ride_count", "${routes.size} oportunidades")
+        set("main_ride_count", if (routes.size == 1) "1 corrida" else "${routes.size} corridas")
         set("cockpit_ride_count", if (first == null) "AGUARDANDO OFERTA" else "DECISÃO ATUAL · 1 DE ${routes.size}")
         set("cockpit_price", first?.let { String.format(Locale.getDefault(), "R$ %.2f", it.price) } ?: "—")
         set("cockpit_per_km", pkm?.let { String.format(Locale.getDefault(), "R$ %.2f/km", it) } ?: "R$/km —")
@@ -2373,7 +2433,13 @@ class MainActivity : ThemedActivity() {
         val provider = org.json.JSONObject.quote(settingsManager.getMapProvider())
         val key = org.json.JSONObject.quote(settingsManager.getCartoMapKey())
         val darkMode = android.graphics.Color.luminance(UiDesign.palette(this).background) < 0.5f
-        webView.evaluateJavascript("setMapProvider($provider, $key, $darkMode)", null)
+        val palette = UiDesign.palette(this)
+        fun css(value: Int) = String.format(Locale.US, "#%06X", value and 0xFFFFFF)
+        val paletteScript = listOf("--map-bg" to palette.background, "--map-surface" to palette.surface,
+            "--map-text" to palette.text, "--map-accent" to palette.accent).joinToString(";") { (key, color) ->
+            "document.documentElement.style.setProperty('$key', '${css(color)}')"
+        }
+        webView.evaluateJavascript("$paletteScript;setMapProvider($provider, $key, $darkMode)", null)
     }
 
     private fun showMapSettingsDialog() {
@@ -2398,6 +2464,11 @@ class MainActivity : ThemedActivity() {
             setPadding(0, 0, 0, dp(14))
         }
         dialogView.addView(title)
+        dialogView.addView(TextView(this).apply {
+            text = "Versão ${getAppVersionName()}"
+            setTextColor(visual.secondary)
+            textSize = 12f
+        })
         dialogView.addView(Button(this).apply {
             text = "🎨 Comparar os 3 layouts completos"
             textSize = 15f
@@ -2536,7 +2607,7 @@ class MainActivity : ThemedActivity() {
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, 0, 0, dp(8)) }
             setOnClickListener {
                 dialog?.dismiss()
-                launchSplitScreenWithInDrive(force = true)
+                requestManualSplitScreen()
             }
         }
 
