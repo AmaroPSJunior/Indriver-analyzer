@@ -252,9 +252,9 @@ class MainActivity : ThemedActivity() {
     private val startupSplitCheck = Runnable {
         if (!startupSplitPending || !hasWindowFocus() || isFinishing || isDestroyed) return@Runnable
         startupSplitPending = false
-        if (!isAccessibilityServiceEnabled() || !isOverlayPermissionGranted()) {
-            showPermissionChecklistDialog()
-        } else if (StartupSplitPolicy.shouldSplit(autoSplitEnabled(), true, isInMultiWindowMode)) {
+        // Match the manual action: Android 12L+ can split without overlay or accessibility.
+        // The launch method handles the accessibility requirement on older Android versions.
+        if (StartupSplitPolicy.shouldSplit(autoSplitEnabled(), true, isInMultiWindowMode)) {
             launchSplitScreenWithInDrive()
         }
     }
