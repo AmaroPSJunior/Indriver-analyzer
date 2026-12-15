@@ -244,124 +244,105 @@ class MainActivity : ThemedActivity() {
         // Automatically display initial queue routes on start
         loadInitialQueueRoutes()
 
-        // Gatilho automático para verificar permissões e ativar tela dividida
-        window.decorView.postDelayed({
-            if (!isAccessibilityServiceEnabled() || !isOverlayPermissionGranted()) {
-                showPermissionChecklistDialog()
-            } else {
-                launchSplitScreenWithInDrive(force = false)
-            }
-        }, 650)
+        startupSplitPending = StartupSplitPolicy.fromLauncher(intent.isLauncherEntry(), savedInstanceState != null)
+        if (startupSplitPending) scheduleStartupSplit()
     }
 
-    private var splitScreenTriggered = false
+    private var startupSplitPending = false
+    private val startupSplitCheck = Runnable {
+        if (!startupSplitPending || !hasWindowFocus() || isFinishing || isDestroyed) return@Runnable
+        startupSplitPending = false
+        if (!isAccessibilityServiceEnabled() || !isOverlayPermissionGranted()) {
+            showPermissionChecklistDialog()
+        } else if (StartupSplitPolicy.shouldSplit(autoSplitEnabled(), true, isInMultiWindowMode)) {
+            launchSplitScreenWithInDrive()
+        }
+    }
+
+    private fun Intent?.isLauncherEntry() =
+        this != null && action == Intent.ACTION_MAIN && hasCategory(Intent.CATEGORY_LAUNCHER)
+
+    private fun autoSplitEnabled() =
+        getSharedPreferences("split_screen", MODE_PRIVATE).getBoolean("auto_open", true)
+
+    private fun scheduleStartupSplit() {
+        window.decorView.removeCallbacks(startupSplitCheck)
+        window.decorView.postDelayed(startupSplitCheck, 650)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.isLauncherEntry()) {
+            startupSplitPending = true
+            scheduleStartupSplit()
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && startupSplitPending) scheduleStartupSplit()
+    }
 
     private fun getInDriveLaunchIntent(): Intent? {
-        val packages = listOf(
+        return listOf(
             "sinet.startup.inDriver",
             "com.indriver.android",
             "com.indrive.driver",
             "com.indrive.passenger",
-            "com.indriver",
-            "com.ubercab",
-            "com.ubercab.driver"
-        )
-        for (pkg in packages) {
-            val intent = packageManager.getLaunchIntentForPackage(pkg)
-            if (intent != null) return intent
-        }
-
-        // Fallback 1: Query launcher intents for any package containing inDrive/inDriver
-        try {
-            val mainIntent = Intent(Intent.ACTION_MAIN, null).apply {
-                addCategory(Intent.CATEGORY_LAUNCHER)
-            }
-            val resolveInfos = packageManager.queryIntentActivities(mainIntent, 0)
-            for (ri in resolveInfos) {
-                val pkgName = ri.activityInfo.packageName
-                if (pkgName.contains("indriver", ignoreCase = true) ||
-                    pkgName.contains("indrive", ignoreCase = true) ||
-                    pkgName.contains("startup", ignoreCase = true)) {
-                    val intent = packageManager.getLaunchIntentForPackage(pkgName)
-                    if (intent != null) return intent
-                }
-            }
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
-
-        // Fallback 2: Direct launch intent creation for sinet.startup.inDriver
-        return try {
-            Intent(Intent.ACTION_MAIN).apply {
-                addCategory(Intent.CATEGORY_LAUNCHER)
-                setPackage("sinet.startup.inDriver")
-            }
-        } catch (e: Exception) {
-            null
-        }
+            "com.indriver"
+        ).firstNotNullOfOrNull { packageManager.getLaunchIntentForPackage(it) }
     }
 
     private fun launchSplitScreenWithInDrive(force: Boolean = false) {
-        if (!force && (splitScreenTriggered || isInMultiWindowMode)) return
-        splitScreenTriggered = true
-
+        if (!force && isInMultiWindowMode) return
         val inDriveIntent = getInDriveLaunchIntent()
         if (inDriveIntent == null) {
-            if (force) {
-                Toast.makeText(this, "⚠️ App inDrive não encontrado no dispositivo.", Toast.LENGTH_SHORT).show()
-            }
+            if (force) Toast.makeText(this, "App inDrive não encontrado.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        inDriveIntent.addFlags(
+            Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT or Intent.FLAG_ACTIVITY_NEW_TASK
+        )
+        if (isInMultiWindowMode || Build.VERSION.SDK_INT >= Build.VERSION_CODES.S_V2) {
+            openAdjacentInDrive(inDriveIntent, force)
             return
         }
 
-        try {
-            val accService = UberAccessibilityService.instance
-            if (accService != null) {
-                // Abre o inDrive primeiro na metade esquerda/superior (principal)
-                inDriveIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
-                startActivity(inDriveIntent)
-
-                // Aguarda o inDrive focar e aciona a tela dividida, abrindo nosso app ao lado (direita/inferior)
-                window.decorView.postDelayed({
-                    accService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN)
-                    window.decorView.postDelayed({
-                        val myIntent = Intent(this, MainActivity::class.java).apply {
-                            addFlags(Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT or Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
-                        }
-                        startActivity(myIntent)
-                    }, 450)
-                }, 400)
-            } else {
-                // Sem serviço ativo, utiliza flag LAUNCH_ADJACENT para abrir o inDrive adjacente à nossa tela
-                inDriveIntent.addFlags(
-                    Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT or
-                    Intent.FLAG_ACTIVITY_NEW_TASK or
-                    Intent.FLAG_ACTIVITY_MULTIPLE_TASK
-                )
-                startActivity(inDriveIntent)
-                if (force) {
-                    Toast.makeText(this, "💡 Ative o Leitor na Acessibilidade para Tela Dividida automática!", Toast.LENGTH_LONG).show()
-                }
-            }
-        } catch (e: android.content.ActivityNotFoundException) {
-            e.printStackTrace()
-            if (force) {
-                Toast.makeText(this, "⚠️ App inDrive (sinet.startup.inDriver) não encontrado.", Toast.LENGTH_LONG).show()
-            }
-        } catch (e: Exception) {
-            e.printStackTrace()
-            try {
-                inDriveIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                startActivity(inDriveIntent)
-            } catch (ex: Exception) {
-                if (force) {
-                    Toast.makeText(this, "⚠️ Erro ao abrir inDrive.", Toast.LENGTH_SHORT).show()
-                }
-            }
+        // Before Android 12L, launch-adjacent needs split screen to be active first.
+        val service = UberAccessibilityService.instance
+        val splitRequested = try {
+            service?.performGlobalAction(AccessibilityService.GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN) == true
+        } catch (_: RuntimeException) {
+            false
         }
+        if (splitRequested) {
+            window.decorView.postDelayed({
+                if (!isDestroyed && !isFinishing && isInMultiWindowMode) {
+                    openAdjacentInDrive(inDriveIntent, force)
+                } else if (force && !isDestroyed && !isFinishing) {
+                    showSplitScreenUnavailable()
+                }
+            }, 500)
+        } else if (force) {
+            showSplitScreenUnavailable()
+        }
+    }
+
+    private fun openAdjacentInDrive(intent: Intent, showErrors: Boolean) {
+        try {
+            startActivity(intent)
+        } catch (_: RuntimeException) {
+            if (showErrors) showSplitScreenUnavailable()
+        }
+    }
+
+    private fun showSplitScreenUnavailable() {
+        Toast.makeText(this, "Não foi possível dividir a tela. Tente pelo menu Recentes do Android.", Toast.LENGTH_LONG).show()
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        window.decorView.removeCallbacks(startupSplitCheck)
         routeRenderGeneration++
         mapGeocoder.shutdownNow()
         if (::webView.isInitialized) { webView.removeJavascriptInterface("AndroidBridge"); webView.destroy() }
@@ -2173,6 +2154,14 @@ class MainActivity : ThemedActivity() {
 
         toolsContainer.addView(jsonBtn)
         toolsContainer.addView(permBtn)
+        toolsContainer.addView(android.widget.Switch(this).apply {
+            text = "Dividir tela com inDrive ao abrir"
+            setTextColor(visual.text)
+            isChecked = autoSplitEnabled()
+            setOnCheckedChangeListener { _, enabled ->
+                getSharedPreferences("split_screen", MODE_PRIVATE).edit().putBoolean("auto_open", enabled).apply()
+            }
+        })
         toolsContainer.addView(splitBtn)
         toolsContainer.addView(advSettingsBtn)
         dialogView.addView(toolsContainer)
