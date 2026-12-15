@@ -4,6 +4,28 @@ const vm = require('node:vm');
 const assert = require('node:assert/strict');
 const root = path.join(__dirname, '..');
 const source = fs.readFileSync(path.join(root, 'app/src/main/java/com/uberanalyzer/MainActivity.kt'), 'utf8');
+
+function webViewHistoryMatchesRegionCallback() {
+    const load = source.match(/webView\.loadDataWithBaseURL\(\s*([^,\n]+),\s*mapHtml,\s*"text\/html",\s*"UTF-8",\s*([^)\n]+)\)/);
+    const gate = source.match(/webView\.url\s*!=\s*("[^"]+"|[A-Z_][A-Z_0-9]*)/);
+    const navigation = source.match(/request\.url\.toString\(\)\s*!=\s*("[^"]+"|[A-Z_][A-Z_0-9]*)/);
+    assert(load && gate && navigation, 'expected the map load, callback and navigation guards');
+    const resolve = raw => {
+        const expression = raw.trim();
+        if (expression.startsWith('"')) return JSON.parse(expression);
+        if (expression === 'null') return null;
+        const constant = source.match(new RegExp('const val ' + expression + '\\s*=\\s*("[^"]+")'));
+        return constant ? JSON.parse(constant[1]) : undefined;
+    };
+    const origin = resolve(load[1]);
+    assert.equal(origin,'https://indrive-analyzer.invalid/');
+    // WebView exposes the history URL, or about:blank when omitted (Chromium testHistoryUrl).
+    const visibleUrl = resolve(load[2]) ?? 'about:blank';
+    assert.equal(visibleUrl, resolve(gate[1]), 'trusted map must be able to deliver verified Region verdicts');
+    assert.equal(origin, resolve(navigation[1]), 'navigation remains limited to the trusted map URL');
+}
+webViewHistoryMatchesRegionCallback();
+
 const providers = fs.readFileSync(path.join(root, 'app/src/main/assets/map-providers.js'), 'utf8');
 const html = source.split('val mapHtml = """')[1].split('""".trimIndent()')[0];
 const geometry = fs.readFileSync(path.join(root, 'app/src/main/assets/region-geometry.js'), 'utf8');
