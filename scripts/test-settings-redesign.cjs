@@ -30,3 +30,10 @@ assert.match(ui,/Layout atual:/);
 
 assert.match(ui,/SwitchCompat/);
 assert.match(ui,/Ocultar abaixo do piso[\s\S]*Pedir confirmação/);
+
+assert.match(ui,/onMeasure\(widthMeasureSpec: Int, heightMeasureSpec: Int\)/);
+assert.match(ui,/orientation = if \(sideBySide\) HORIZONTAL else VERTICAL/);
+assert.match(ui,/automationCard\(autoHideCheck/);
+assert.match(ui,/automationCard\(confirmHideCheck/);
+assert.match(ui,/automationCard\(protectHighProfitCheck/);
+assert.match(ui,/preferências pendentes também serão salvas/);
