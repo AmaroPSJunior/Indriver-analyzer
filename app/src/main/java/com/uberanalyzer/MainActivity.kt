@@ -398,6 +398,8 @@ class MainActivity : ThemedActivity() {
     }
 
     private fun syncRegionDismissSession(split: Boolean = isInMultiWindowMode) {
+        // Watch the visible list for rendering even before dismissal consent or during an edit.
+        RegionDismissSession.setVisualWatch(regionGestureOwner, regionCommitted != null && regionGestureVisible && split)
         val region = regionCommitted?.takeIf {
             regionPreferences.getInt("dismiss_confirm_revision", 0) == 1 && regionGestureVisible && split && regionDraft == null
         }

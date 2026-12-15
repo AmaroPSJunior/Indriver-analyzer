@@ -43,3 +43,9 @@ assert.match(main, /Diagnóstico bruto indisponível com o filtro Região ligado
 assert.match(main, /regionLastOfferAt = if \(routesList\.isEmpty\(\)\) 0L else/);
 assert.match(main, /displayRoutesOnMap\(emptyList\(\), allowCached = false\)/);
 assert.match(render, /val allowed = regionFresh && limited\.isNotEmpty\(\)/);
+
+const regionSession = file('service/RegionDismissSession.kt');
+assert.match(main, /setVisualWatch\(regionGestureOwner, regionCommitted != null && regionGestureVisible && split\)/);
+assert.match(service, /RegionDismissSession\.needsVisualScan \|\| RegionDismissSession\.active != null/);
+assert.match(regionSession, /val needsVisualScan: Boolean get\(\) = visualOwner != null/);
+assert.match(service, /scanHandler\.postDelayed\(this, 1800L\)/);
