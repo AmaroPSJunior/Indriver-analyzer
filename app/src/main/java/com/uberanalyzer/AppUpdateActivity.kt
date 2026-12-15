@@ -42,7 +42,7 @@ class AppUpdateActivity : ThemedActivity() {
     private val prefs by lazy { getSharedPreferences("app_update", MODE_PRIVATE) }
     private val downloads by lazy { getSystemService(DOWNLOAD_SERVICE) as DownloadManager }
     private enum class Phase {
-        CHECKING, CURRENT, AVAILABLE, DOWNLOADING, VALIDATING, READY,
+        CHECKING, CURRENT, AVAILABLE, DOWNLOADING, WAITING_DOWNLOAD, VALIDATING, READY,
         PERMISSION, CONFIRM_ANDROID, NOT_INSTALLED, ERROR, CANCELLED
     }
 
@@ -56,6 +56,8 @@ class AppUpdateActivity : ThemedActivity() {
     private val greenFill get() = if (dark) Color.rgb(151, 222, 174) else Color.rgb(27, 88, 52)
     private val greenTrack get() = if (dark) Color.rgb(46, 87, 64) else Color.rgb(211, 232, 217)
     private var candidate: AppRelease? = null
+    private var installedLabel = ""
+    private var lastAnnouncedQuarter = 0
     private lateinit var heading: TextView
     private lateinit var installedVersion: TextView
     private lateinit var availableVersion: TextView
@@ -132,7 +134,10 @@ class AppUpdateActivity : ThemedActivity() {
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         card.addView(glyph, LinearLayout.LayoutParams(dp(62), dp(62)))
-        heading = label("", 24f, palette.text, true).apply { gravity = Gravity.CENTER }
+        heading = label("", 24f, palette.text, true).apply {
+            gravity = Gravity.CENTER
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
         markHeading(heading)
         card.addView(heading, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
 
@@ -230,7 +235,13 @@ class AppUpdateActivity : ThemedActivity() {
             isFillViewport = true
             addView(root)
         })
+        refreshInstalledLabel()
         show(Phase.CHECKING, "Consultando o repositório oficial.")
+    }
+
+    private fun refreshInstalledLabel() {
+        val info = packageManager.getPackageInfo(packageName, 0)
+        installedLabel = versionLabel(info.versionName ?: code(info).toString())
     }
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
@@ -262,6 +273,7 @@ class AppUpdateActivity : ThemedActivity() {
 
     override fun onResume() {
         super.onResume()
+        refreshInstalledLabel()
         resumed = true
         when {
             waitingPermission -> {
@@ -306,13 +318,15 @@ class AppUpdateActivity : ThemedActivity() {
         phase: Phase,
         message: String,
         label: String? = null,
-        percent: Int? = null
+        percent: Int? = null,
+        waitTitle: String? = null
     ) {
-        heading.text = when (phase) {
+        val title = when (phase) {
             Phase.CHECKING -> "Verificando atualizações"
             Phase.CURRENT -> "Você está em dia"
             Phase.AVAILABLE -> "Atualização disponível"
             Phase.DOWNLOADING -> "Baixando atualização"
+            Phase.WAITING_DOWNLOAD -> waitTitle ?: "Download em espera"
             Phase.VALIDATING -> "Verificando o arquivo"
             Phase.READY -> "Pronto para instalar"
             Phase.PERMISSION -> "Permissão de instalação"
@@ -321,24 +335,42 @@ class AppUpdateActivity : ThemedActivity() {
             Phase.ERROR -> "Não foi possível atualizar"
             Phase.CANCELLED -> "Download cancelado"
         }
-        val installed = packageManager.getPackageInfo(packageName, 0).versionName ?: installedCode().toString()
-        installedVersion.text = versionLabel(installed)
+        if (heading.text.toString() != title) heading.text = title
+        if (installedVersion.text.toString() != installedLabel) installedVersion.text = installedLabel
         val tag = candidate?.tag ?: prefs.getString("tag", null).takeIf { downloadId != -1L }
         val size = candidate?.size ?: prefs.getLong("size", -1L)
         newVersionColumn.visibility = if (tag.isNullOrBlank()) View.GONE else View.VISIBLE
         versionDivider.visibility = newVersionColumn.visibility
-        availableVersion.text = tag?.let(::versionLabel).orEmpty()
+        val available = tag?.let(::versionLabel).orEmpty()
+        if (availableVersion.text.toString() != available) availableVersion.text = available
         sizeLabel.visibility = if (!tag.isNullOrBlank() && size > 0) View.VISIBLE else View.GONE
-        sizeLabel.text = if (size > 0) android.text.format.Formatter.formatShortFileSize(this, size) else ""
+        val downloadSize = if (size > 0) android.text.format.Formatter.formatShortFileSize(this, size) else ""
+        if (sizeLabel.text.toString() != downloadSize) sizeLabel.text = downloadSize
         val detail = if (phase == Phase.AVAILABLE) "Seus dados são mantidos." else message
         status.visibility = if (detail.isBlank()) View.GONE else View.VISIBLE
         if (status.text.toString() != detail) status.text = detail
-        val inProgress = phase == Phase.CHECKING || phase == Phase.DOWNLOADING || phase == Phase.VALIDATING
+        val canCancel = phase == Phase.DOWNLOADING || phase == Phase.WAITING_DOWNLOAD
+        val inProgress = phase == Phase.CHECKING || phase == Phase.DOWNLOADING || phase == Phase.VALIDATING ||
+            (phase == Phase.WAITING_DOWNLOAD && percent != null)
         progressRow.visibility = if (inProgress) View.VISIBLE else View.GONE
         val indeterminate = percent == null
         if (progress.isIndeterminate != indeterminate) progress.isIndeterminate = indeterminate
         if (percent != null) progress.progress = percent
-        percentLabel.text = percent?.let { "$it%" }.orEmpty()
+        if (!canCancel) lastAnnouncedQuarter = 0
+        val quarter = if (percent == null) 0 else percent / 25
+        val announce = canCancel && quarter > lastAnnouncedQuarter
+        if (announce) lastAnnouncedQuarter = quarter
+        percentLabel.accessibilityLiveRegion = if (announce) View.ACCESSIBILITY_LIVE_REGION_POLITE
+            else View.ACCESSIBILITY_LIVE_REGION_NONE
+        val percentText = percent?.let { "$it%" }.orEmpty()
+        if (percentLabel.text.toString() != percentText) {
+            if (Build.VERSION.SDK_INT >= 30) {
+                percentLabel.stateDescription = percent?.let { "$it por cento" }
+            } else {
+                percentLabel.contentDescription = percent?.let { "Progresso do download: $it por cento" }
+            }
+            percentLabel.text = percentText
+        }
         percentLabel.visibility = if (percent != null) View.VISIBLE else View.GONE
         val primary = label ?: when (phase) {
             Phase.AVAILABLE -> "Baixar atualização"
@@ -349,7 +381,7 @@ class AppUpdateActivity : ThemedActivity() {
         action.visibility = if (primary == null) View.GONE else View.VISIBLE
         if (primary != null) action.text = primary
         action.isEnabled = !busy
-        cancel.visibility = if (phase == Phase.DOWNLOADING && downloadId != -1L) View.VISIBLE else View.GONE
+        cancel.visibility = if (canCancel && downloadId != -1L) View.VISIBLE else View.GONE
         cancel.isEnabled = !busy && downloadId != -1L
     }
 
@@ -402,13 +434,13 @@ class AppUpdateActivity : ThemedActivity() {
                     show(Phase.ERROR, "O download não está mais disponível. Tente novamente.")
                     return
                 }
-                when (cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))) {
+                when (val downloadStatus = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))) {
                     DownloadManager.STATUS_SUCCESSFUL -> validateAndInstall()
                     DownloadManager.STATUS_FAILED -> {
                         clearDownload()
                         show(Phase.ERROR, "O download falhou. Verifique a conexão e o espaço livre.")
                     }
-                    else -> {
+                    DownloadManager.STATUS_PAUSED, DownloadManager.STATUS_PENDING, DownloadManager.STATUS_RUNNING -> {
                         val done = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR))
                         val total = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
                         if (done > ReleasePolicy.MAX_APK_BYTES || total > ReleasePolicy.MAX_APK_BYTES) {
@@ -417,7 +449,26 @@ class AppUpdateActivity : ThemedActivity() {
                             return
                         }
                         val percent = if (total > 0) (100 * done / total).coerceIn(0, 100).toInt() else null
-                        show(Phase.DOWNLOADING, "", percent = percent)
+                        val backNote = "Voltar não cancela o download."
+                        when (downloadStatus) {
+                            DownloadManager.STATUS_PAUSED -> {
+                                val reason = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON))
+                                val title = when (reason) {
+                                    DownloadManager.PAUSED_WAITING_FOR_NETWORK -> "Aguardando conexão"
+                                    DownloadManager.PAUSED_QUEUED_FOR_WIFI -> "Aguardando Wi-Fi"
+                                    DownloadManager.PAUSED_WAITING_TO_RETRY -> "Aguardando nova tentativa"
+                                    else -> "Download em espera"
+                                }
+                                show(Phase.WAITING_DOWNLOAD, backNote, percent = percent, waitTitle = title)
+                            }
+                            DownloadManager.STATUS_PENDING ->
+                                show(Phase.WAITING_DOWNLOAD, backNote, percent = percent, waitTitle = "Na fila para baixar")
+                            else -> show(Phase.DOWNLOADING, backNote, percent = percent)
+                        }
+                        if (resumed) handler.postDelayed(poll, 700L)
+                    }
+                    else -> {
+                        show(Phase.WAITING_DOWNLOAD, "Voltar não cancela o download.")
                         if (resumed) handler.postDelayed(poll, 700L)
                     }
                 }
