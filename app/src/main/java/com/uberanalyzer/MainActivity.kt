@@ -1004,12 +1004,12 @@ class MainActivity : ThemedActivity() {
 
                                 var fare = Number(r.price).toLocaleString('pt-BR', {style: 'currency', currency: 'BRL'});
                                 var nameHtml = '<div class="ride-price-pill" style="border-color: ' + color + ';">' +
-                                    escapeHtml(fare) + (r.pApprox ? ' · aproximado' : '') + '</div>';
+                                    escapeHtml(fare) + (r.pApprox ? ' · aproximado' : '') + (r.regionUnverified ? ' · Não verificada' : '') + '</div>';
                                 function selectOriginalRide(event) {
                                     if (event && event.originalEvent && event.originalEvent.preventDefault) {
                                         event.originalEvent.preventDefault();
                                     }
-                                    if (generation !== mapGeneration) return;
+                                    if (generation !== mapGeneration || r.regionUnverified) return;
                                     // Send the native open request first. Focusing the map is secondary and
                                     // must never delay opening the original inDrive ride.
                                     if (!r.pApprox && !r.dApprox && r.pLat && r.pLng && r.dLat && r.dLng && window.AndroidBridge && AndroidBridge.openRide) {
@@ -1026,7 +1026,7 @@ class MainActivity : ThemedActivity() {
                                     '<div class="origin-circle" style="background-color: #16A34A; border: 2px solid ' + color + ';">' + pickupArrow + '</div>' +
                                 '</div>';
 
-                                var dropoffHtml = '<div class="destination-circle" style="background-color: #DC2626; border: 2px solid ' + color + ';">' + dropoffArrow + '</div>';
+                                var dropoffHtml = '<div class="destination-circle" style="background-color: #DC2626; border: 2px solid ' + color + ';">' + dropoffArrow + '</div>' + (r.regionUnverified ? '<div class="ride-price-pill">Não verificada</div>' : '');
 
                                 var pickupIcon = L.divIcon({
                                     className: '',
@@ -1068,7 +1068,7 @@ class MainActivity : ThemedActivity() {
                                         opacity: 0.95,
                                         smoothFactor: 1
                                     });
-                                    line.bindTooltip(escapeHtml(fare), {permanent: false, sticky: true}).on('click', selectOriginalRide);
+                                    line.bindTooltip(escapeHtml(fare) + (r.regionUnverified ? ' · Não verificada' : ''), {permanent: false, sticky: true}).on('click', selectOriginalRide);
                                     nextRouteLayers.push(line);
                                     nextRouteLinesMap[idx] = line;
                                     streetGeometry(osrmUrl).then(function(latlngs) {
