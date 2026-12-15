@@ -50,7 +50,12 @@ class UberAccessibilityService : AccessibilityService() {
     @Volatile private var regionScreenRevision = 0L
     @Volatile private var regionScan: RegionScan? = null
     @Volatile private var regionCapture: RegionCapture? = null
-    private val regionAttempts = RegionDismissPolicy.AttemptLedger<RegionKey>()
+    private data class RegionHold(
+        val session: RegionDismissSession.Active,
+        val window: RegionWindow,
+        val attempts: RegionDismissPolicy.AttemptLedger<RegionKey>
+    )
+    private var regionHold: RegionHold? = null
 
     private data class SelectionRequest(
         val identity: RideSelection.Identity,
@@ -332,6 +337,7 @@ class UberAccessibilityService : AccessibilityService() {
         regionCapture = regionScan?.takeIf { it.captureAt == capturedAt && it.window.bounds == capturedWindow &&
             it.session === RegionDismissSession.active && it.screenRevision == regionScreenRevision && rides.isNotEmpty() &&
             it.window == findRegionWindow() }?.let { RegionCapture(it, rides) }
+        regionCapture?.let(::observeRegionProgress)
         tryOpenRequestedRide(rides, capturedWindow)
         if (rides.isEmpty()) {
             destinationMemory.update(emptyList(), System.currentTimeMillis())
@@ -669,6 +675,35 @@ class UberAccessibilityService : AccessibilityService() {
         return RegionKey(pickup, dropoff, kotlin.math.round(price * 100).toLong())
     }
 
+    private fun regionRows(snapshot: RegionCapture) = snapshot.rides.mapNotNull { ride ->
+        val index = ride.regionOriginalRowIndex ?: return@mapNotNull null
+        val y = ride.screenRowY ?: return@mapNotNull null
+        if (!ride.regionIdentityUnique || !RideCaptureRecovery.hasBothAddresses(ride)) return@mapNotNull null
+        val identity = RideSelection.Identity(ride.pickupAddress, ride.dropoffAddress, ride.price)
+        val key = regionKey(identity) ?: return@mapNotNull null
+        Triple(ride, key, index to y)
+    }.sortedBy { it.third.first }
+
+    private fun observeRegionProgress(snapshot: RegionCapture) {
+        val hold = regionHold ?: return
+        if (hold.session !== RegionDismissSession.active || hold.session !== snapshot.scan.session ||
+            hold.window != snapshot.scan.window || !hold.attempts.awaitingProgress ||
+            !RideSelection.isFresh(snapshot.scan.captureAt, android.os.SystemClock.elapsedRealtime(), selectionInvalidatedAt)) return
+        val rows = regionRows(snapshot)
+        val completeRows = rows.takeIf {
+            snapshot.rides.all { ride -> ride.regionCaptureComplete } &&
+                rows.size == snapshot.rides.size && rows.map { row -> row.second }.distinct().size == rows.size &&
+                rows.map { row -> row.third.first } == rows.indices.toList() &&
+                rows.zipWithNext().all { (a, b) -> a.third.second < b.third.second }
+        }?.map { RegionDismissPolicy.PositionedKey(it.second, it.third.second) }
+        hold.attempts.observeProgress(completeRows, snapshot.scan.captureAt)
+    }
+
+    private fun awaitingRegionProgress(): Boolean {
+        val hold = regionHold ?: return false
+        return hold.session === RegionDismissSession.active && hold.attempts.awaitingProgress
+    }
+
     @Synchronized
     private fun tryDismissRegion(
         session: RegionDismissSession.Active,
@@ -690,21 +725,9 @@ class UberAccessibilityService : AccessibilityService() {
             prefs.getString("longitude", null)?.toDoubleOrNull() == session.geometry.center.longitude &&
             prefs.getString("radius_km", null)?.toDoubleOrNull() == session.geometry.radiusKm
         if (!geometryMatches() || findRegionWindow() != snapshot.scan.window) return
-        val rows = snapshot.rides.mapNotNull { ride ->
-            val index = ride.regionOriginalRowIndex ?: return@mapNotNull null
-            val y = ride.screenRowY ?: return@mapNotNull null
-            if (!ride.regionIdentityUnique || !RideCaptureRecovery.hasBothAddresses(ride)) return@mapNotNull null
-            val identity = RideSelection.Identity(ride.pickupAddress, ride.dropoffAddress, ride.price)
-            val key = regionKey(identity) ?: return@mapNotNull null
-            Triple(ride, key, index to y)
-        }.sortedBy { it.third.first }
-        if (rows.isEmpty()) return
-        val completeOrder = rows.takeIf {
-            snapshot.rides.all { ride -> ride.regionCaptureComplete } &&
-                rows.size == snapshot.rides.size && rows.map { row -> row.second }.distinct().size == rows.size &&
-                rows.map { row -> row.third.first } == rows.indices.toList() &&
-                rows.zipWithNext().all { (a, b) -> a.third.second < b.third.second }
-        }?.map { it.second }
+        observeRegionProgress(snapshot)
+        if (awaitingRegionProgress()) return
+        val rows = regionRows(snapshot)
         val identities = snapshot.rides.map { RideSelection.Identity(it.pickupAddress, it.dropoffAddress, it.price) }
         val candidates = evidence.groupBy { regionKey(it.identity) }
         val settings = com.uberanalyzer.settings.SettingsManager(this)
@@ -717,7 +740,6 @@ class UberAccessibilityService : AccessibilityService() {
             if (snapshot.rides.getOrNull(matched) !== ride ||
                 snapshot.rides.singleOrNull { it.regionOriginalRowIndex == index } !== ride ||
                 snapshot.rides.singleOrNull { it.screenRowY == y } !== ride) continue
-            if (!regionAttempts.mayAttempt(completeOrder, captureAt)) continue
             val now = android.os.SystemClock.elapsedRealtime()
             val target = SwipeTarget.plan(
                 SwipeTarget.Window(window.left, window.top, window.right, window.bottom), y, captureAt, now
@@ -727,7 +749,10 @@ class UberAccessibilityService : AccessibilityService() {
             if (!RegionDismissPolicy.allowedByRate(settings.getProtectHighProfitEnabled(),
                     ride.explicitRatePerKm, ride.corroboratingRatePerKm, settings.getProtectHighProfitRate().toDouble())) continue
             // Consume the attempt before dispatch, even if Android cancels or rejects it.
-            regionAttempts.recordAttempt(key, captureAt)
+            val attempts = RegionDismissPolicy.AttemptLedger<RegionKey>()
+            val fareHeight = (ride.screenPriceBottom ?: y) - (ride.screenPriceTop ?: y)
+            attempts.recordAttempt(key, y, (fareHeight / 2).coerceIn(6, 24), captureAt)
+            regionHold = RegionHold(session, snapshot.scan.window, attempts)
             dispatchHideGesture(index, target, logGesture = false)
             return
         }
@@ -738,6 +763,9 @@ class UberAccessibilityService : AccessibilityService() {
      */
     @Synchronized
     fun performSwipeHideItem(itemIndex: Int = 0, automatic: Boolean = false, addressFilter: Boolean = false): Boolean {
+        // While Region cannot confirm the previous row left, don't let another
+        // automatic filter swipe a second row in the same uncertain list.
+        if (automatic && awaitingRegionProgress()) return false
         if (automatic && recentRides.size <= 1 && !addressFilter) return false
         if (destroyed || pendingSelection != null || itemIndex < 0 || (automatic && itemIndex > 2) || gesturePending || android.os.SystemClock.elapsedRealtime() < nextScanAfter) return false
         val settings = com.uberanalyzer.settings.SettingsManager(this)
@@ -856,6 +884,7 @@ class UberAccessibilityService : AccessibilityService() {
         destroyed = true
         regionCapture = null
         regionScan = null
+        regionHold = null
         com.uberanalyzer.overlay.RideBorderOverlay.clear()
         pendingSelection = null
         scanHandler.removeCallbacksAndMessages(null)
