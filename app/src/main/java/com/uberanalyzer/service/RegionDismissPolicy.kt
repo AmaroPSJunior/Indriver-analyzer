@@ -11,27 +11,38 @@ internal object RegionDismissPolicy {
         RegionRadiusPolicy.evaluate(geometry.center, geometry.radiusKm + GESTURE_MARGIN_KM, pickup, dropoff) ==
             RegionMatch.OUTSIDE
 
-    fun allowedByRate(protect: Boolean, rate: Double, threshold: Double): Boolean =
-        !protect || (rate.isFinite() && rate > 0 && threshold.isFinite() && threshold > 0 && rate < threshold)
+    fun allowedByRate(
+        protect: Boolean,
+        explicit: Double?,
+        corroborating: Double?,
+        threshold: Double
+    ): Boolean {
+        if (!protect) return true
+        if (explicit == null || !explicit.isFinite() || explicit <= 0 || !threshold.isFinite() ||
+            threshold <= 0 || explicit >= threshold) return false
+        if (corroborating == null) return true
+        val tolerance = maxOf(0.05, explicit * 0.03)
+        return corroborating.isFinite() && corroborating > 0 && corroborating < threshold &&
+            kotlin.math.abs(explicit - corroborating) <= tolerance
+    }
 
     class AttemptLedger<T> {
-        private val blockedKeys = mutableSetOf<T>()
-        private var blockedOrder: List<T>? = null
-        private var lastObservedAt = 0L
+        private var blockedKey: T? = null
         private var captureAt: Long = 0L
+        private var lastObservedAt: Long = 0L
 
-        fun mayAttempt(key: T, order: List<T>, nowCaptureAt: Long): Boolean {
+        fun mayAttempt(order: List<T>?, nowCaptureAt: Long): Boolean {
             if (nowCaptureAt <= captureAt || nowCaptureAt < lastObservedAt) return false
             lastObservedAt = nowCaptureAt
-            if (order == blockedOrder) return false
-            blockedOrder = null
-            blockedKeys.retainAll(order.toSet())
-            return key !in blockedKeys
+            val previous = blockedKey ?: return true
+            // A partial capture or reorder does not prove the swiped card left.
+            if (order == null || previous in order) return false
+            blockedKey = null
+            return true
         }
 
-        fun recordAttempt(key: T, order: List<T>, nowCaptureAt: Long) {
-            blockedKeys.add(key)
-            blockedOrder = order.toList()
+        fun recordAttempt(key: T, nowCaptureAt: Long) {
+            blockedKey = key
             captureAt = nowCaptureAt
         }
     }
