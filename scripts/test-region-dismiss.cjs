@@ -69,7 +69,7 @@ assert.match(render, /val visibleIds = JSONArray\(visible\.map \{ it\.key \}\)/)
 assert.match(render, /commitRegionGeometry.*\$visibleIds/);
 console.log('Region projection wiring passed: uncapped input, verified routes capped for cards and map.');
 
-const localTimer = main.slice(main.indexOf('    private fun observeAlternativeRender('), main.indexOf('    private fun renderCardsUi('));
+const localTimer = main.slice(main.indexOf('    private fun visibleAlternativeLabel('), main.indexOf('    private fun renderCardsUi('));
 assert.match(localTimer, /getGlobalVisibleRect/);
 assert.match(localTimer, /currentActiveRoutes.singleOrNull/);
 assert.match(localTimer, /directionAlternativeTimer.expire/);
