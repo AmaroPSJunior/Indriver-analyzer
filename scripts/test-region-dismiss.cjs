@@ -56,7 +56,12 @@ const receiver = main.slice(main.indexOf('    private val routeReceiver'), main.
 assert.match(service, /val mapRides = if \(RegionDismissSession\.needsVisualScan\) detectedRides else capturedRides/);
 assert.match(service, /\(mapRides \+ listOfNotNull\(alternative\)\)\.forEach/);
 assert.match(service, /putExtra\("rides_json", mapJson\.toString\(\)\)/);
-assert.match(receiver, /displayRoutesOnMap\(routesList, allowCached = verifiedTarget == null\)/);
+assert.match(receiver, /displayRoutesOnMap\(routesList, allowCached = verifiedTarget == null, allowRegionGestureEvidence = true\)/);
+assert.match(render, /allowRegionGestureEvidence: Boolean = false/);
+assert.equal((main.match(/allowRegionGestureEvidence = true/g) || []).length, 1);
+const mapReady = main.slice(main.indexOf('fun onMapReady()'), main.indexOf('fun onDirectionAlternativeSelected('));
+assert.match(mapReady, /displayRoutesOnMap\(routes, allowCached = false\)/);
+assert.doesNotMatch(mapReady, /allowRegionGestureEvidence = true/);
 assert.doesNotMatch(receiver, /routesList\.take\(/);
 assert.match(render, /val maxVisibleRoutes = if \(directionEnabled\) minOf\(configuredMaximum, 3\) else configuredMaximum/);
 assert.match(render, /val limited = if \(region == null\) sourceRoutes\.filterNot \{ it\.directionAlternative \}\.take\(maxVisibleRoutes\)/);
