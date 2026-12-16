@@ -34,3 +34,5 @@ jobs:
         run: gradle testDebugUnitTest assembleDebug --no-daemon
 
 # Validate the reviewed address preview and its no-gesture guarantees.
+
+# Verify final rendered card and map visibility cases.
