@@ -222,7 +222,7 @@ class MainActivity : ThemedActivity() {
                         val hasAnyAddress = isValidPickup || isValidDropoff ||
                             RideAddressParser.isArea(pickup) || RideAddressParser.isArea(dropoff)
 
-                        if (price > 0.0 && dist >= 0.0 && dist.isFinite() && hasAnyAddress) {
+                        if (price.isFinite() && price > 0.0 && dist >= 0.0 && dist.isFinite() && hasAnyAddress) {
                             fun directionPoint(edge: String): Pair<Double, Double>? {
                                 if (verifiedTarget == null) return null
                                 val lat = obj.optDouble("direction_${edge}_lat", Double.NaN)
@@ -270,7 +270,7 @@ class MainActivity : ThemedActivity() {
                     val earningsKm = intent.getDoubleExtra("earnings_km", if (dist > 0) price / dist else 0.0)
                     val score = intent.getDoubleExtra("score", 8.5)
                     val passPhoto = intent.getStringExtra("passenger_photo") ?: ""
-                    if (price > 0.0 && dist >= 0.0 && dist.isFinite()) {
+                    if (price.isFinite() && price > 0.0 && dist >= 0.0 && dist.isFinite()) {
                         routesList.add(RouteData(pickup, dropoff, price, dist, time, earningsKm, score, displayPassenger, passPhoto))
                     }
                 }
