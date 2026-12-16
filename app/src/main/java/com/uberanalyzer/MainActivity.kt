@@ -44,6 +44,7 @@ import android.widget.Toast
 import android.widget.RadioGroup
 import android.widget.RadioButton
 import android.accessibilityservice.AccessibilityService
+import androidx.core.view.doOnPreDraw
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -2317,19 +2318,28 @@ class MainActivity : ThemedActivity() {
         })
     }
 
+    private fun visibleAlternativeLabel(root: View = routesCardsContainer): TextView? {
+        if (!root.isShown) return null
+        if (root is TextView && root.tag == "direction_alternative_badge" &&
+            root.getGlobalVisibleRect(android.graphics.Rect())) return root
+        if (root is android.view.ViewGroup) for (i in 0 until root.childCount) {
+            visibleAlternativeLabel(root.getChildAt(i))?.let { return it }
+        }
+        return null
+    }
+
     private fun keepSelectedAlternative(key: String) {
         val chosen = currentActiveRoutes.singleOrNull { it.directionAlternative && it.directionOfferKey() == key } ?: return
         if (!directionAlternativeTimer.keep(key, android.os.SystemClock.elapsedRealtime())) return
         directionAlternativeDeadline?.let(directionAlternativeHandler::removeCallbacks)
-        routesCardsContainer.findViewWithTag<TextView>("direction_alternative_badge")?.text = alternativeLabel(chosen)
+        visibleAlternativeLabel()?.text = alternativeLabel(chosen)
     }
 
     private fun observeAlternativeRender(expectedKey: String?) {
         if (!regionGestureVisible || isDestroyed || isFinishing) return
         val actualKey = currentActiveRoutes.singleOrNull { it.directionAlternative }?.directionOfferKey()
         if (expectedKey != actualKey) return
-        val label = routesCardsContainer.findViewWithTag<View>("direction_alternative_badge")
-        val cardVisible = label?.isShown == true && label.getGlobalVisibleRect(android.graphics.Rect())
+        val cardVisible = visibleAlternativeLabel() != null
         if (actualKey == null || (!cardVisible && visibleAlternativeMapKey != actualKey)) {
             directionAlternativeDeadline?.let(directionAlternativeHandler::removeCallbacks)
             directionAlternativeTimer.visible(null, android.os.SystemClock.elapsedRealtime())
@@ -2348,7 +2358,7 @@ class MainActivity : ThemedActivity() {
                 val tickNow = android.os.SystemClock.elapsedRealtime()
                 val remaining = until - tickNow
                 if (remaining > 0) {
-                    routesCardsContainer.findViewWithTag<TextView>("direction_alternative_badge")?.text =
+                    visibleAlternativeLabel()?.text =
                         "${alternativeLabel(latest)} · ${(remaining + 999L) / 1000L}s"
                     directionAlternativeHandler.postDelayed(this, minOf(remaining, 1_000L))
                     return
@@ -2370,7 +2380,8 @@ class MainActivity : ThemedActivity() {
         refreshLayoutMetrics(limitedRoutes)
         val alternativeKey = limitedRoutes.singleOrNull { it.directionAlternative }?.directionOfferKey()
         if (alternativeKey != visibleAlternativeMapKey) visibleAlternativeMapKey = null
-        routesCardsContainer.post { observeAlternativeRender(alternativeKey) }
+        if (alternativeKey == null) routesCardsContainer.post { observeAlternativeRender(null) }
+        else routesCardsContainer.doOnPreDraw { observeAlternativeRender(alternativeKey) }
         val minKm = settingsManager.getMinKmValue().toDouble()
 
         val highProfitKmThreshold = settingsManager.getHighProfitAlertKm().toDouble()
