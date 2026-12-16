@@ -24,6 +24,7 @@ class UberAccessibilityService : AccessibilityService() {
     private val executor = Executors.newSingleThreadExecutor()
     private val destinationFilterExecutor = Executors.newSingleThreadExecutor()
     private val destinationCoordinateCache = ConcurrentHashMap<String, Pair<Double, Double>>()
+    private val directionRoadLookup = DirectionRoadLookup()
     @Volatile
     private var isTaskPending = false
     private var lastScanTime = 0L
@@ -327,7 +328,10 @@ class UberAccessibilityService : AccessibilityService() {
         directionFilterVerified: Boolean = false,
         directionEligibleIds: Set<String> = emptySet(),
         directionTargetKey: String? = null,
-        directionTarget: DirectionPoint? = null
+        directionTarget: DirectionPoint? = null,
+        directionAlternativeId: String? = null,
+        directionEstimatedIds: Set<String> = emptySet(),
+        directionPoints: Map<String, Pair<DirectionPoint, DirectionPoint>> = emptyMap()
     ): Boolean {
         if (destinationFilterCheckPending && !directionFilterAlreadyChecked) return true
         if (rides.isEmpty()) com.uberanalyzer.overlay.RideBorderOverlay.clear()
@@ -341,11 +345,14 @@ class UberAccessibilityService : AccessibilityService() {
         tryOpenRequestedRide(rides, capturedWindow)
         if (rides.isEmpty()) {
             destinationMemory.update(emptyList(), System.currentTimeMillis())
-            if (com.uberanalyzer.settings.SettingsManager(this).getDestinationDirectionFilterEnabled()) {
+            val settings = com.uberanalyzer.settings.SettingsManager(this)
+            val selected = settings.getSelectedDestinationFilterAddress()
+            if (settings.getDestinationDirectionFilterEnabled() && selected.isNotBlank()) {
                 sendBroadcast(Intent("com.uberanalyzer.ACTION_INDRIVE_ROUTE_DETECTED").apply {
                     setPackage(packageName)
                     putExtra("rides_json", "[]")
-                    putExtra("direction_filter_verified", false)
+                    putExtra("direction_filter_verified", true)
+                    putExtra("direction_filter_address", selected)
                 })
             }
             return false
@@ -361,9 +368,25 @@ class UberAccessibilityService : AccessibilityService() {
                 destinationFilterCheckPending = true
                 val snapshot = rides
                 val targetAddress = settings.getSelectedDestinationFilterAddress()
+                val routingFix = if (settings.getDirectionRoadComparisonEnabled())
+                    DirectionLocation.current(this, android.os.SystemClock.elapsedRealtime()) else null
                 destinationFilterExecutor.execute {
                     val check = runCatching { resolveDirectionCandidates(snapshot, targetAddress) }
                         .getOrElse { DestinationDirectionCheck(null, emptyList()) }
+                    val routed = if (routingFix != null && check.target != null &&
+                        com.uberanalyzer.settings.SettingsManager(this).getDirectionRoadComparisonEnabled()) {
+                        val nowMs = android.os.SystemClock.elapsedRealtime()
+                        val exact = check.candidates.filter {
+                            val verdict = DirectionFilterPolicy.evaluate(routingFix, check.target, it.pickup, it.dropoff, nowMs)
+                            verdict == DirectionVerdict.TOWARD || verdict == DirectionVerdict.ALTERNATIVE
+                        }
+                        val points = exact.mapNotNull { entry ->
+                            val from = entry.pickup ?: return@mapNotNull null
+                            val to = entry.dropoff ?: return@mapNotNull null
+                            entry.ride.id to (from to to)
+                        }
+                        points.map { it.first }.zip(directionRoadLookup.lookup(routingFix.point, check.target, points.map { it.second })).toMap()
+                    } else emptyMap()
                     scanHandler.post {
                         destinationFilterCheckPending = false
                         if (destroyed) return@post
@@ -384,20 +407,19 @@ class UberAccessibilityService : AccessibilityService() {
 
                         val nowMs = android.os.SystemClock.elapsedRealtime()
                         val location = DirectionLocation.current(this, nowMs)
-                        val visibleIds = mutableSetOf<String>()
-                        var dismissedIndex: Int? = null
-                        check.candidates.forEach { entry ->
-                            val verdict = DirectionFilterPolicy.evaluate(location, check.target, entry.pickup, entry.dropoff, nowMs)
-                            if (verdict == DirectionVerdict.TOWARD) visibleIds.add(entry.ride.id)
-                            val protected = currentSettings.getProtectHighProfitEnabled() &&
-                                entry.ride.earningsPerKm.isFinite() &&
-                                entry.ride.earningsPerKm >= currentSettings.getProtectHighProfitRate()
-                            val index = entry.ride.screenListIndex
-                            if (dismissedIndex == null && index != null && index in 0..2 &&
-                                entry.ride.screenRowY != null && DirectionFilterPolicy.canDismiss(verdict, protected)) {
-                                dismissedIndex = index
-                            }
+                        val roadStillCurrent = currentSettings.getDirectionRoadComparisonEnabled() &&
+                            routingFix != null && location != null &&
+                            DirectionFilterPolicy.closeEnoughForRoadProof(routingFix.point, location.point)
+                        val assessments = check.candidates.associate { entry ->
+                            entry.ride.id to DirectionFilterPolicy.assess(
+                                location, check.target, entry.pickup, entry.dropoff, nowMs,
+                                routed[entry.ride.id].takeIf { roadStillCurrent }
+                            )
                         }
+                        val visibleIds = assessments.filterValues { it.verdict == DirectionVerdict.TOWARD }.keys
+                        val alternativeId = assessments.entries.filter { it.value.verdict == DirectionVerdict.ALTERNATIVE }
+                            .minByOrNull { it.value.alternativeRank }?.key
+                        val estimatedIds = assessments.filterValues { it.road == null }.keys
                         if (!DirectionFilterPolicy.usable(location, nowMs)) {
                             sendDebugLog("Leitor: ${snapshot.size} oferta(s) detectada(s). Filtro aguardando GPS preciso.")
                         } else if (check.target == null) {
@@ -405,15 +427,16 @@ class UberAccessibilityService : AccessibilityService() {
                         } else if (visibleIds.isEmpty()) {
                             sendDebugLog("Leitor: ${snapshot.size} oferta(s) detectada(s), nenhuma confirmada na direção do alvo.")
                         }
-                        dismissedIndex?.let { index ->
-                            if (performSwipeHideItem(index, automatic = true, addressFilter = true)) {
-                                sendDebugLog("📍 Gesto de dispensa enviado para oferta que afasta do alvo.")
-                            }
-                        }
                         processInDriverRides(
                             snapshot, isOcrSource, capturedWindow, directionFilterAlreadyChecked = true,
                             directionFilterVerified = true, directionEligibleIds = visibleIds,
-                            directionTargetKey = targetAddress, directionTarget = check.target
+                            directionTargetKey = targetAddress, directionTarget = check.target,
+                            directionAlternativeId = alternativeId, directionEstimatedIds = estimatedIds,
+                            directionPoints = check.candidates.mapNotNull { candidate ->
+                                val pickup = candidate.pickup ?: return@mapNotNull null
+                                val dropoff = candidate.dropoff ?: return@mapNotNull null
+                                candidate.ride.id to (pickup to dropoff)
+                            }.toMap()
                         )
                     }
                 }
@@ -431,7 +454,8 @@ class UberAccessibilityService : AccessibilityService() {
         val capturedRides = detectedRides.take(visibleRouteLimit)
         // Region projects after geometry verification. Other displays keep the original limit.
         val mapRides = if (RegionDismissSession.needsVisualScan) detectedRides else capturedRides
-        if (directionFilterEnabled && capturedRides.isEmpty()) {
+        val alternative = rides.singleOrNull { it.id == directionAlternativeId }
+        if (directionFilterEnabled && capturedRides.isEmpty() && alternative == null) {
             com.uberanalyzer.overlay.RideBorderOverlay.clear()
             sendBroadcast(Intent("com.uberanalyzer.ACTION_INDRIVE_ROUTE_DETECTED").apply {
                 setPackage(packageName)
@@ -449,7 +473,7 @@ class UberAccessibilityService : AccessibilityService() {
         }
         // Draw only the routes actually sent to the map, preserving their order and colors.
         com.uberanalyzer.overlay.RideBorderOverlay.show(this, capturedRides, capturedWindow)
-        if (capturedRides.isNotEmpty()) {
+        if (capturedRides.isNotEmpty() || alternative != null) {
             lastProcessedTime = now
 
             if (autoHide && pendingSelection == null && !gesturePending && android.os.SystemClock.elapsedRealtime() >= nextScanAfter) {
@@ -494,7 +518,7 @@ class UberAccessibilityService : AccessibilityService() {
             }
             
             // BROADCAST ROUTE DIRECTLY TO SIDE-BY-SIDE MAP ACTIVITY & OVERLAY
-            val bestRide = capturedRides.maxByOrNull { it.earningsPerKm } ?: capturedRides[0]
+            val bestRide = capturedRides.maxByOrNull { it.earningsPerKm } ?: checkNotNull(alternative)
             val intent = Intent("com.uberanalyzer.ACTION_INDRIVE_ROUTE_DETECTED").apply {
                 setPackage(packageName)
                 putExtra("pickup_address", bestRide.pickupAddress)
@@ -507,7 +531,20 @@ class UberAccessibilityService : AccessibilityService() {
                 putExtra("passenger", bestRide.passenger)
                 putExtra("rating", bestRide.rating)
                 putExtra("raw_text", bestRide.rawText)
-                putExtra("rides_json", InDriverJsonFormatter.toJsonArray(mapRides).toString())
+                val mapJson = org.json.JSONArray()
+                (mapRides + listOfNotNull(alternative)).forEach { ride ->
+                    mapJson.put(ride.toJsonObject().apply {
+                        if (directionFilterEnabled) {
+                            put("direction_alternative", ride === alternative)
+                            put("direction_estimated", ride.id in directionEstimatedIds)
+                            directionPoints[ride.id]?.let { (pickup, dropoff) ->
+                                put("direction_pickup_lat", pickup.latitude); put("direction_pickup_lng", pickup.longitude)
+                                put("direction_dropoff_lat", dropoff.latitude); put("direction_dropoff_lng", dropoff.longitude)
+                            }
+                        }
+                    })
+                }
+                putExtra("rides_json", mapJson.toString())
                 putExtra("region_capture_at", regionCapture?.scan?.captureAt ?: 0L)
                 putExtra("direction_filter_verified", directionFilterEnabled && directionFilterVerified)
                 if (directionFilterEnabled && directionFilterVerified) {
@@ -568,7 +605,8 @@ class UberAccessibilityService : AccessibilityService() {
         } else if (!RideParser.isRealAddress(address) || com.uberanalyzer.parser.RideAddressParser.isApproximate(address)) return null
         val query = cleanDirectionFilterAddress(address)
         if (query.isBlank()) return null
-        destinationCoordinateCache[query]?.let { cached ->
+        val cacheKey = "${if (userSelected) "target" else "house"}:$query"
+        destinationCoordinateCache[cacheKey]?.let { cached ->
             return cached.takeUnless { it == Pair(0.0, 0.0) }
         }
 
@@ -576,18 +614,22 @@ class UberAccessibilityService : AccessibilityService() {
         try {
             if (Geocoder.isPresent()) {
                 @Suppress("DEPRECATION")
-                val result = Geocoder(this, Locale("pt", "BR")).getFromLocationName(query, 1)
-                if (!result.isNullOrEmpty()) resolved = Pair(result[0].latitude, result[0].longitude)
+                val candidates = Geocoder(this, Locale("pt", "BR")).getFromLocationName(query, if (userSelected) 1 else 5).orEmpty()
+                    .filter { it.hasLatitude() && it.hasLongitude() && (userSelected ||
+                        exactDirectionHouse(address, it.thoroughfare, it.subThoroughfare, it.countryCode,
+                            listOf(it.subLocality, it.locality, it.subAdminArea, it.adminArea, it.postalCode))) }
+                    .distinctBy { it.latitude to it.longitude }
+                candidates.singleOrNull()?.let { resolved = it.latitude to it.longitude }
             }
         } catch (e: Exception) {
-            Log.w("UberAccessibility", "Geocoder não resolveu endereço do filtro: ${e.message}")
+            Log.w("UberAccessibility", "Geocoder não resolveu endereço do filtro (${e.javaClass.simpleName}).")
         }
 
         if (resolved == null) {
             var connection: HttpURLConnection? = null
             try {
                 val encoded = URLEncoder.encode(query, "UTF-8")
-                connection = (URL("https://nominatim.openstreetmap.org/search?format=json&q=$encoded&limit=1&countrycodes=br")
+                connection = (URL("https://nominatim.openstreetmap.org/search?format=json&q=$encoded&limit=1&countrycodes=br&addressdetails=1")
                     .openConnection() as HttpURLConnection).apply {
                     setRequestProperty("User-Agent", "inDriveAnalyzer1.0 (Android)")
                     connectTimeout = 3000
@@ -597,18 +639,40 @@ class UberAccessibilityService : AccessibilityService() {
                     val results = org.json.JSONArray(connection.inputStream.bufferedReader().use { it.readText() })
                     if (results.length() > 0) {
                         val item = results.getJSONObject(0)
-                        resolved = Pair(item.getDouble("lat"), item.getDouble("lon"))
+                        val found = item.optJSONObject("address")
+                        if (userSelected || exactDirectionHouse(address, found?.optString("road"),
+                                found?.optString("house_number"), found?.optString("country_code"),
+                                listOf("neighbourhood", "suburb", "city_district", "city", "town", "municipality", "state", "postcode")
+                                    .map { found?.optString(it) })) {
+                            resolved = Pair(item.getDouble("lat"), item.getDouble("lon"))
+                        }
                     }
                 }
             } catch (e: Exception) {
-                Log.w("UberAccessibility", "Nominatim não resolveu endereço do filtro: ${e.message}")
+                Log.w("UberAccessibility", "Nominatim não resolveu endereço do filtro (${e.javaClass.simpleName}).")
             } finally {
                 connection?.disconnect()
             }
         }
 
-        destinationCoordinateCache[query] = resolved ?: Pair(0.0, 0.0)
+        if (resolved != null) {
+            if (destinationCoordinateCache.size >= 160) destinationCoordinateCache.clear()
+            destinationCoordinateCache[cacheKey] = checkNotNull(resolved)
+        }
         return resolved
+    }
+
+    private fun exactDirectionHouse(
+        input: String, street: String?, number: String?, countryCode: String?, places: List<String?>
+    ): Boolean {
+        val normalize = RideSelection::normalize
+        if (normalize(countryCode.orEmpty()) != "br") return false
+        val context = places.filterNotNull().map(normalize).toMutableList().apply {
+            add("brasil")
+            if ("sao paulo" in this || "estado de sao paulo" in this) add("sp")
+        }
+        return com.uberanalyzer.RegionUiSafety.matchesHouse(normalize(input), normalize(street.orEmpty()),
+            number?.let(normalize), context)
     }
 
     private fun cleanDirectionFilterAddress(rawAddress: String): String {
