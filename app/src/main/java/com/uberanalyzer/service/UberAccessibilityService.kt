@@ -425,25 +425,25 @@ class UberAccessibilityService : AccessibilityService() {
                         }
                         // Content changes can just be a countdown, but never stage a stale OCR offer.
                         val currentRevision = regionScreenRevision
-                        if (currentRevision != reviewedRevision) {
+                        val liveCandidates = if (currentRevision != reviewedRevision) {
                             val live = readPositionedAccessibilityRides(capturedWindow)
                             val liveIdentities = live.map { RideSelection.Identity(it.pickupAddress, it.dropoffAddress, it.price) }
-                            val matches = check.candidates.isNotEmpty() && check.candidates.all { entry ->
-                                RideSelection.findUnique(RideSelection.Identity(entry.ride.pickupAddress,
-                                    entry.ride.dropoffAddress, entry.ride.price), liveIdentities) != null
-                            }
-                            if (!matches || currentRevision != regionScreenRevision) {
+                            if (currentRevision != regionScreenRevision) {
                                 requestImmediateInDriverScan()
                                 return@post
                             }
-                        }
+                            check.candidates.filter { entry ->
+                                RideSelection.findUnique(RideSelection.Identity(entry.ride.pickupAddress,
+                                    entry.ride.dropoffAddress, entry.ride.price), liveIdentities) != null
+                            }
+                        } else check.candidates
                         val location = DirectionLocation.current(this, nowMs)
                         val precise = DirectionLocation.currentPreciseGps(this, nowMs)
                         val roadStillCurrent = currentSettings.getDirectionRoadComparisonEnabled() &&
                             routingFix != null && precise != null && location != null &&
                             DirectionFilterPolicy.closeEnoughForRoadProof(routingFix.point, precise.point) &&
                             DirectionFilterPolicy.closeEnoughForRoadProof(routingFix.point, location.point)
-                        val assessments = check.candidates.associate { entry ->
+                        val assessments = liveCandidates.associate { entry ->
                             entry.ride.id to DirectionFilterPolicy.assess(
                                 location, check.target, entry.pickup, entry.dropoff, nowMs,
                                 routed[entry.ride.id].takeIf { roadStillCurrent }
