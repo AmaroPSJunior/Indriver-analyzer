@@ -71,15 +71,16 @@ class FakeDeclineAdapter {
 class DeclineFixture {
   #armed;
   #terminal = false;
+  #adapter;
   constructor(adapter) {
     // This gate is deliberately not a drop-in wrapper for an Android action implementation.
     if (!(adapter instanceof FakeDeclineAdapter)) throw new TypeError('Synthetic fixture adapter only');
-    this.adapter = adapter;
+    this.#adapter = adapter;
   }
   start(row, now, delay) {
     if (this.#terminal) return 'terminal';
     const candidate = identity(row);
-    const first = prove(candidate,this.adapter.snapshot(),now);
+    const first = prove(candidate,this.#adapter.snapshot(),now);
     if (!first || !time(delay) || delay < 5_000 || delay > 120_000 || !time(now + delay)) {
       this.#armed = null; this.#terminal = true; return 'rejected';
     }
@@ -97,11 +98,11 @@ class DeclineFixture {
     if (time(now) && now < original.deadline) return 'pending';
     this.#armed = null; this.#terminal = true; // Consumed even if the live compare rejects.
     if (!time(now) || now - original.deadline > 1_500) return 'rejected';
-    const live = prove(original.expected,this.adapter.snapshot(),now);
+    const live = prove(original.expected,this.#adapter.snapshot(),now);
     if (!live || live.context !== original.context || live.lineage !== original.lineage ||
       live.interactionEpoch !== original.interactionEpoch || live.revision < original.revision ||
       live.observedAt < original.observedAt) return 'rejected';
-    try { return this.adapter.compareAndRecord(live,now) ? 'committed' : 'rejected'; }
+    try { return this.#adapter.compareAndRecord(live,now) ? 'committed' : 'rejected'; }
     catch { return 'rejected'; }
   }
 }
