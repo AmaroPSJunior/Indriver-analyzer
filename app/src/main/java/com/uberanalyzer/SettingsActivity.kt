@@ -172,6 +172,21 @@ class SettingsActivity : androidx.appcompat.app.AppCompatActivity() {
             }
             addView(automationCard(protectHighProfitCheck, "Preserva ofertas que atingem o valor de proteção.", rate))
         }
+        val directionSecondsInput = createEditText(settings.getDirectionAlternativeSeconds().toString(), InputType.TYPE_CLASS_NUMBER)
+        val roadComparison = androidx.appcompat.widget.SwitchCompat(this).apply {
+            text = "Comparar pela rota de rua"
+            setTextColor(visual.text); textSize = 14f
+            isChecked = settings.getDirectionRoadComparisonEnabled()
+            minHeight = dp(48)
+        }
+        val directionFilter = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(createLabel("Tempo da alternativa · segundos", directionSecondsInput))
+            addView(directionSecondsInput)
+            addView(createHint("De 5 a 120 segundos. O prazo só retira a alternativa da lista e do mapa do Analyzer, sem recusar no inDrive."))
+            addView(roadComparison)
+            addView(createHint("Para calcular o desvio pela rua, envia ao roteador do mapa as coordenadas da sua localização, do alvo e da oferta. Se desligado ou indisponível, o filtro compara por linha reta."))
+        }
         val categoryColors = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(createColorPickerSection("Uber X", SettingsManager.KEY_COLOR_UBER_X, SettingsManager.DEFAULT_UBER_X_COLOR, dp))
@@ -187,15 +202,17 @@ class SettingsActivity : androidx.appcompat.app.AppCompatActivity() {
             addView(createColorPickerSection("Ruim", SettingsManager.KEY_COLOR_BAD, SettingsManager.DEFAULT_BAD_COLOR, dp))
         }
         settingsDraft?.let { draft ->
-            val fields = listOf(kmInput, hourInput, highProfitInput, protectRateInput)
+            val fields = listOf(kmInput, hourInput, highProfitInput, protectRateInput, directionSecondsInput)
             draft.getStringArrayList("inputs")?.zip(fields)?.forEach { (value, input) -> input.setText(value) }
+            roadComparison.isChecked = draft.getBoolean("direction_road", roadComparison.isChecked)
             autoHideCheck.isChecked = draft.getBoolean("hide", autoHideCheck.isChecked)
             confirmHideCheck.isChecked = draft.getBoolean("confirm", confirmHideCheck.isChecked)
             protectHighProfitCheck.isChecked = draft.getBoolean("protect", protectHighProfitCheck.isChecked)
         }
         pendingInputs = {
             Bundle().apply {
-                putStringArrayList("inputs", ArrayList(listOf(kmInput, hourInput, highProfitInput, protectRateInput).map { it.text.toString() }))
+                putStringArrayList("inputs", ArrayList(listOf(kmInput, hourInput, highProfitInput, protectRateInput, directionSecondsInput).map { it.text.toString() }))
+                putBoolean("direction_road", roadComparison.isChecked)
                 putBoolean("hide", autoHideCheck.isChecked)
                 putBoolean("confirm", confirmHideCheck.isChecked)
                 putBoolean("protect", protectHighProfitCheck.isChecked)
@@ -210,6 +227,8 @@ class SettingsActivity : androidx.appcompat.app.AppCompatActivity() {
             settings.setHighProfitAlertKm(highProfitInput.text.toString().toFloatOrNull() ?: 4.0f)
             settings.setProtectHighProfitEnabled(protectHighProfitCheck.isChecked)
             settings.setProtectHighProfitRate(protectRateInput.text.toString().replace(",", ".").toFloatOrNull() ?: 4.0f)
+            settings.setDirectionAlternativeSeconds(directionSecondsInput.text.toString().toIntOrNull() ?: 20)
+            settings.setDirectionRoadComparisonEnabled(roadComparison.isChecked)
             selectedColors.forEach { (key, color) ->
                 if (key.startsWith("rating_")) settings.setRatingColor(key, color)
                 else settings.setCategoryColor(key, color)
@@ -219,6 +238,8 @@ class SettingsActivity : androidx.appcompat.app.AppCompatActivity() {
             hourInput.text.toString() != settings.getMinHourValue().toString() ||
             highProfitInput.text.toString() != settings.getHighProfitAlertKm().toString() ||
             protectRateInput.text.toString() != settings.getProtectHighProfitRate().toString() ||
+            directionSecondsInput.text.toString() != settings.getDirectionAlternativeSeconds().toString() ||
+            roadComparison.isChecked != settings.getDirectionRoadComparisonEnabled() ||
             autoHideCheck.isChecked != settings.getAutoHideEnabled() ||
             confirmHideCheck.isChecked != settings.getConfirmHideBelowMinKm() ||
             protectHighProfitCheck.isChecked != settings.getProtectHighProfitEnabled() || selectedColors != savedColors
@@ -237,7 +258,7 @@ class SettingsActivity : androidx.appcompat.app.AppCompatActivity() {
         val initial = runCatching { SettingsPage.valueOf(restoredPage ?: "") }.getOrDefault(SettingsPage.HOME)
         val layoutName = currentLayout.replaceFirstChar { it.titlecase(java.util.Locale("pt", "BR")) }
         return SettingsLayoutRenderers.forId(currentLayout).render(this, visual, SettingsUiParts(
-            heading, gains, editGains, decisionRules, automation, layoutButton,
+            heading, gains, editGains, decisionRules, automation, directionFilter, layoutButton,
             categoryColors, ratingColors, updater = { AppUpdateActivity.open(this@SettingsActivity) },
             save = saveButton, layoutLabel = "Layout atual: $layoutName", dirty = ::hasDraft, exit = { finish() }
         ), initial).also { screen = it }.view
