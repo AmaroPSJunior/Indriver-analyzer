@@ -11,9 +11,8 @@ class StartupSplitPolicyTest {
     }
 
     @Test fun automaticSplitWaitsForVisibleWindowAndRespectsPreference() {
-        assertTrue(StartupSplitPolicy.shouldSplit(true, true, false))
-        assertFalse(StartupSplitPolicy.shouldSplit(false, true, false))
-        assertFalse(StartupSplitPolicy.shouldSplit(true, false, false))
-        assertFalse(StartupSplitPolicy.shouldSplit(true, true, true))
+        assertTrue(StartupSplitPolicy.shouldRun(true, true))
+        assertFalse(StartupSplitPolicy.shouldRun(false, true))
+        assertFalse(StartupSplitPolicy.shouldRun(true, false))
     }
 }
