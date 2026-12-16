@@ -148,7 +148,8 @@ class MainActivity : ThemedActivity() {
         val directionAlternative: Boolean = false,
         val directionEstimated: Boolean = false,
         val directionPickup: Pair<Double, Double>? = null,
-        val directionDropoff: Pair<Double, Double>? = null
+        val directionDropoff: Pair<Double, Double>? = null,
+        val directionExtraMinutes: Int? = null
     ) {
         fun directionOfferKey(): String = JSONArray()
             .put(com.uberanalyzer.service.RideSelection.normalize(pickup))
@@ -172,6 +173,10 @@ class MainActivity : ThemedActivity() {
             if (verifiedTarget != null && (!settingsManager.getDestinationDirectionFilterEnabled() ||
                     verifiedTarget != settingsManager.getSelectedDestinationFilterAddress())) return
             if (verifiedTarget != null) {
+                directionAlternativeTimer.resetIfChanged(verifiedTarget)
+                intent?.getStringArrayListExtra("direction_seen_offer_keys")?.let { seen ->
+                    directionAlternativeTimer.observeOffers(seen.toSet(), android.os.SystemClock.elapsedRealtime())
+                }
                 val lat = intent?.getDoubleExtra("direction_target_latitude", Double.NaN) ?: Double.NaN
                 val lng = intent?.getDoubleExtra("direction_target_longitude", Double.NaN) ?: Double.NaN
                 val point = if (lat in -90.0..90.0 && lng in -180.0..180.0) DirectionPoint(lat, lng) else null
@@ -227,7 +232,8 @@ class MainActivity : ThemedActivity() {
                             routesList.add(RouteData(pickup, dropoff, price, dist, time, earningsKm, score,
                                 displayPassenger, passPhoto, verifiedTarget != null && obj.optBoolean("direction_alternative"),
                                 verifiedTarget != null && obj.optBoolean("direction_estimated"),
-                                directionPoint("pickup"), directionPoint("dropoff")))
+                                directionPoint("pickup"), directionPoint("dropoff"),
+                                obj.optInt("direction_extra_minutes", -1).takeIf { verifiedTarget != null && it in 0..12 }))
                         }
                     }
                 } catch (e: Exception) {
@@ -732,6 +738,14 @@ class MainActivity : ThemedActivity() {
             }
 
             @android.webkit.JavascriptInterface
+            fun onDirectionAlternativeSelected(key: String) {
+                runOnUiThread {
+                    if (webView.url != MAP_PAGE_URL || key.length > 1_024) return@runOnUiThread
+                    keepSelectedAlternative(key)
+                }
+            }
+
+            @android.webkit.JavascriptInterface
             fun onDirectionAlternativeVisible(key: String) {
                 runOnUiThread {
                     if (!webView.isShown || webView.url != MAP_PAGE_URL || key.length > 1_024) return@runOnUiThread
@@ -789,6 +803,7 @@ class MainActivity : ThemedActivity() {
                         val price = data.getDouble("price")
                         val matches = currentActiveRoutes.filter { it.pickup == pickup && it.dropoff == dropoff && it.price == price }
                         if (matches.isEmpty()) return@runOnUiThread
+                        matches.singleOrNull()?.takeIf { it.directionAlternative }?.let { keepSelectedAlternative(it.directionOfferKey()) }
                         if (regionCommitted != null &&
                             (regionDraft != null || matches.size != 1 || matches.single() in unverifiedRegionRoutes)) return@runOnUiThread
                         val service = com.uberanalyzer.service.UberAccessibilityService.instance
@@ -1326,7 +1341,8 @@ class MainActivity : ThemedActivity() {
                                         smoothFactor: 1
                                     });
                                     line.bindTooltip(escapeHtml(fare) + (r.directionAlternative ? ' · Alternativa' : '') +
-                                        (r.directionEstimated ? ' · Direção por linha reta' : '') +
+                                        (r.directionEstimated ? ' · Direção por linha reta' :
+                                            (Number.isFinite(r.directionExtraMinutes) ? ' · +' + r.directionExtraMinutes + ' min pela rua' : '')) +
                                         (r.regionUnverified ? ' · Não verificada' : ''), {permanent: false, sticky: true}).on('click', selectOriginalRide);
                                     function reportVisibleAlternative() {
                                         if (!r.directionAlternative || !AndroidBridge.onDirectionAlternativeVisible) return;
@@ -1364,6 +1380,9 @@ class MainActivity : ThemedActivity() {
                     function focusRouteByIdx(idx) {
                         if (idx >= 0 && idx < allRoutesData.length) {
                             var r = allRoutesData[idx];
+                            if (r.directionAlternative && AndroidBridge.onDirectionAlternativeSelected) {
+                                AndroidBridge.onDirectionAlternativeSelected(r.directionAlternative);
+                            }
                             var hasPickup = r.pLat && r.pLng && Math.abs(r.pLat) > 0.001 && isRealAddressJS(r.pickup);
                             var hasDropoff = r.dLat && r.dLng && Math.abs(r.dLat) > 0.001 && isRealAddressJS(r.dropoff);
                             if (hasPickup || hasDropoff) manualViewport = true;
@@ -1566,7 +1585,7 @@ class MainActivity : ThemedActivity() {
     )
     private data class MapInput(val pickup: String, val dropoff: String, val price: Double,
         val alternative: Boolean, val estimated: Boolean, val offerKey: String,
-        val resolvedPickup: Pair<Double, Double>?, val resolvedDropoff: Pair<Double, Double>?)
+        val resolvedPickup: Pair<Double, Double>?, val resolvedDropoff: Pair<Double, Double>?, val extraMinutes: Int?)
     private val geocodeCache = ConcurrentHashMap<String, MapPoint>()
     private val mapGeocoder = java.util.concurrent.ThreadPoolExecutor(
         3, 3, 0L, java.util.concurrent.TimeUnit.MILLISECONDS,
@@ -1935,7 +1954,9 @@ class MainActivity : ThemedActivity() {
         if (evidence.isNotEmpty()) service.requestRegionDismiss(session, regionGestureCaptureAt, evidence)
     }
 
-    private fun displayRoutesOnMap(routes: List<RouteData>, allowCached: Boolean = true) {
+    private fun displayRoutesOnMap(
+        routes: List<RouteData>, allowCached: Boolean = true, allowRegionGestureEvidence: Boolean = true
+    ) {
         if (routes.isNotEmpty() || !allowCached) latestCapturedRoutes = routes.toList()
         val configuredMaximum = settingsManager.getMaxRoutes()
         val directionEnabled = settingsManager.getDestinationDirectionFilterEnabled()
@@ -1977,8 +1998,11 @@ class MainActivity : ThemedActivity() {
             unverifiedRegionRoutes = emptySet()
             renderCardsUi(limited)
         }
-        // Evidence uses the capture list before visual Region filtering, never a rendered index.
-        if (region != null) emitRegionEvidence(limited.take(maxVisibleRoutes))
+        // Never let a weaker Direction alternative or a local-only rerender become swipe evidence.
+        // The existing Region evidence still uses capture identities, never the rendered index.
+        val regionGestureCandidates = if (region != null && allowRegionGestureEvidence)
+            limited.filterNot { it.directionAlternative }.take(maxVisibleRoutes) else emptyList()
+        if (regionGestureCandidates.isNotEmpty()) emitRegionEvidence(regionGestureCandidates)
         if (!isMapLoaded) {
             pendingRoutes = limited
             return
@@ -1986,7 +2010,7 @@ class MainActivity : ThemedActivity() {
 
         val inputs = limited.map {
             MapInput(it.pickup, it.dropoff, it.price, it.directionAlternative, it.directionEstimated, it.directionOfferKey(),
-                it.directionPickup, it.directionDropoff)
+                it.directionPickup, it.directionDropoff, it.directionExtraMinutes)
         }
         val now = android.os.SystemClock.elapsedRealtime()
         if (inputs == lastMapInputs && now < nextMapRetryAt) return
@@ -2030,6 +2054,7 @@ class MainActivity : ThemedActivity() {
                     put("price", item.price)
                     if (item.alternative) put("directionAlternative", item.offerKey)
                     if (item.estimated) put("directionEstimated", true)
+                    item.extraMinutes?.let { put("directionExtraMinutes", it) }
                     if (region != null) put("regionId", JSONArray().put(item.pickup).put(item.dropoff).put(item.price)
                         .put(pickup?.lat).put(pickup?.lng).put(dropoff?.lat).put(dropoff?.lng).toString())
                     if (region != null) put("sourceIndex", index)
@@ -2115,7 +2140,7 @@ class MainActivity : ThemedActivity() {
                         nextMapRetryAt = minOf(nextMapRetryAt, android.os.SystemClock.elapsedRealtime() + 20_000L)
                     } else {
                         points[index] = point
-                        if (region != null) emitRegionEvidence(limited.take(maxVisibleRoutes))
+                        if (regionGestureCandidates.isNotEmpty()) emitRegionEvidence(regionGestureCandidates)
                     }
                     if (point != null || region != null) showMap()
                 }
@@ -2268,8 +2293,11 @@ class MainActivity : ThemedActivity() {
         })
     }
 
-    private fun alternativeLabel(offer: RouteData): String =
-        if (offer.directionEstimated) "Alternativa · linha reta" else "Alternativa · rota de rua"
+    private fun alternativeLabel(offer: RouteData): String = when {
+        offer.directionEstimated -> "Alternativa · linha reta"
+        offer.directionExtraMinutes != null -> "Alternativa · +${offer.directionExtraMinutes} min pela rua"
+        else -> "Alternativa · rota de rua"
+    }
 
     private fun addUnverifiedRegionLabel(container: LinearLayout, route: RouteData, visual: UiDesign.Palette) {
         if (route.directionAlternative || route.directionEstimated) container.addView(TextView(this).apply {
@@ -2287,6 +2315,13 @@ class MainActivity : ThemedActivity() {
             setTextColor(visual.warning)
             textSize = 11f
         })
+    }
+
+    private fun keepSelectedAlternative(key: String) {
+        val chosen = currentActiveRoutes.singleOrNull { it.directionAlternative && it.directionOfferKey() == key } ?: return
+        if (!directionAlternativeTimer.keep(key, android.os.SystemClock.elapsedRealtime())) return
+        directionAlternativeDeadline?.let(directionAlternativeHandler::removeCallbacks)
+        routesCardsContainer.findViewWithTag<TextView>("direction_alternative_badge")?.text = alternativeLabel(chosen)
     }
 
     private fun observeAlternativeRender(expectedKey: String?) {
@@ -2319,9 +2354,9 @@ class MainActivity : ThemedActivity() {
                     return
                 }
                 if (!directionAlternativeTimer.expire(actualKey, tickNow, seconds)) return
-                // Local only: do not send any gesture to the inDrive window.
+                // Local only, including deferred geocoder callbacks during this rerender.
                 lastMapInputs = null
-                displayRoutesOnMap(latestCapturedRoutes, allowCached = false)
+                displayRoutesOnMap(latestCapturedRoutes, allowCached = false, allowRegionGestureEvidence = false)
             }
         }
         directionAlternativeDeadline = tick
@@ -2393,7 +2428,10 @@ class MainActivity : ThemedActivity() {
                 }
                 addUnverifiedRegionLabel(routeInfo, route, visual)
                 line.addView(routeInfo); line.addView(metrics)
-                line.setOnClickListener { webView.evaluateJavascript("focusRouteByIdx($index)", null) }
+                line.setOnClickListener {
+                    if (route.directionAlternative) keepSelectedAlternative(route.directionOfferKey())
+                    webView.evaluateJavascript("focusRouteByIdx($index)", null)
+                }
                 addCompactRideSummary(line, route, visual)
                 routesCardsContainer.addView(line)
                 return@forEachIndexed
@@ -2476,7 +2514,10 @@ class MainActivity : ThemedActivity() {
                     setTextColor(visual.text); textSize = 11f; typeface = Typeface.DEFAULT_BOLD
                 })
                 card.addView(passengerRow)
-                card.setOnClickListener { webView.evaluateJavascript("focusRouteByIdx($index)", null) }
+                card.setOnClickListener {
+                    if (route.directionAlternative) keepSelectedAlternative(route.directionOfferKey())
+                    webView.evaluateJavascript("focusRouteByIdx($index)", null)
+                }
                 addUnverifiedRegionLabel(card, route, visual)
                 addCompactRideSummary(card, route, visual)
                 routesCardsContainer.addView(card)
@@ -2617,6 +2658,7 @@ class MainActivity : ThemedActivity() {
             card.addView(dropoffText)
 
             card.setOnClickListener {
+                if (route.directionAlternative) keepSelectedAlternative(route.directionOfferKey())
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
                     webView.evaluateJavascript("focusRouteByIdx($index)", null)
                 } else {
