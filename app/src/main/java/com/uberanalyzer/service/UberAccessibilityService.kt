@@ -427,7 +427,10 @@ class UberAccessibilityService : AccessibilityService() {
 
         val visibleRouteLimit = if (directionFilterEnabled) minOf(maxRoutes, 3) else maxRoutes
         val visibleRides = if (directionFilterEnabled) rides.filter { it.id in directionEligibleIds } else rides
-        val capturedRides = destinationMemory.update(visibleRides, now).take(visibleRouteLimit)
+        val detectedRides = destinationMemory.update(visibleRides, now)
+        val capturedRides = detectedRides.take(visibleRouteLimit)
+        // Region projects after geometry verification. Other displays keep the original limit.
+        val mapRides = if (RegionDismissSession.needsVisualScan) detectedRides else capturedRides
         if (directionFilterEnabled && capturedRides.isEmpty()) {
             com.uberanalyzer.overlay.RideBorderOverlay.clear()
             sendBroadcast(Intent("com.uberanalyzer.ACTION_INDRIVE_ROUTE_DETECTED").apply {
@@ -504,7 +507,7 @@ class UberAccessibilityService : AccessibilityService() {
                 putExtra("passenger", bestRide.passenger)
                 putExtra("rating", bestRide.rating)
                 putExtra("raw_text", bestRide.rawText)
-                putExtra("rides_json", InDriverJsonFormatter.toJsonArray(capturedRides).toString())
+                putExtra("rides_json", InDriverJsonFormatter.toJsonArray(mapRides).toString())
                 putExtra("region_capture_at", regionCapture?.scan?.captureAt ?: 0L)
                 putExtra("direction_filter_verified", directionFilterEnabled && directionFilterVerified)
                 if (directionFilterEnabled && directionFilterVerified) {
