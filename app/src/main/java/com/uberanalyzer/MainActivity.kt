@@ -252,8 +252,7 @@ class MainActivity : ThemedActivity() {
 
             regionGestureCaptureAt = intent?.getLongExtra("region_capture_at", 0L) ?: 0L
             regionLastOfferAt = if (routesList.isEmpty()) 0L else android.os.SystemClock.elapsedRealtime()
-            val topRoutes = routesList.take(settingsManager.getMaxRoutes())
-            displayRoutesOnMap(topRoutes, allowCached = verifiedTarget == null)
+            displayRoutesOnMap(routesList, allowCached = verifiedTarget == null)
         }
     }
 
@@ -1882,9 +1881,12 @@ class MainActivity : ThemedActivity() {
 
     private fun displayRoutesOnMap(routes: List<RouteData>, allowCached: Boolean = true) {
         if (routes.isNotEmpty() || !allowCached) latestCapturedRoutes = routes.toList()
-        val limited = (if (routes.isNotEmpty() || !allowCached) routes else latestCapturedRoutes)
-            .take(settingsManager.getMaxRoutes())
+        val configuredMaximum = settingsManager.getMaxRoutes()
         val directionEnabled = settingsManager.getDestinationDirectionFilterEnabled()
+        val maxVisibleRoutes = if (directionEnabled) minOf(configuredMaximum, 3) else configuredMaximum
+        val sourceRoutes = if (routes.isNotEmpty() || !allowCached) routes else latestCapturedRoutes
+        val region = regionCommitted
+        val limited = if (region == null) sourceRoutes.take(maxVisibleRoutes) else sourceRoutes
         val selectedAddress = settingsManager.getSelectedDestinationFilterAddress()
         val regionFresh = regionCommitted == null || (regionLastOfferAt > 0L &&
             android.os.SystemClock.elapsedRealtime() - regionLastOfferAt < 8_000L)
@@ -1905,7 +1907,6 @@ class MainActivity : ThemedActivity() {
         }
 
         // Outside Region, keep cards independent of map/geocoding latency.
-        val region = regionCommitted
         titleText.text = getAppVersionName()
         if (region == null) {
             regionProof = null
@@ -1916,7 +1917,7 @@ class MainActivity : ThemedActivity() {
             renderCardsUi(limited)
         }
         // Evidence uses the capture list before visual Region filtering, never a rendered index.
-        if (region != null) emitRegionEvidence(limited)
+        if (region != null) emitRegionEvidence(limited.take(maxVisibleRoutes))
         if (!isMapLoaded) {
             pendingRoutes = limited
             return
@@ -1995,8 +1996,10 @@ class MainActivity : ThemedActivity() {
                 pushMapRoutes(JSONArray())
             }
             regionVisibleProofIds = regionVisibleProofIds.intersect(candidates.keys)
-            val retained = candidates.entries.filter { it.key in regionVisibleProofIds }.map { limited[it.value] }
-            renderRegionCards(retained, candidates.size > retained.size || regionPendingGeocodes > 0)
+            fun visibleEntries(verified: Set<String>) = candidates.entries.asSequence()
+                .filter { it.key in verified }.take(maxVisibleRoutes).toList()
+            val retained = visibleEntries(regionVisibleProofIds).map { limited[it.value] }
+            renderRegionCards(retained, candidates.keys.any { it !in regionVisibleProofIds } || regionPendingGeocodes > 0)
             val token = java.util.UUID.randomUUID().toString()
             regionProof = token to proof@{ raw ->
                 if (regionCommitted != region || routeRenderGeneration != generation) return@proof
@@ -2008,9 +2011,11 @@ class MainActivity : ThemedActivity() {
                     nextMapRetryAt = minOf(nextMapRetryAt, android.os.SystemClock.elapsedRealtime() + 20_000L)
                 }
                 regionHasPendingGeometry = json.optBoolean("pending")
-                renderRegionCards(candidates.entries.filter { it.key in ids }.map { limited[it.value] },
+                val visible = visibleEntries(ids)
+                renderRegionCards(visible.map { limited[it.value] },
                     regionHasPendingGeometry || regionPendingGeocodes > 0)
-                webView.evaluateJavascript("window.commitRegionGeometry(${JSONObject.quote(token)}, ${JSONArray(ids.toList())})", null)
+                val visibleIds = JSONArray(visible.map { it.key })
+                webView.evaluateJavascript("window.commitRegionGeometry(${JSONObject.quote(token)}, $visibleIds)", null)
             }
             val center = JSONArray().put(region.center.latitude).put(region.center.longitude)
             val radiusMeters = region.radiusKm.coerceAtMost(21_000.0) * 1000
@@ -2038,14 +2043,17 @@ class MainActivity : ThemedActivity() {
                         nextMapRetryAt = minOf(nextMapRetryAt, android.os.SystemClock.elapsedRealtime() + 20_000L)
                     } else {
                         points[index] = point
-                        if (region != null) emitRegionEvidence(limited)
+                        if (region != null) emitRegionEvidence(limited.take(maxVisibleRoutes))
                     }
                     if (point != null || region != null) showMap()
                 }
             }
         }
-        // Queue each ride's pickup and dropoff independently; a slow lookup cannot delay other pins.
+        // Approximate endpoints can never pass Region verification. Avoid geocoding either
+        // endpoint of these offers while Region is active.
         inputs.forEachIndexed { index, item ->
+            if (region != null && (item.pickup.isBlank() || item.dropoff.isBlank() ||
+                    RideAddressParser.isApproximate(item.pickup) || RideAddressParser.isApproximate(item.dropoff))) return@forEachIndexed
             queue(index, item.pickup, pickups)
             queue(index, item.dropoff, dropoffs)
         }
