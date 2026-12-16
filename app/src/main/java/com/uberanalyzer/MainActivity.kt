@@ -1881,11 +1881,12 @@ class MainActivity : ThemedActivity() {
 
     private fun displayRoutesOnMap(routes: List<RouteData>, allowCached: Boolean = true) {
         if (routes.isNotEmpty() || !allowCached) latestCapturedRoutes = routes.toList()
-        val maxVisibleRoutes = settingsManager.getMaxRoutes()
+        val configuredMaximum = settingsManager.getMaxRoutes()
+        val directionEnabled = settingsManager.getDestinationDirectionFilterEnabled()
+        val maxVisibleRoutes = if (directionEnabled) minOf(configuredMaximum, 3) else configuredMaximum
         val sourceRoutes = if (routes.isNotEmpty() || !allowCached) routes else latestCapturedRoutes
         val region = regionCommitted
         val limited = if (region == null) sourceRoutes.take(maxVisibleRoutes) else sourceRoutes
-        val directionEnabled = settingsManager.getDestinationDirectionFilterEnabled()
         val selectedAddress = settingsManager.getSelectedDestinationFilterAddress()
         val regionFresh = regionCommitted == null || (regionLastOfferAt > 0L &&
             android.os.SystemClock.elapsedRealtime() - regionLastOfferAt < 8_000L)
