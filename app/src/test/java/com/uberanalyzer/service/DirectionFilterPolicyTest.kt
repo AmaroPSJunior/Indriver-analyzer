@@ -30,11 +30,17 @@ class DirectionFilterPolicyTest {
 
     @Test fun classifiesRoadDetourUsingDirectAndViaDurationAndKeepsFallbackExplicit() {
         fun compare(viaSeconds: Double) = DirectionFilterPolicy.assess(
-            current, target, pickup, closer, now, DirectionRoadTimes(600.0, viaSeconds)
+            current, target, pickup, closer, now, DirectionRoadTimes(600.0, viaSeconds, 560.0, 300.0)
         )
         assertEquals(DirectionVerdict.TOWARD, compare(690.0).verdict)
         assertEquals(DirectionVerdict.ALTERNATIVE, compare(840.0).verdict)
         assertEquals(DirectionVerdict.AWAY, compare(1_100.0).verdict)
+        assertEquals(DirectionVerdict.AWAY, DirectionFilterPolicy.assess(
+            current, target, pickup, closer, now, DirectionRoadTimes(600.0, 690.0, 260.0, 340.0)
+        ).verdict)
+        assertEquals(DirectionVerdict.ALTERNATIVE, DirectionFilterPolicy.assess(
+            current, target, pickup, closer, now, DirectionRoadTimes(600.0, 690.0, null, 340.0)
+        ).verdict)
         assertEquals(null, compare(Double.NaN).road)
         assertEquals(null, DirectionFilterPolicy.assess(current, target, pickup, closer, now, null).road)
     }
