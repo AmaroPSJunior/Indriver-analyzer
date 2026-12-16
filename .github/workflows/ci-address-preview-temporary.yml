@@ -32,3 +32,5 @@ jobs:
         run: keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 1 -dname 'CN=Ephemeral CI'
       - name: Android unit tests and debug build, no artifact publication
         run: gradle testDebugUnitTest assembleDebug --no-daemon
+
+# Validate the reviewed address preview and its no-gesture guarantees.
