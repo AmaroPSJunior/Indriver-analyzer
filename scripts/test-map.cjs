@@ -40,12 +40,15 @@ const mapContainer = {style: {}, addEventListener(type, handler) { inputEvents[t
 const pins = [];
 const proofResults = [];
 const regionPreviews = [];
+const visibleAlternatives = [];
+const selectedAlternatives = [];
 const regionBounds = {type:'region'};
 const fits = [];
 const windowEvents = {};
 let invalidations = 0;
 const addressRequests = new Map();
 const map = {setView() { return this; }, removeLayer(layer) { layers.delete(layer); }, invalidateSize() { invalidations++; }, flyTo() {},
+    getBounds() { return {intersects(bounds) { return bounds.isValid(); }}; },
     distance() { return 0; }, fitBounds(bounds, options) { fits.push({bounds,options}); }, getContainer() { return mapContainer; }, on(type, handler) { mapEvents[type] = handler; }};
 const created = [];
 const overlays = [];
@@ -55,14 +58,17 @@ let delayRoute;
 function overlay(kind, options) {
     const layer = {kind, options, events: {}, addTo() { overlays.push(this); return this; },
         getLatLng() { return {lat:this.coords[0],lng:this.coords[1]}; }, setLatLng(coords) { this.coords = coords; return this; }, bindPopup() { return this; }, bindTooltip(text) { this.tooltip = text; return this; },
-        on(event, fn) { this.events[event] = fn; return this; }, setLatLngs(latlngs) { this.latlngs = latlngs; return this; }, setStyle() {}, bringToFront() {}};
+        on(event, fn) { this.events[event] = fn; return this; }, setLatLngs(latlngs) { this.latlngs = latlngs; return this; },
+        getBounds() { return {isValid: () => !!this.latlngs?.length}; }, setStyle() {}, bringToFront() {}};
     return layer;
 }
 const wheelTimers = [];
 const context = {
-    console, setTimeout(fn, ms) { if (ms === 120) wheelTimers.push(fn); return 0; }, clearTimeout() {}, Promise,
+    console, requestAnimationFrame(fn) { fn(); }, setTimeout(fn, ms) { if (ms === 120) wheelTimers.push(fn); return 0; }, clearTimeout() {}, Promise,
     document: {head: {appendChild() {}}, createElement() { return {}; }, getElementById() { return status; }},
     AndroidBridge: {onMapReady() { ready++; }, openRide(payload) { selections.push(JSON.parse(payload)); },
+        onDirectionAlternativeVisible(key) { visibleAlternatives.push(key); },
+        onDirectionAlternativeSelected(key) { selectedAlternatives.push(key); },
         onRegionGeometryVerdicts(token, ids) { proofResults.push([token, JSON.parse(ids)]); },
         onRegionPreview(...args) { regionPreviews.push(args); },
         proposeDirectionPin(lat, lng) { pins.push([lat, lng]); }},
@@ -334,4 +340,24 @@ async function strictBatchTests() {
     assert.equal(overlays.length,before+6,'native IDs cannot expose a geometry the batch rejected');
     delayRoute=null;
 }
-selectionTests().then(viewportTests).then(regionTests).then(strictGeometryTests).then(strictBatchTests).catch(error => { console.error(error); process.exitCode = 1; });
+async function directionAlternativeTests() {
+    const first = {pickup:'Rua da Amostra 42',dropoff:'Rua de Teste 150',price:25,pLat:-23.61,pLng:-46.66,dLat:-23.67,dLng:-46.54};
+    const alternative = {...first, price:22, directionAlternative:'stable-key', directionExtraMinutes:4};
+    context.updateMultiRouteMap(JSON.stringify([first, alternative]));
+    await new Promise(resolve => setImmediate(resolve));
+    const lines = overlays.filter(entry => entry.kind === 'line');
+    const [primary, last] = lines.slice(-2);
+    assert.equal(primary.options.dashArray, null);
+    assert.equal(last.options.dashArray, '6 8');
+    assert(last.options.opacity < primary.options.opacity);
+    assert.match(last.tooltip, /Alternativa.*\+4 min pela rua/);
+    assert.equal(visibleAlternatives.at(-1), 'stable-key');
+    context.focusRouteByIdx(1);
+    assert.equal(selectedAlternatives.at(-1), 'stable-key');
+    context.updateMultiRouteMap(JSON.stringify([{...alternative, directionEstimated:true, directionExtraMinutes:undefined}]));
+    await new Promise(resolve => setImmediate(resolve));
+    const estimated = overlays.filter(entry => entry.kind === 'line').at(-1);
+    assert.match(estimated.tooltip, /linha reta/);
+    assert.doesNotMatch(estimated.tooltip, /min pela rua/);
+}
+selectionTests().then(viewportTests).then(regionTests).then(strictGeometryTests).then(strictBatchTests).then(directionAlternativeTests).catch(error => { console.error(error); process.exitCode = 1; });

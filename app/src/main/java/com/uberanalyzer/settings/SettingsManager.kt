@@ -87,6 +87,10 @@ class SettingsManager(context: Context) {
 
     fun getDestinationDirectionFilterEnabled(): Boolean = prefs.getBoolean(KEY_DESTINATION_DIRECTION_FILTER_ENABLED, false)
     fun setDestinationDirectionFilterEnabled(value: Boolean) = prefs.edit().putBoolean(KEY_DESTINATION_DIRECTION_FILTER_ENABLED, value).apply()
+    fun getDirectionRoadComparisonEnabled(): Boolean = prefs.getBoolean("direction_compare_road", false)
+    fun setDirectionRoadComparisonEnabled(value: Boolean) = prefs.edit().putBoolean("direction_compare_road", value).apply()
+    fun getDirectionAlternativeSeconds(): Int = prefs.getInt("direction_alternative_seconds", 20).coerceIn(5, 120)
+    fun setDirectionAlternativeSeconds(value: Int) = prefs.edit().putInt("direction_alternative_seconds", value.coerceIn(5, 120)).apply()
     fun getSelectedDestinationFilterAddress(): String = prefs.getString(KEY_SELECTED_DESTINATION_FILTER_ADDRESS, "") ?: ""
     fun setSelectedDestinationFilterAddress(value: String) = prefs.edit().putString(KEY_SELECTED_DESTINATION_FILTER_ADDRESS, value.trim()).apply()
     fun saveDestinationFilterAddress(value: String) = interestPointDatabase.saveDestinationFilterAddress(value)
