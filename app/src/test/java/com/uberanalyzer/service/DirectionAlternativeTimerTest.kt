@@ -18,6 +18,31 @@ class DirectionAlternativeTimerTest {
         assertFalse(timer.expire("offer", 30_000L, 20))
     }
 
+    @Test fun onlySustainedAbsenceLetsSimilarNewOfferStartAgain() {
+        val timer = DirectionAlternativeTimer()
+        timer.resetIfChanged("target")
+        timer.visible("offer", 1_000L)
+        timer.expire("offer", 21_000L, 20)
+        timer.observeOffers(emptySet(), 22_000L)
+        timer.observeOffers(setOf("offer"), 23_000L)
+        assertTrue(timer.isExpired("offer"))
+        timer.observeOffers(emptySet(), 30_000L)
+        timer.observeOffers(emptySet(), 33_000L)
+        assertFalse(timer.isExpired("offer"))
+        assertTrue(timer.visible("offer", 35_000L))
+        assertEquals(55_000L, timer.deadline("offer", 20))
+    }
+
+    @Test fun selectingAlternativePreservesItAcrossRedraw() {
+        val timer = DirectionAlternativeTimer()
+        timer.resetIfChanged("target")
+        timer.visible("offer", 1_000L)
+        assertTrue(timer.keep("offer", 2_000L))
+        assertTrue(timer.visible("offer", 30_000L))
+        assertNull(timer.deadline("offer", 20))
+        assertFalse(timer.expire("offer", 31_000L, 20))
+    }
+
     @Test fun replacementOrInvisibleOfferCannotUseAnotherDeadline() {
         val timer = DirectionAlternativeTimer()
         timer.resetIfChanged("target")
