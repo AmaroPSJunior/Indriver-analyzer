@@ -55,6 +55,7 @@ assert.match(service, /val mapRides = if \(RegionDismissSession\.needsVisualScan
 assert.match(service, /putExtra\("rides_json", InDriverJsonFormatter\.toJsonArray\(mapRides\)\.toString\(\)\)/);
 assert.match(receiver, /displayRoutesOnMap\(routesList, allowCached = verifiedTarget == null\)/);
 assert.doesNotMatch(receiver, /routesList\.take\(/);
+assert.match(render, /val maxVisibleRoutes = if \(directionEnabled\) minOf\(configuredMaximum, 3\) else configuredMaximum/);
 assert.match(render, /val limited = if \(region == null\) sourceRoutes\.take\(maxVisibleRoutes\) else sourceRoutes/);
 assert.match(render, /\.filter \{ it\.key in verified \}\.take\(maxVisibleRoutes\)\.toList\(\)/);
 assert.match(render, /val visible = visibleEntries\(ids\)/);
