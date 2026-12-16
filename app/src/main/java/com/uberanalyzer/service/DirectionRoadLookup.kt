@@ -13,7 +13,8 @@ internal class DirectionRoadLookup {
 
     // Called only from the single Direction executor. One table query covers all visible candidates.
     fun lookup(
-        current: DirectionPoint, target: DirectionPoint, rides: List<Pair<DirectionPoint, DirectionPoint>>
+        current: DirectionPoint, target: DirectionPoint, rides: List<Pair<DirectionPoint, DirectionPoint>>,
+        canSend: () -> Boolean
     ): List<DirectionRoadTimes?> {
         val unknown = List<DirectionRoadTimes?>(rides.size) { null }
         if (rides.isEmpty() || rides.size > 3) return unknown
@@ -23,7 +24,7 @@ internal class DirectionRoadLookup {
         val cell = "${kotlin.math.round(current.latitude * 2_000)}:${kotlin.math.round(current.longitude * 2_000)}:${path.substringAfter(';')}"
         val now = SystemClock.elapsedRealtime()
         cache[cell]?.takeIf { now - it.at in 0..20_000L }?.let { return it.results }
-        if (now - lastRequest < 1_100L) return unknown
+        if (now - lastRequest < 1_100L || !canSend()) return unknown
         lastRequest = now
         var connection: HttpURLConnection? = null
         val result = runCatching {
@@ -55,7 +56,7 @@ internal class DirectionRoadLookup {
                 if (!exact(pickup) || !exact(dropoff)) return@map null
                 val legs = listOf(duration(0, pickup), duration(pickup, dropoff), duration(dropoff, 1))
                 if (legs.any { !it.isFinite() || it < 0 }) return@map null
-                DirectionRoadTimes(direct, legs.sum()).takeIf { it.valid() }
+                DirectionRoadTimes(direct, legs.sum(), duration(pickup, 1).takeIf { it.isFinite() }, legs[2]).takeIf { it.valid() }
             }
         }.getOrDefault(unknown)
         connection?.disconnect()
