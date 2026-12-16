@@ -12,7 +12,7 @@ import android.widget.TextView
 
 enum class SettingsPage(val heading: String) {
     HOME("Ajustes"), GOALS("Metas e alertas"), AUTOMATION("Filtros e automações"),
-    APPEARANCE("Aparência"), LEGENDS("Cores e legendas")
+    DIRECTION("Filtro Endereço"), APPEARANCE("Aparência"), LEGENDS("Cores e legendas")
 }
 
 data class SettingsUiParts(
@@ -21,6 +21,7 @@ data class SettingsUiParts(
     val editGains: View,
     val decisionRules: View,
     val automation: View,
+    val directionFilter: View,
     val layoutChooser: View,
     val categoryColors: View,
     val ratingColors: View,
@@ -106,7 +107,7 @@ class SettingsScreen internal constructor(
         content.removeAllViews()
         footer.removeAllViews()
         if (screen == SettingsPage.HOME) showOverview() else showDetail(page)
-        val showSave = screen == SettingsPage.GOALS || screen == SettingsPage.AUTOMATION || screen == SettingsPage.LEGENDS ||
+        val showSave = screen == SettingsPage.GOALS || screen == SettingsPage.AUTOMATION || screen == SettingsPage.DIRECTION || screen == SettingsPage.LEGENDS ||
             (screen == SettingsPage.HOME && parts.dirty())
         footer.visibility = if (showSave && style == SettingsStyle.COCKPIT) View.VISIBLE else View.GONE
         if (showSave) {
@@ -130,6 +131,7 @@ class SettingsScreen internal constructor(
         parts.editGains.setOnClickListener { navigate(SettingsPage.GOALS) }
         content.addView(hero)
         navigationRow("◎", "Filtros e automações", "Ocultação, confirmação e proteção") { navigate(SettingsPage.AUTOMATION) }
+        navigationRow("⌖", "Filtro Endereço", "Tempo da alternativa no caminho") { navigate(SettingsPage.DIRECTION) }
         navigationRow("◈", "Aparência", parts.layoutLabel) { navigate(SettingsPage.APPEARANCE) }
         navigationRow("◉", "Cores e legendas", "Serviços e avaliações") { navigate(SettingsPage.LEGENDS) }
         navigationRow("↓", "Atualizações", "Verificar nova versão", parts.updater)
@@ -139,6 +141,7 @@ class SettingsScreen internal constructor(
         val description = when (page) {
             SettingsPage.GOALS -> "Defina suas metas e o aviso de alto valor"
             SettingsPage.AUTOMATION -> "Veja o que o Analyzer pode fazer sozinho"
+            SettingsPage.DIRECTION -> "Controle quando a alternativa some do Analyzer"
             SettingsPage.APPEARANCE -> "Compare as interfaces do Analyzer"
             SettingsPage.LEGENDS -> "Personalize as cores de serviços e avaliações"
             SettingsPage.HOME -> ""
@@ -150,6 +153,7 @@ class SettingsScreen internal constructor(
         when (page) {
             SettingsPage.GOALS -> addTo(section, parts.decisionRules)
             SettingsPage.AUTOMATION -> addTo(content, parts.automation)
+            SettingsPage.DIRECTION -> addTo(section, parts.directionFilter)
             SettingsPage.APPEARANCE -> addTo(section, parts.layoutChooser)
             SettingsPage.LEGENDS -> {
                 section.addView(label(context, p, "Categorias de serviço", 16f, true))
