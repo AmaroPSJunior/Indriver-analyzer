@@ -36,7 +36,7 @@ const render = main.slice(main.indexOf('    private fun displayRoutesOnMap('), m
 assert.match(main, /getInt\("dismiss_confirm_revision", 0\) == 1/);
 assert.match(main, /putInt\("dismiss_confirm_revision", 1\)/);
 assert.match(main, /putBoolean\("enabled", false\)\.remove\("dismiss_confirm_revision"\)/);
-assert.ok(render.indexOf('emitRegionEvidence(limited)') < render.indexOf('val payload = JSONArray()'));
+assert.ok(render.indexOf('emitRegionEvidence(limited.take(maxVisibleRoutes))') < render.indexOf('val payload = JSONArray()'));
 assert.match(render, /RegionMatch\.INSIDE/);
 assert.match(main, /regionCommitted == null && currentActiveRoutes\.isEmpty\(\)/);
 assert.match(main, /Diagnóstico bruto indisponível com o filtro Região ligado/);
@@ -49,3 +49,16 @@ assert.match(main, /setVisualWatch\(regionGestureOwner, regionCommitted != null 
 assert.match(service, /RegionDismissSession\.needsVisualScan \|\| RegionDismissSession\.active != null/);
 assert.match(regionSession, /val needsVisualScan: Boolean get\(\) = visualOwner != null/);
 assert.match(service, /scanHandler\.postDelayed\(this, 1800L\)/);
+
+const receiver = main.slice(main.indexOf('    private val routeReceiver'), main.indexOf('    @SuppressLint("SetJavaScriptEnabled")'));
+assert.match(service, /val mapRides = if \(RegionDismissSession\.needsVisualScan\) detectedRides else capturedRides/);
+assert.match(service, /putExtra\("rides_json", InDriverJsonFormatter\.toJsonArray\(mapRides\)\.toString\(\)\)/);
+assert.match(receiver, /displayRoutesOnMap\(routesList, allowCached = verifiedTarget == null\)/);
+assert.doesNotMatch(receiver, /routesList\.take\(/);
+assert.match(render, /val limited = if \(region == null\) sourceRoutes\.take\(maxVisibleRoutes\) else sourceRoutes/);
+assert.match(render, /\.filter \{ it\.key in verified \}\.take\(maxVisibleRoutes\)\.toList\(\)/);
+assert.match(render, /val visible = visibleEntries\(ids\)/);
+assert.match(render, /renderRegionCards\(visible\.map \{ limited\[it\.value\] \}/);
+assert.match(render, /val visibleIds = JSONArray\(visible\.map \{ it\.key \}\)/);
+assert.match(render, /commitRegionGeometry.*\$visibleIds/);
+console.log('Region projection wiring passed: uncapped input, verified routes capped for cards and map.');
