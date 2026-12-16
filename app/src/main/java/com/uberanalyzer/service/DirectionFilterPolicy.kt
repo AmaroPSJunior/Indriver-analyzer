@@ -11,8 +11,17 @@ internal data class DirectionFix(val point: DirectionPoint, val accuracyMeters: 
 
 internal enum class DirectionVerdict { TOWARD, ALTERNATIVE, AWAY, UNKNOWN }
 
-internal data class DirectionRoadTimes(val directSeconds: Double, val viaSeconds: Double) {
+internal data class DirectionRoadTimes(
+    val directSeconds: Double, val viaSeconds: Double,
+    val pickupToTargetSeconds: Double?, val dropoffToTargetSeconds: Double?
+) {
     fun valid() = directSeconds.isFinite() && directSeconds > 0 && viaSeconds.isFinite() && viaSeconds > 0
+    fun extraSeconds() = (viaSeconds - directSeconds).coerceAtLeast(0.0)
+    fun tripProgressSeconds(): Double? {
+        val pickup = pickupToTargetSeconds ?: return null
+        val dropoff = dropoffToTargetSeconds ?: return null
+        return (pickup - dropoff).takeIf { pickup.isFinite() && pickup >= 0 && dropoff.isFinite() && dropoff >= 0 }
+    }
 }
 
 internal data class DirectionAssessment(
@@ -56,7 +65,9 @@ internal object DirectionFilterPolicy {
         if (pickupDistance > (base * 0.55).coerceIn(1_400.0, 4_000.0) ||
             pickupProgress < -(base * 0.30).coerceIn(500.0, 2_000.0)) return DirectionAssessment(DirectionVerdict.AWAY)
         val road = roadTimes?.takeIf { it.valid() }
-        val extra = road?.run { (viaSeconds - directSeconds).coerceAtLeast(0.0) }
+        val extra = road?.extraSeconds()
+        val tripRoadProgress = road?.tripProgressSeconds()
+        if (tripRoadProgress != null && tripRoadProgress < -60.0) return DirectionAssessment(DirectionVerdict.AWAY)
         if (road != null && extra != null && extra > min(720.0, max(360.0, road.directSeconds * 0.55))) {
             return DirectionAssessment(DirectionVerdict.AWAY)
         }
@@ -64,7 +75,8 @@ internal object DirectionFilterPolicy {
         val strong = gain >= max(250.0, base * 0.10) &&
             pickupDistance <= (base * 0.24).coerceIn(750.0, 2_200.0) &&
             pickupProgress >= -(base * 0.16).coerceIn(350.0, 900.0) &&
-            (if (road != null && extra != null) extra <= min(300.0, max(120.0, road.directSeconds * 0.22))
+            (if (road != null && extra != null) tripRoadProgress != null && tripRoadProgress >= -30.0 &&
+                extra <= min(300.0, max(120.0, road.directSeconds * 0.22))
             else geographicExtra <= max(400.0, base * 0.20))
         return if (strong) DirectionAssessment(DirectionVerdict.TOWARD, gain, road)
         else DirectionAssessment(DirectionVerdict.ALTERNATIVE, gain, road,
