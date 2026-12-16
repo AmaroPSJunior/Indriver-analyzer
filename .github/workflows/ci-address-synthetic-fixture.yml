@@ -1,0 +1,32 @@
+name: Validate isolated address fixture
+on:
+  push:
+    branches: [qa/address-synthetic-fixture]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: temurin
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.5'
+      - name: Build only the standalone debug fixture
+        run: gradle -p tools/address-fixture assembleDebug --no-daemon
+      - name: Verify isolated package and absence of permissions
+        run: |
+          set -eu
+          TOOL=$(find "$ANDROID_HOME/build-tools" -name aapt -type f | sort -V | tail -n 1)
+          APK=$(find tools/address-fixture/build/outputs/apk/debug -name '*.apk' -type f)
+          "$TOOL" dump badging "$APK" > /tmp/fixture-badging
+          grep "^package: name='com.uberanalyzer.addressfixture'" /tmp/fixture-badging
+          grep '^application-debuggable' /tmp/fixture-badging
+          if grep '^uses-permission' /tmp/fixture-badging; then exit 1; fi
+          JAVA=tools/address-fixture/src/debug/java/com/uberanalyzer/addressfixture/FixtureActivity.java
+          if grep -E 'performAction|dispatchGesture|dispatchTouchEvent|AccessibilityService|java\.net|android\.util\.Log' "$JAVA"; then exit 1; fi
