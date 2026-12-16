@@ -9,7 +9,16 @@ internal data class DirectionPoint(val latitude: Double, val longitude: Double) 
 
 internal data class DirectionFix(val point: DirectionPoint, val accuracyMeters: Double, val capturedMs: Long)
 
-internal enum class DirectionVerdict { TOWARD, AWAY, UNKNOWN }
+internal enum class DirectionVerdict { TOWARD, ALTERNATIVE, AWAY, UNKNOWN }
+
+internal data class DirectionRoadTimes(val directSeconds: Double, val viaSeconds: Double) {
+    fun valid() = directSeconds.isFinite() && directSeconds > 0 && viaSeconds.isFinite() && viaSeconds > 0
+}
+
+internal data class DirectionAssessment(
+    val verdict: DirectionVerdict, val gainMeters: Double = 0.0, val road: DirectionRoadTimes? = null,
+    val alternativeRank: Double = Double.POSITIVE_INFINITY
+)
 
 internal object DirectionFilterPolicy {
     private const val MAX_FIX_AGE_MS = 20_000L
@@ -25,20 +34,44 @@ internal object DirectionFilterPolicy {
     fun evaluate(
         current: DirectionFix?, target: DirectionPoint?, pickup: DirectionPoint?,
         dropoff: DirectionPoint?, nowMs: Long
-    ): DirectionVerdict {
+    ): DirectionVerdict = assess(current, target, pickup, dropoff, nowMs, null).verdict
+
+    fun assess(
+        current: DirectionFix?, target: DirectionPoint?, pickup: DirectionPoint?,
+        dropoff: DirectionPoint?, nowMs: Long, roadTimes: DirectionRoadTimes?
+    ): DirectionAssessment {
         if (current == null || !usable(current, nowMs) || target?.isValid() != true ||
-            pickup?.isValid() != true || dropoff?.isValid() != true) return DirectionVerdict.UNKNOWN
-        val gain = distanceMeters(current.point, target) - distanceMeters(dropoff, target)
+            pickup?.isValid() != true || dropoff?.isValid() != true) return DirectionAssessment(DirectionVerdict.UNKNOWN)
+        val base = distanceMeters(current.point, target)
+        val remaining = distanceMeters(dropoff, target)
+        val gain = base - remaining
+        val pickupProgress = base - distanceMeters(pickup, target)
+        val tripProgress = gain - pickupProgress
+        val pickupDistance = distanceMeters(current.point, pickup)
         val margin = max(MIN_MARGIN_M, current.accuracyMeters)
-        return when {
-            gain > margin -> DirectionVerdict.TOWARD
-            gain < -margin -> DirectionVerdict.AWAY
-            else -> DirectionVerdict.UNKNOWN
+        if (gain < -margin || tripProgress < -margin) return DirectionAssessment(DirectionVerdict.AWAY)
+        if (gain <= margin || tripProgress <= margin) return DirectionAssessment(DirectionVerdict.UNKNOWN)
+        // Geographic lower bounds only, not a predicted ETA. Guard outward pickup independently
+        // from net progress so a far-away pickup cannot become strong just because dropoff is close.
+        if (pickupDistance > (base * 0.55).coerceIn(1_400.0, 4_000.0) ||
+            pickupProgress < -(base * 0.30).coerceIn(500.0, 2_000.0)) return DirectionAssessment(DirectionVerdict.AWAY)
+        val road = roadTimes?.takeIf { it.valid() }
+        val extra = road?.run { (viaSeconds - directSeconds).coerceAtLeast(0.0) }
+        if (road != null && extra != null && extra > min(720.0, max(360.0, road.directSeconds * 0.55))) {
+            return DirectionAssessment(DirectionVerdict.AWAY)
         }
+        val geographicExtra = (pickupDistance + distanceMeters(pickup, dropoff) + remaining - base).coerceAtLeast(0.0)
+        val strong = gain >= max(250.0, base * 0.10) &&
+            pickupDistance <= (base * 0.24).coerceIn(750.0, 2_200.0) &&
+            pickupProgress >= -(base * 0.16).coerceIn(350.0, 900.0) &&
+            (if (road != null && extra != null) extra <= min(300.0, max(120.0, road.directSeconds * 0.22))
+            else geographicExtra <= max(400.0, base * 0.20))
+        return if (strong) DirectionAssessment(DirectionVerdict.TOWARD, gain, road)
+        else DirectionAssessment(DirectionVerdict.ALTERNATIVE, gain, road,
+            extra ?: 1_000.0 + geographicExtra / 5.0)
     }
 
-    fun canDismiss(verdict: DirectionVerdict, protected: Boolean) =
-        verdict == DirectionVerdict.AWAY && !protected
+    fun closeEnoughForRoadProof(a: DirectionPoint, b: DirectionPoint) = distanceMeters(a, b) <= 75.0
 
     private fun distanceMeters(a: DirectionPoint, b: DirectionPoint): Double {
         val start = Math.toRadians(a.latitude)
