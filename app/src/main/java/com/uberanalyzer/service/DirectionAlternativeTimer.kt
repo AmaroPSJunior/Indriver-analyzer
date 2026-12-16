@@ -2,7 +2,7 @@ package com.uberanalyzer.service
 
 /** In-memory only. Local expiration is keyed to a stable offer and selected destination. */
 internal class DirectionAlternativeTimer {
-    private data class Shown(val atMs: Long, var lastObservedMs: Long = atMs, var expired: Boolean = false)
+    private data class Shown(val atMs: Long, var lastObservedMs: Long = atMs, var expired: Boolean = false, var kept: Boolean = false, var missingSinceMs: Long? = null)
     private var scope: String? = null
     private var active: String? = null
     private val shown = mutableMapOf<String, Shown>()
@@ -12,6 +12,20 @@ internal class DirectionAlternativeTimer {
         scope = destination
         active = null
         shown.clear()
+    }
+
+    fun observeOffers(keys: Set<String>, nowMs: Long) {
+        shown.entries.removeAll { (identity, state) ->
+            if (identity in keys) {
+                state.lastObservedMs = nowMs
+                state.missingSinceMs = null
+                false
+            } else {
+                val missingSince = state.missingSinceMs
+                if (missingSince == null) state.missingSinceMs = nowMs
+                missingSince != null && nowMs - missingSince >= 3_000L
+            }
+        }
     }
 
     fun visible(key: String?, nowMs: Long): Boolean {
@@ -31,8 +45,14 @@ internal class DirectionAlternativeTimer {
         return true
     }
 
+    fun keep(key: String, nowMs: Long): Boolean {
+        if (!visible(key, nowMs)) return false
+        shown.getValue(key).kept = true
+        return true
+    }
+
     fun deadline(key: String, seconds: Int): Long? =
-        shown[key]?.takeUnless { it.expired }?.atMs?.plus(seconds.coerceIn(5, 120) * 1_000L)
+        shown[key]?.takeUnless { it.expired || it.kept }?.atMs?.plus(seconds.coerceIn(5, 120) * 1_000L)
 
     fun expire(key: String, nowMs: Long, seconds: Int): Boolean {
         val state = shown[key] ?: return false
