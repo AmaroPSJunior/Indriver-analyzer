@@ -1,14 +1,13 @@
 package com.uberanalyzer.service
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DirectionFilterPolicyTest {
     private val target = DirectionPoint(-23.53, -46.53)
     private val current = DirectionFix(DirectionPoint(-23.53, -46.63), 20.0, 10_000L)
-    private val pickup = DirectionPoint(-23.53, -46.65)
+    private val pickup = DirectionPoint(-23.53, -46.629)
     private val closer = DirectionPoint(-23.53, -46.58)
     private val farther = DirectionPoint(-23.53, -46.64)
     private val now = 11_000L
@@ -18,17 +17,32 @@ class DirectionFilterPolicyTest {
         assertEquals(DirectionVerdict.TOWARD, DirectionFilterPolicy.evaluate(current, target, pickup, target, now))
     }
 
-    @Test fun usesCurrentPositionRatherThanPickupToDetectWrongDirection() {
-        val result = DirectionFilterPolicy.evaluate(current, target, pickup, farther, now)
+    @Test fun rejectsDropoffFartherFromTargetThanPickupEvenIfItImprovesOnCurrent() {
+        val result = DirectionFilterPolicy.evaluate(current, target, DirectionPoint(-23.53, -46.57), closer, now)
         assertEquals(DirectionVerdict.AWAY, result)
-        assertTrue(DirectionFilterPolicy.canDismiss(result, protected = false))
-        assertFalse(DirectionFilterPolicy.canDismiss(result, protected = true))
+    }
+
+    @Test fun rejectsLargePickupDetourEvenIfDropoffIsAtTarget() {
+        assertEquals(DirectionVerdict.AWAY, DirectionFilterPolicy.evaluate(
+            current, target, DirectionPoint(-23.53, -46.69), target, now
+        ))
+    }
+
+    @Test fun classifiesRoadDetourUsingDirectAndViaDurationAndKeepsFallbackExplicit() {
+        fun compare(viaSeconds: Double) = DirectionFilterPolicy.assess(
+            current, target, pickup, closer, now, DirectionRoadTimes(600.0, viaSeconds)
+        )
+        assertEquals(DirectionVerdict.TOWARD, compare(690.0).verdict)
+        assertEquals(DirectionVerdict.ALTERNATIVE, compare(840.0).verdict)
+        assertEquals(DirectionVerdict.AWAY, compare(1_100.0).verdict)
+        assertEquals(null, compare(Double.NaN).road)
+        assertEquals(null, DirectionFilterPolicy.assess(current, target, pickup, closer, now, null).road)
     }
 
     @Test fun uncertaintyAndMissingOrStaleCoordinatesNeverDismiss() {
         val cases = listOf(
-            DirectionFilterPolicy.evaluate(current, target, pickup, current.point, now),
-            DirectionFilterPolicy.evaluate(current, target, pickup, DirectionPoint(-23.53, -46.63005), now),
+            DirectionFilterPolicy.evaluate(current, target, current.point, current.point, now),
+            DirectionFilterPolicy.evaluate(current, target, current.point, DirectionPoint(-23.53, -46.63005), now),
             DirectionFilterPolicy.evaluate(current, target, pickup, null, now),
             DirectionFilterPolicy.evaluate(current, target, null, farther, now),
             DirectionFilterPolicy.evaluate(null, target, pickup, farther, now),
@@ -38,7 +52,6 @@ class DirectionFilterPolicyTest {
             DirectionFilterPolicy.evaluate(current, target, pickup, DirectionPoint(Double.NaN, 0.0), now)
         )
         assertTrue(cases.all { it == DirectionVerdict.UNKNOWN })
-        assertTrue(cases.none { DirectionFilterPolicy.canDismiss(it, protected = false) })
     }
 
     @Test fun pinKeepsCoordinatesAndRejectsInvalidValues() {
