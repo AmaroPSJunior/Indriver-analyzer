@@ -283,7 +283,7 @@ class MainActivity : ThemedActivity() {
 
             regionGestureCaptureAt = intent?.getLongExtra("region_capture_at", 0L) ?: 0L
             regionLastOfferAt = if (routesList.isEmpty()) 0L else android.os.SystemClock.elapsedRealtime()
-            displayRoutesOnMap(routesList, allowCached = verifiedTarget == null)
+            displayRoutesOnMap(routesList, allowCached = verifiedTarget == null, allowRegionGestureEvidence = true)
         }
     }
 
@@ -1956,7 +1956,7 @@ class MainActivity : ThemedActivity() {
     }
 
     private fun displayRoutesOnMap(
-        routes: List<RouteData>, allowCached: Boolean = true, allowRegionGestureEvidence: Boolean = true
+        routes: List<RouteData>, allowCached: Boolean = true, allowRegionGestureEvidence: Boolean = false
     ) {
         if (routes.isNotEmpty() || !allowCached) latestCapturedRoutes = routes.toList()
         val configuredMaximum = settingsManager.getMaxRoutes()
