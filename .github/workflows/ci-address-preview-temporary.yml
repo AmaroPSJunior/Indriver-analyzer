@@ -1,0 +1,30 @@
+name: Validate Address Preview (temporary)
+on:
+  push:
+    branches: [feat/endereco-no-caminho]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: temurin
+          cache: gradle
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.5'
+      - name: Exercise map and safety wiring regressions
+        run: |
+          node scripts/test-map.cjs
+          node scripts/test-region-dismiss.cjs
+          node scripts/test-startup-split.cjs
+          node scripts/test-settings-redesign.cjs
+      - name: Ephemeral test-only key
+        run: keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 1 -dname 'CN=Ephemeral CI'
+      - name: Android unit tests and debug build, no artifact publication
+        run: gradle testDebugUnitTest assembleDebug --no-daemon
