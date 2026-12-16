@@ -2,6 +2,10 @@ name: Validate Address Preview (temporary)
 on:
   push:
     branches: [feat/endereco-no-caminho]
+    paths: ['.github/workflows/ci-address-preview-temporary.yml']
+concurrency:
+  group: address-preview-temporary
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
