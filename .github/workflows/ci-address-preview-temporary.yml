@@ -36,3 +36,5 @@ jobs:
 # Validate the reviewed address preview and its no-gesture guarantees.
 
 # Verify final rendered card and map visibility cases.
+
+# Verify ability to redraw without carrying Region gesture consent.
