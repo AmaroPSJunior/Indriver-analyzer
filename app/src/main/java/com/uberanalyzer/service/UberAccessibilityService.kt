@@ -331,6 +331,7 @@ class UberAccessibilityService : AccessibilityService() {
         directionTarget: DirectionPoint? = null,
         directionAlternativeId: String? = null,
         directionEstimatedIds: Set<String> = emptySet(),
+        directionExtraMinutes: Map<String, Int> = emptyMap(),
         directionPoints: Map<String, Pair<DirectionPoint, DirectionPoint>> = emptyMap()
     ): Boolean {
         if (destinationFilterCheckPending && !directionFilterAlreadyChecked) return true
@@ -353,6 +354,7 @@ class UberAccessibilityService : AccessibilityService() {
                     putExtra("rides_json", "[]")
                     putExtra("direction_filter_verified", true)
                     putExtra("direction_filter_address", selected)
+                    putStringArrayListExtra("direction_seen_offer_keys", arrayListOf())
                 })
             }
             return false
@@ -368,13 +370,19 @@ class UberAccessibilityService : AccessibilityService() {
                 destinationFilterCheckPending = true
                 val snapshot = rides
                 val targetAddress = settings.getSelectedDestinationFilterAddress()
-                val routingFix = if (settings.getDirectionRoadComparisonEnabled())
-                    DirectionLocation.current(this, android.os.SystemClock.elapsedRealtime()) else null
+                val reviewedAt = capturedAt
+                val reviewedRevision = regionScreenRevision
+                val reviewedSplitWindow = findRegionWindow()
                 destinationFilterExecutor.execute {
                     val check = runCatching { resolveDirectionCandidates(snapshot, targetAddress) }
                         .getOrElse { DestinationDirectionCheck(null, emptyList()) }
-                    val routed = if (routingFix != null && check.target != null &&
-                        com.uberanalyzer.settings.SettingsManager(this).getDirectionRoadComparisonEnabled()) {
+                    fun roadOptIn() = com.uberanalyzer.settings.SettingsManager(this).let {
+                        it.getDirectionRoadComparisonEnabled() && it.getDestinationDirectionFilterEnabled() &&
+                            it.getSelectedDestinationFilterAddress() == targetAddress
+                    }
+                    val routingFix = if (roadOptIn())
+                        DirectionLocation.currentPreciseGps(this, android.os.SystemClock.elapsedRealtime()) else null
+                    val routed = if (routingFix != null && check.target != null) {
                         val nowMs = android.os.SystemClock.elapsedRealtime()
                         val exact = check.candidates.filter {
                             val verdict = DirectionFilterPolicy.evaluate(routingFix, check.target, it.pickup, it.dropoff, nowMs)
@@ -385,7 +393,10 @@ class UberAccessibilityService : AccessibilityService() {
                             val to = entry.dropoff ?: return@mapNotNull null
                             entry.ride.id to (from to to)
                         }
-                        points.map { it.first }.zip(directionRoadLookup.lookup(routingFix.point, check.target, points.map { it.second })).toMap()
+                        val times = directionRoadLookup.lookup(routingFix.point, check.target, points.map { it.second }) {
+                            roadOptIn() && DirectionLocation.currentPreciseGps(this, android.os.SystemClock.elapsedRealtime())?.point == routingFix.point
+                        }
+                        points.map { it.first }.zip(times).toMap()
                     } else emptyMap()
                     scanHandler.post {
                         destinationFilterCheckPending = false
@@ -406,9 +417,31 @@ class UberAccessibilityService : AccessibilityService() {
                         }
 
                         val nowMs = android.os.SystemClock.elapsedRealtime()
+                        if (reviewedAt <= 0 || capturedAt != reviewedAt || nowMs - reviewedAt !in 0..8_000L ||
+                            capturedWindow == null || capturedWindow != findRideWindowBounds(inDriveOnly = true, exactInDrive = true) ||
+                            reviewedSplitWindow != findRegionWindow()) {
+                            requestImmediateInDriverScan()
+                            return@post
+                        }
+                        // Content changes can just be a countdown, but never stage a stale OCR offer.
+                        val currentRevision = regionScreenRevision
+                        if (currentRevision != reviewedRevision) {
+                            val live = readPositionedAccessibilityRides(capturedWindow)
+                            val liveIdentities = live.map { RideSelection.Identity(it.pickupAddress, it.dropoffAddress, it.price) }
+                            val matches = check.candidates.isNotEmpty() && check.candidates.all { entry ->
+                                RideSelection.findUnique(RideSelection.Identity(entry.ride.pickupAddress,
+                                    entry.ride.dropoffAddress, entry.ride.price), liveIdentities) != null
+                            }
+                            if (!matches || currentRevision != regionScreenRevision) {
+                                requestImmediateInDriverScan()
+                                return@post
+                            }
+                        }
                         val location = DirectionLocation.current(this, nowMs)
+                        val precise = DirectionLocation.currentPreciseGps(this, nowMs)
                         val roadStillCurrent = currentSettings.getDirectionRoadComparisonEnabled() &&
-                            routingFix != null && location != null &&
+                            routingFix != null && precise != null && location != null &&
+                            DirectionFilterPolicy.closeEnoughForRoadProof(routingFix.point, precise.point) &&
                             DirectionFilterPolicy.closeEnoughForRoadProof(routingFix.point, location.point)
                         val assessments = check.candidates.associate { entry ->
                             entry.ride.id to DirectionFilterPolicy.assess(
@@ -432,6 +465,9 @@ class UberAccessibilityService : AccessibilityService() {
                             directionFilterVerified = true, directionEligibleIds = visibleIds,
                             directionTargetKey = targetAddress, directionTarget = check.target,
                             directionAlternativeId = alternativeId, directionEstimatedIds = estimatedIds,
+                            directionExtraMinutes = assessments.mapNotNull { (identity, assessment) ->
+                                assessment.road?.extraSeconds()?.let { identity to kotlin.math.ceil(it / 60.0).toInt() }
+                            }.toMap(),
                             directionPoints = check.candidates.mapNotNull { candidate ->
                                 val pickup = candidate.pickup ?: return@mapNotNull null
                                 val dropoff = candidate.dropoff ?: return@mapNotNull null
@@ -463,6 +499,7 @@ class UberAccessibilityService : AccessibilityService() {
                 putExtra("direction_filter_verified", directionFilterVerified)
                 if (directionFilterVerified) {
                     putExtra("direction_filter_address", directionTargetKey)
+                    putStringArrayListExtra("direction_seen_offer_keys", directionOfferKeys(rides))
                     directionTarget?.let {
                         putExtra("direction_target_latitude", it.latitude)
                         putExtra("direction_target_longitude", it.longitude)
@@ -537,6 +574,7 @@ class UberAccessibilityService : AccessibilityService() {
                         if (directionFilterEnabled) {
                             put("direction_alternative", ride === alternative)
                             put("direction_estimated", ride.id in directionEstimatedIds)
+                            directionExtraMinutes[ride.id]?.let { put("direction_extra_minutes", it) }
                             directionPoints[ride.id]?.let { (pickup, dropoff) ->
                                 put("direction_pickup_lat", pickup.latitude); put("direction_pickup_lng", pickup.longitude)
                                 put("direction_dropoff_lat", dropoff.latitude); put("direction_dropoff_lng", dropoff.longitude)
@@ -549,6 +587,7 @@ class UberAccessibilityService : AccessibilityService() {
                 putExtra("direction_filter_verified", directionFilterEnabled && directionFilterVerified)
                 if (directionFilterEnabled && directionFilterVerified) {
                     putExtra("direction_filter_address", directionTargetKey)
+                    putStringArrayListExtra("direction_seen_offer_keys", directionOfferKeys(rides))
                     directionTarget?.let {
                         putExtra("direction_target_latitude", it.latitude)
                         putExtra("direction_target_longitude", it.longitude)
@@ -576,6 +615,14 @@ class UberAccessibilityService : AccessibilityService() {
         }
         return false
     }
+
+    private fun directionOfferKeys(rides: List<InDriverRide>): ArrayList<String> = ArrayList(
+        rides.take(10).mapNotNull { ride ->
+            if (!RideCaptureRecovery.hasBothAddresses(ride) || !ride.price.isFinite() || ride.price <= 0.0) return@mapNotNull null
+            org.json.JSONArray().put(RideSelection.normalize(ride.pickupAddress))
+                .put(RideSelection.normalize(ride.dropoffAddress)).put(ride.price).toString()
+        }.distinct()
+    )
 
     private data class DirectionCandidate(
         val ride: com.uberanalyzer.model.InDriverRide, val pickup: DirectionPoint?, val dropoff: DirectionPoint?
