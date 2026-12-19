@@ -289,7 +289,10 @@ class MainActivity : ThemedActivity() {
         startupSplitPending = false
         // Match the manual action: Android 12L+ can split without overlay or accessibility.
         // The launch method handles the accessibility requirement on older Android versions.
-        if (StartupSplitPolicy.shouldSplit(autoSplitEnabled(), true, isInMultiWindowMode)) {
+        if (!StartupSplitPolicy.shouldRun(autoSplitEnabled(), hasWindowFocus())) return@Runnable
+        if (isInMultiWindowMode) {
+            scheduleSplitOrderCheck(manual = false)
+        } else {
             launchSplitScreenWithInDrive()
         }
     }
@@ -344,6 +347,10 @@ class MainActivity : ThemedActivity() {
             if (force) Toast.makeText(this, "App inDrive não encontrado.", Toast.LENGTH_SHORT).show()
             return
         }
+        if (isInMultiWindowMode && readSplitOrder(inDriveIntent.component?.packageName) != SplitPaneOrder.UNKNOWN) {
+            scheduleSplitOrderCheck(manual = force)
+            return
+        }
         inDriveIntent.addFlags(
             Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT or Intent.FLAG_ACTIVITY_NEW_TASK
         )
@@ -375,10 +382,77 @@ class MainActivity : ThemedActivity() {
     private fun openAdjacentInDrive(intent: Intent, showErrors: Boolean) {
         try {
             startActivity(intent)
+            scheduleSplitOrderCheck(manual = showErrors, inDrivePackage = intent.component?.packageName)
         } catch (_: RuntimeException) {
             if (showErrors) showSplitScreenUnavailable()
         }
     }
+
+    private var splitOrderChecksRemaining = 0
+    private var splitOrderManual = false
+    private var splitOrderPackage: String? = null
+    private val splitOrderCheck = Runnable { checkSplitOrderAfterLaunch() }
+
+    private fun scheduleSplitOrderCheck(manual: Boolean, inDrivePackage: String? = getInDriveLaunchIntent()?.component?.packageName) {
+        clearSplitOrderCheck()
+        splitOrderManual = manual
+        splitOrderPackage = inDrivePackage
+        splitOrderChecksRemaining = 2
+        window.decorView.postDelayed(splitOrderCheck, 750L)
+    }
+
+    private fun clearSplitOrderCheck() {
+        window.decorView.removeCallbacks(splitOrderCheck)
+        splitOrderChecksRemaining = 0
+        splitOrderPackage = null
+    }
+
+    private fun checkSplitOrderAfterLaunch() {
+        if (isFinishing || isDestroyed || splitOrderChecksRemaining <= 0) return
+        splitOrderChecksRemaining--
+        val order = if (isInMultiWindowMode) readSplitOrder(splitOrderPackage) else SplitPaneOrder.UNKNOWN
+        // The first sample can catch animation. Never announce reversal without a final sample.
+        if (order == SplitPaneOrder.CORRECT) {
+            clearSplitOrderCheck()
+            return
+        }
+        if (splitOrderChecksRemaining > 0) {
+            window.decorView.postDelayed(splitOrderCheck, 850L)
+            return
+        }
+        if (isInMultiWindowMode && (order == SplitPaneOrder.REVERSED ||
+                (order == SplitPaneOrder.UNKNOWN && splitOrderManual))) {
+            val samsung = Build.MANUFACTURER.equals("samsung", ignoreCase = true)
+            val instructions = if (samsung) {
+                "Se os lados estiverem invertidos, toque no separador e em Trocar janelas."
+            } else {
+                "Se a ordem ficou invertida, ajuste os lados pelo menu de tela dividida do Android."
+            }
+            Toast.makeText(this, instructions, Toast.LENGTH_LONG).show()
+        } else if (!isInMultiWindowMode && splitOrderManual) {
+            showSplitScreenUnavailable()
+        }
+        clearSplitOrderCheck()
+    }
+
+    private fun readSplitOrder(inDrivePackage: String?): SplitPaneOrder = runCatching {
+        if (inDrivePackage == null) return SplitPaneOrder.UNKNOWN
+        val appPanes = UberAccessibilityService.instance?.windows.orEmpty().mapNotNull { window ->
+            if (window.type != android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION) return@mapNotNull null
+            val root = window.root ?: return@mapNotNull null
+            try {
+                val name = root.packageName?.toString() ?: return@mapNotNull null
+                if (name != packageName && name != inDrivePackage) return@mapNotNull null
+                val bounds = android.graphics.Rect().also(window::getBoundsInScreen)
+                name to SplitPaneBounds(bounds.left, bounds.top, bounds.right, bounds.bottom)
+            } finally {
+                root.recycle()
+            }
+        }
+        val analyzer = appPanes.singleOrNull { it.first == packageName }?.second
+        val inDrive = appPanes.singleOrNull { it.first == inDrivePackage }?.second
+        SplitPaneOrder.classify(analyzer, inDrive)
+    }.getOrDefault(SplitPaneOrder.UNKNOWN)
 
     private fun showSplitScreenUnavailable() {
         Toast.makeText(this, "Não foi possível dividir a tela. Tente pelo menu Recentes do Android.", Toast.LENGTH_LONG).show()
@@ -391,6 +465,7 @@ class MainActivity : ThemedActivity() {
     }
 
     override fun onStop() {
+        clearSplitOrderCheck()
         regionGestureVisible = false
         syncRegionDismissSession()
         super.onStop()
