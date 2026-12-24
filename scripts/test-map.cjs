@@ -53,7 +53,7 @@ const selections = [];
 let failRoute = false;
 let delayRoute;
 function overlay(kind, options) {
-    const layer = {kind, options, events: {}, addTo() { overlays.push(this); return this; },
+    const layer = {kind, options, events: {}, addTo() { overlays.push(this); layers.add(this); return this; },
         getLatLng() { return {lat:this.coords[0],lng:this.coords[1]}; }, setLatLng(coords) { this.coords = coords; return this; }, bindPopup() { return this; }, bindTooltip(text) { this.tooltip = text; return this; },
         on(event, fn) { this.events[event] = fn; return this; }, setLatLngs(latlngs) { this.latlngs = latlngs; return this; }, setStyle() {}, bringToFront() {}};
     return layer;
@@ -133,9 +133,20 @@ async function selectionTests() {
     const initial = overlays.slice();
     assert.equal(initial.length, 6, 'two markers and a line for each ride');
     const firstMarker = initial[0];
+    assert.equal(typeof context.retainMapRoutes, 'function', 'visible-list changes prune routes before new geocoding');
+    context.retainMapRoutes(JSON.stringify([{pickup:second.pickup, dropoff:second.dropoff, price:second.price}]));
+    assert(initial.every(layer => !layers.has(layer)), 'old overlays are removed synchronously');
+    const retained = overlays.slice(-3);
+    assert(retained.every(layer => layers.has(layer)));
+    assert.match(retained[0].tooltip, /Rua Segunda/);
+    firstMarker.events.click();
+    assert.equal(selections.length, 0, 'removed offers cannot be selected during new analysis');
+    context.updateMultiRouteMap(JSON.stringify([first, second]));
+    await flush();
+    const refreshed = overlays.slice(-6);
     assert.match(firstMarker.options.icon.html, /25,50/);
     assert.doesNotMatch(firstMarker.options.icon.html, /<img|D'Ávila|base64/);
-    for (const layer of initial) layer.events.click();
+    for (const layer of refreshed) layer.events.click();
     assert.equal(selections.length, 6);
     assert.equal(selections.filter(s => s.pickup === first.pickup && s.price === first.price).length, 3);
     assert.equal(selections.filter(s => s.pickup === second.pickup && s.price === second.price).length, 3);
