@@ -43,4 +43,18 @@ check('phase timing avoids address or passenger details', () => {
   assert.match(service,/AnalyzerTiming/);
   assert.match(main,/AnalyzerTiming/);
 });
+check('rate projection runs before direction geocoder and capture keeps scanning', () => {
+  assert.ok(service.indexOf('val valueEligible =') < service.indexOf('destinationFilterExecutor.execute'));
+  assert.match(service,/if \(valueEligible.isEmpty\(\)\) \{[\s\S]*?sendEmptyProjection\(\)[\s\S]*?return true/);
+  assert.match(service,/sendPendingDirectionProjection\(valueEligible, targetAddress\)/);
+  const scan = service.slice(service.indexOf('fun requestImmediateInDriverScan()'), service.indexOf('override fun onServiceConnected()'));
+  assert.doesNotMatch(scan,/destinationFilterCheckPending/);
+  assert.match(main,/previouslyVerified[\s\S]+?findUnique\(identity, oldKeys\)/);
+});
+check('automatic and manual original row actions fail closed on deduplicated captures', () => {
+  assert.match(service,/ride.regionIdentityUnique && ride.regionCaptureComplete/);
+  assert.match(service,/recentRides.any \{ !isGestureReady\(it\) \}/);
+  assert.match(service,/OfferDismissProgress/);
+  assert.match(service,/offerDismissProgress.awaitingProgress/);
+});
 assert.equal(errors.length,0,errors.join(', '));

@@ -98,6 +98,7 @@ class MainActivity : ThemedActivity() {
     private var regionGestureVisible = false
     private var regionGestureCaptureAt = 0L
     private var latestCaptureAt = 0L
+    private var directionProjectionPending = false
     private var lastRegionProjectionInputs: Pair<List<RouteData>, Int>? = null
     private var regionLastOfferAt = 0L
     private val regionProjectionHandler = android.os.Handler(android.os.Looper.getMainLooper())
@@ -156,7 +157,11 @@ class MainActivity : ThemedActivity() {
             val ridesJsonStr = intent?.getStringExtra("rides_json")
             val confirmedEmpty = intent?.getBooleanExtra("capture_empty_confirmed", false) == true
             val capture = intent?.getLongExtra("capture_at", 0L) ?: 0L
+            val directionPending = intent?.getBooleanExtra("direction_pending", false) == true
+            val pendingTarget = if (directionPending) intent?.getStringExtra("direction_filter_address") else null
             if (capture > 0L && capture < latestCaptureAt) return
+            if (directionPending && (!settingsManager.getDestinationDirectionFilterEnabled() ||
+                    pendingTarget.isNullOrBlank() || pendingTarget != settingsManager.getSelectedDestinationFilterAddress())) return
             val directionFilterVerified = intent?.getBooleanExtra("direction_filter_verified", false) == true
             val verifiedTarget = if (directionFilterVerified) intent?.getStringExtra("direction_filter_address") else null
             if (verifiedTarget != null && (!settingsManager.getDestinationDirectionFilterEnabled() ||
@@ -251,8 +256,26 @@ class MainActivity : ThemedActivity() {
                 }
             }
 
+            if (directionPending) {
+                // Retain only prior confirmed identities present in this fresh capture and order.
+                // New directions are not exposed while their coordinates are being verified.
+                val previouslyVerified = if (latestRoutesDirectionFilterAddress == pendingTarget) latestCapturedRoutes else emptyList()
+                val oldKeys = previouslyVerified.map { RideSelection.Identity(it.pickup, it.dropoff, it.price) }
+                val newKeys = routesList.map { RideSelection.Identity(it.pickup, it.dropoff, it.price) }
+                val retained = routesList.filter { route ->
+                    val identity = RideSelection.Identity(route.pickup, route.dropoff, route.price)
+                    RideSelection.findUnique(identity, oldKeys) != null && RideSelection.findUnique(identity, newKeys) != null
+                }
+                if (capture > 0L) latestCaptureAt = capture
+                directionProjectionPending = true
+                regionGestureCaptureAt = 0L
+                regionLastOfferAt = if (retained.isEmpty()) 0L else android.os.SystemClock.elapsedRealtime()
+                displayRoutesOnMap(retained, allowCached = false)
+                return
+            }
             // A verified empty result clears stale routes; transient, unverified reads do not.
             if (routesList.isEmpty() && verifiedTarget == null && !confirmedEmpty) return
+            directionProjectionPending = false
             if (capture > 0L) latestCaptureAt = capture
             latestRoutesDirectionFilterAddress = verifiedTarget
 
@@ -2104,7 +2127,10 @@ class MainActivity : ThemedActivity() {
         if (showingAddressFilterResults) {
             val hasFix = DirectionLocation.current(this, android.os.SystemClock.elapsedRealtime()) != null
             routesCardsContainer.addView(TextView(this).apply {
-                text = if (hasFix) "Nenhuma corrida confirmada nessa direção." else "Aguardando GPS para filtrar por direção."
+                text = if (directionProjectionPending) "Verificando direção das corridas…"
+                    else if (settingsManager.getAutoHideEnabled() && latestCapturedRoutes.isEmpty())
+                        "Nenhuma corrida confirmada pelos filtros ativos."
+                    else if (hasFix) "Nenhuma corrida confirmada nessa direção." else "Aguardando GPS para filtrar por direção."
                 setTextColor(UiDesign.palette(this@MainActivity).secondary)
                 setPadding(dp(12), dp(8), dp(12), dp(8))
             })
