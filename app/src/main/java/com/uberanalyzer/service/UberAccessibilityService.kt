@@ -473,10 +473,10 @@ class UberAccessibilityService : AccessibilityService() {
                 }
                 val rejected = AutoHidePolicy.allBelowMinimum(protectedValues, minKm, rides.size)
                 fun keyAt(position: Int) = rides.singleOrNull { it.screenListIndex == position }?.let {
-                    regionKey(RideSelection.Identity(it.pickupAddress, it.dropoffAddress, it.price))
+                    visibleKey(it)
                 }
                 val batchKey = valueDismissBatch.next(rejected.mapNotNull(::keyAt),
-                    rides.all { it.regionCaptureComplete && it.regionIdentityUnique })
+                    rides.all { it.regionCaptureComplete && it.regionIdentityUnique && visibleKey(it) != null })
                 val index = rejected.firstOrNull { keyAt(it) == batchKey }?.takeIf { batchKey != null }
                 if (index != null && capturedWindow != null) {
                     val snapshot = recentRides
@@ -696,10 +696,17 @@ class UberAccessibilityService : AccessibilityService() {
         return RegionKey(pickup, dropoff, kotlin.math.round(price * 100).toLong())
     }
 
+    private fun visibleKey(ride: com.uberanalyzer.model.InDriverRide): RegionKey? {
+        fun readable(address: String) = com.uberanalyzer.parser.RideAddressParser.isAddress(address) ||
+            com.uberanalyzer.parser.RideAddressParser.isArea(address)
+        if (!readable(ride.pickupAddress) || !readable(ride.dropoffAddress)) return null
+        return regionKey(RideSelection.Identity(ride.pickupAddress, ride.dropoffAddress, ride.price))
+    }
+
     private fun publishVisibleSnapshot(
         rides: List<com.uberanalyzer.model.InDriverRide>, window: android.graphics.Rect?, captureTime: Long
     ) {
-        val keys = rides.mapNotNull { regionKey(RideSelection.Identity(it.pickupAddress, it.dropoffAddress, it.price)) }
+        val keys = rides.mapNotNull(::visibleKey)
         val complete = rides.all { it.regionCaptureComplete && it.regionIdentityUnique &&
             it.pickupAddress.isNotBlank() && it.dropoffAddress.isNotBlank() } && keys.size == rides.size
         val accepted = visibleSnapshots.accept(keys, complete, captureTime, window?.let { android.graphics.Rect(it) }) ?: return
@@ -827,8 +834,8 @@ class UberAccessibilityService : AccessibilityService() {
         ) ?: return false
         if (automatic && !addressFilter && !settings.getAutoHideEnabled()) return false
         if (automatic && !addressFilter) {
-            val keys = recentRides.mapNotNull { regionKey(RideSelection.Identity(it.pickupAddress, it.dropoffAddress, it.price)) }
-            if (!valueDismissProgress.observe(keys, recentRides.all { it.regionCaptureComplete }, capturedAt)) return false
+            val keys = recentRides.mapNotNull(::visibleKey)
+            if (!valueDismissProgress.observe(keys, keys.size == recentRides.size && recentRides.all { it.regionCaptureComplete }, capturedAt)) return false
             val key = ride?.let { regionKey(RideSelection.Identity(it.pickupAddress, it.dropoffAddress, it.price)) } ?: return false
             valueDismissProgress.record(key, capturedAt)
         }
