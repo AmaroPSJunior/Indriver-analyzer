@@ -7,8 +7,10 @@ const region = source.slice(source.indexOf('    private fun regionPoint('), sour
 assert.doesNotMatch(region, /\b(?:stationaryRegionFix|hasSpeed|speedAccuracyMetersPerSecond|showStoppedRegionMessage)\b/);
 assert.doesNotMatch(source, /\bregionMotionGuard\b/);
 const activation = region.slice(region.indexOf('    private fun showRegionRadiusDialog('), region.indexOf('    private fun startRegionMapEdit('));
-assert.equal((activation.match(/currentRegionFix\(\)/g) || []).length, 1);
-assert.ok(activation.indexOf('currentRegionFix()') > activation.indexOf('BUTTON_POSITIVE'));
+assert.equal((activation.match(/regionCenterForActivation\(keepCenter\)/g) || []).length, 2);
+const confirmation = activation.slice(activation.indexOf('BUTTON_POSITIVE'));
+assert.equal((confirmation.match(/regionCenterForActivation\(keepCenter\)/g) || []).length, 1);
+assert.ok(confirmation.indexOf('commitRegion(RegionSelection(center.point, radius))') > confirmation.indexOf('regionCenterForActivation(keepCenter)'));
 const editing = region.slice(region.indexOf('    private fun startRegionMapEdit('), region.indexOf('    private fun syncRegionControls('));
 assert.doesNotMatch(editing, /currentRegionFix|lastRegionGps|LocationManager/);
 const preview = source.slice(source.indexOf('            fun onRegionPreview('), source.indexOf('            fun proposeDirectionPin('));

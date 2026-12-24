@@ -25,8 +25,11 @@ jobs:
           gradle-version: '8.5'
       - name: Test map, filters and application wiring
         run: |
+          status=0
           for script in scripts/test-*.cjs; do
-            node "$script"
+            node "$script" || status=1
           done
+          exit "$status"
       - name: Compile Android and run all unit tests
+        if: success() || failure()
         run: gradle testDebugUnitTest --no-daemon
