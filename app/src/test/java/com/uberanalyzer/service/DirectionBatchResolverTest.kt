@@ -1,0 +1,54 @@
+package com.uberanalyzer.service
+
+import org.junit.Assert.*
+import org.junit.Test
+import java.util.concurrent.Executors
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+class DirectionBatchResolverTest {
+    @Test fun resolvesDistinctAddressesTogetherPreservingKeys() {
+        val pool = Executors.newFixedThreadPool(3)
+        try {
+            val simultaneous = CountDownLatch(3)
+            val results = DirectionBatchResolver(pool, 1500).resolve(listOf("a", "b", "c", "a")) {
+                simultaneous.countDown()
+                if (simultaneous.await(1, TimeUnit.SECONDS)) it else null
+            }
+            assertEquals(mapOf("a" to "a", "b" to "b", "c" to "c"), results)
+        } finally { pool.shutdownNow() }
+    }
+
+    @Test fun timeoutReturnsCompletedResultsWithoutWaitingForSlowAddress() {
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+            val results = DirectionBatchResolver(pool, 250).resolve(listOf("rapid", "slow")) {
+                if (it == "slow") Thread.sleep(3000)
+                it
+            }
+            assertEquals("rapid", results["rapid"])
+            assertNull(results["slow"])
+        } finally { pool.shutdownNow() }
+    }
+
+    @Test fun failedLookupExpiresAndSuccessfulLookupIsReused() {
+        var now = 100L
+        val cache = DirectionCoordinateCache<String>(clock = { now }, failureTtlMs = 20)
+        cache.put("address", null)
+        assertNotNull(cache.get("address"))
+        assertNull(cache.get("address")?.value)
+        now += 21
+        assertNull(cache.get("address"))
+        cache.put("address", "point")
+        now += 21
+        assertEquals("point", cache.get("address")?.value)
+    }
+
+    @Test fun emptyCaptureNeedsExplicitEvidenceAndNoFare() {
+        assertTrue(CaptureEmptyPolicy.confirmed("Nenhuma corrida disponível", 0))
+        assertFalse(CaptureEmptyPolicy.confirmed("Buscando corridas", 0))
+        assertFalse(CaptureEmptyPolicy.confirmed("Nenhuma corrida disponível R$ 10,00", 0))
+        assertFalse(CaptureEmptyPolicy.confirmed("Nenhuma corrida disponível", 1))
+        assertFalse(CaptureEmptyPolicy.confirmed("", 0))
+    }
+}

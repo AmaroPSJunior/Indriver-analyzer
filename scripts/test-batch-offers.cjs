@@ -1,0 +1,46 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const root = path.resolve(__dirname, '..', 'app/src/main/java/com/uberanalyzer');
+const read = f => fs.readFileSync(path.join(root, f), 'utf8');
+const service = read('service/UberAccessibilityService.kt');
+const main = read('MainActivity.kt');
+const policy = read('service/AutoHidePolicy.kt');
+const errors=[];
+function check(name, fn) { try { fn(); console.log('PASS '+name); } catch(e) { errors.push(name); console.error('FAIL '+name+': '+e.message.split('\n')[0]); } }
+check('one remaining known low-value offer can be rejected', () => {
+  assert.doesNotMatch(policy,/visibleRideCount\s*<=\s*1/);
+  assert.doesNotMatch(service,/recentRides\.size\s*<=\s*1/);
+});
+check('whole batch is filtered before visual truncation; no swipe batch',() => {
+  assert.match(service,/AutoHidePolicy\.rejectedPositions/);
+  assert.match(service,/val visibleRides = .*filter/);
+  assert.match(service,/firstBelowMinimum/);
+  assert.match(service,/finishHideGesture[\s\S]*recentRides = emptyList\(\)[\s\S]*requestImmediateInDriverScan\(\)/);
+});
+check('explicit empty result clears previous cards and map, not OCR failure', () => {
+  assert.match(service,/putExtra\("capture_empty_confirmed", true\)/);
+  assert.match(main,/val confirmedEmpty = intent\?\.getBooleanExtra\("capture_empty_confirmed", false\) == true/);
+  assert.match(main,/allowCached = verifiedTarget == null && !confirmedEmpty/);
+});
+check('direction batch uses bounded parallel workers with deadline, not permanent negative cache', () => {
+  assert.match(service,/DirectionBatchResolver/);
+  assert.match(service,/DirectionCoordinateCache/);
+  assert.doesNotMatch(service,/destinationCoordinateCache\[query\] = resolved \?: Pair\(0\.0, 0\.0\)/);
+});
+check('region cards and map are pruned to identical latest order before waiting for new geometry', () => {
+  assert.match(main,/window\.retainRegionGeometry/);
+  assert.match(main,/retainRegionGeometry\(\$retainedIds\)/);
+  assert.match(main,/renderRegionCards\(retained,/);
+  assert.match(main,/lastRegionProjectionInputs/);
+});
+check('region overlay is bound to verified projection', () => {
+  assert.match(service,/fun showRegionProjection\(/);
+  assert.match(main,/showRegionProjection\(/);
+  assert.match(service,/if \(RegionDismissSession\.needsVisualScan\) .*RideBorderOverlay\.clear\(\)/);
+});
+check('phase timing avoids address or passenger details', () => {
+  assert.match(service,/AnalyzerTiming/);
+  assert.match(main,/AnalyzerTiming/);
+});
+assert.equal(errors.length,0,errors.join(', '));

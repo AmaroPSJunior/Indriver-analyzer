@@ -53,7 +53,7 @@ assert.match(service, /scanHandler\.postDelayed\(this, 1800L\)/);
 const receiver = main.slice(main.indexOf('    private val routeReceiver'), main.indexOf('    @SuppressLint("SetJavaScriptEnabled")'));
 assert.match(service, /val mapRides = if \(RegionDismissSession\.needsVisualScan\) detectedRides else capturedRides/);
 assert.match(service, /putExtra\("rides_json", InDriverJsonFormatter\.toJsonArray\(mapRides\)\.toString\(\)\)/);
-assert.match(receiver, /displayRoutesOnMap\(routesList, allowCached = verifiedTarget == null\)/);
+assert.match(receiver, /displayRoutesOnMap\(routesList, allowCached = verifiedTarget == null && !confirmedEmpty\)/);
 assert.doesNotMatch(receiver, /routesList\.take\(/);
 assert.match(render, /val maxVisibleRoutes = if \(directionEnabled\) minOf\(configuredMaximum, 3\) else configuredMaximum/);
 assert.match(render, /val limited = if \(region == null\) sourceRoutes\.take\(maxVisibleRoutes\) else sourceRoutes/);

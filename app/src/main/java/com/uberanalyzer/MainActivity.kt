@@ -97,6 +97,8 @@ class MainActivity : ThemedActivity() {
     private val regionGestureOwner = Any()
     private var regionGestureVisible = false
     private var regionGestureCaptureAt = 0L
+    private var latestCaptureAt = 0L
+    private var lastRegionProjectionInputs: Pair<List<RouteData>, Int>? = null
     private var regionLastOfferAt = 0L
     private val regionProjectionHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val expireRegionProjection = Runnable {
@@ -152,6 +154,9 @@ class MainActivity : ThemedActivity() {
     private val routeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val ridesJsonStr = intent?.getStringExtra("rides_json")
+            val confirmedEmpty = intent?.getBooleanExtra("capture_empty_confirmed", false) == true
+            val capture = intent?.getLongExtra("capture_at", 0L) ?: 0L
+            if (capture > 0L && capture < latestCaptureAt) return
             val directionFilterVerified = intent?.getBooleanExtra("direction_filter_verified", false) == true
             val verifiedTarget = if (directionFilterVerified) intent?.getStringExtra("direction_filter_address") else null
             if (verifiedTarget != null && (!settingsManager.getDestinationDirectionFilterEnabled() ||
@@ -247,12 +252,13 @@ class MainActivity : ThemedActivity() {
             }
 
             // A verified empty result clears stale routes; transient, unverified reads do not.
-            if (routesList.isEmpty() && verifiedTarget == null) return
+            if (routesList.isEmpty() && verifiedTarget == null && !confirmedEmpty) return
+            if (capture > 0L) latestCaptureAt = capture
             latestRoutesDirectionFilterAddress = verifiedTarget
 
             regionGestureCaptureAt = intent?.getLongExtra("region_capture_at", 0L) ?: 0L
             regionLastOfferAt = if (routesList.isEmpty()) 0L else android.os.SystemClock.elapsedRealtime()
-            displayRoutesOnMap(routesList, allowCached = verifiedTarget == null)
+            displayRoutesOnMap(routesList, allowCached = verifiedTarget == null && !confirmedEmpty)
         }
     }
 
@@ -1156,20 +1162,29 @@ class MainActivity : ThemedActivity() {
                         });
                         reportRegionProof(batch);
                     };
-                    window.commitRegionGeometry = function(token, ids) {
-                        var batch = regionProofBatch;
-                        if (!batch || batch.token !== token) return;
-                        var accepted = new Set(ids), verified = new Map();
-                        var rows = batch.rows.filter(function(r) {
-                            var entry = batch.entries.get(r.regionId);
-                            if (!accepted.has(r.regionId) || !entry || !entry.coords) return false;
-                            verified.set(r.regionId,entry.coords);
-                            return true;
-                        });
+                    function projectRegionGeometry(batch, ids) {
+                        if (!batch) return;
+                        var verified = new Map();
+                        var rowById = new Map(batch.rows.map(function(r) { return [r.regionId,r]; }));
+                        var rows = ids.map(function(id) {
+                            var r = rowById.get(id), entry = batch.entries.get(id);
+                            if (!r || !entry || !entry.coords) return null;
+                            verified.set(id,entry.coords);
+                            return r;
+                        }).filter(Boolean);
                         var visibleKey = JSON.stringify(rows.map(function(r){return r.regionId;}));
                         if (visibleKey === batch.renderedKey) return;
                         batch.renderedKey = visibleKey;
                         updateMultiRouteMap(JSON.stringify(rows),verified);
+                    }
+                    // Drop obsolete layers in the latest card order without waiting for new geometry.
+                    window.retainRegionGeometry = function(ids) {
+                        projectRegionGeometry(regionProofBatch,ids);
+                    };
+                    window.commitRegionGeometry = function(token, ids) {
+                        var batch = regionProofBatch;
+                        if (!batch || batch.token !== token) return;
+                        projectRegionGeometry(batch,ids);
                     };
                     var lastRouteJson = '[]';
                     var needsStreetRetry = false;
@@ -1901,6 +1916,7 @@ class MainActivity : ThemedActivity() {
             routeRenderGeneration++
             mapGeocoder.queue.clear()
             lastMapInputs = null
+            lastRegionProjectionInputs = null
             pendingRoutes = null
             renderNoActiveRoutesState(showingAddressFilterResults = directionEnabled)
             return
@@ -1925,8 +1941,13 @@ class MainActivity : ThemedActivity() {
 
         val inputs = limited.map { MapInput(it.pickup, it.dropoff, it.price) }
         val now = android.os.SystemClock.elapsedRealtime()
-        if (inputs == lastMapInputs && now < nextMapRetryAt) return
+        val projectionInputs = if (region == null) null else limited to maxVisibleRoutes
+        if (inputs == lastMapInputs && projectionInputs == lastRegionProjectionInputs && now < nextMapRetryAt) {
+            if (region != null) showRegionProjection(currentActiveRoutes)
+            return
+        }
         lastMapInputs = inputs
+        lastRegionProjectionInputs = projectionInputs
         nextMapRetryAt = Long.MAX_VALUE
         val generation = ++routeRenderGeneration
         mapGeocoder.queue.clear()
@@ -1943,6 +1964,8 @@ class MainActivity : ThemedActivity() {
             currentActiveRoutes = confirmed.toMutableList()
             unverifiedRegionRoutes = emptySet()
             renderCardsUi(confirmed, notifyProfit = confirmed.isNotEmpty() && !regionEverAnnounced)
+            showRegionProjection(confirmed)
+            Log.d("AnalyzerTiming", "region_projection_ms=${android.os.SystemClock.elapsedRealtime() - latestCaptureAt} visible=${confirmed.size}")
             if (confirmed.isNotEmpty()) regionEverAnnounced = true
             if (confirmed.isEmpty()) routesCardsContainer.addView(TextView(this@MainActivity).apply {
                 text = if (waiting) "Verificando rotas…" else "Nenhuma corrida verificada dentro da região."
@@ -1998,8 +2021,11 @@ class MainActivity : ThemedActivity() {
             regionVisibleProofIds = regionVisibleProofIds.intersect(candidates.keys)
             fun visibleEntries(verified: Set<String>) = candidates.entries.asSequence()
                 .filter { it.key in verified }.take(maxVisibleRoutes).toList()
-            val retained = visibleEntries(regionVisibleProofIds).map { limited[it.value] }
+            val retainedEntries = visibleEntries(regionVisibleProofIds)
+            val retained = retainedEntries.map { limited[it.value] }
+            val retainedIds = JSONArray(retainedEntries.map { it.key })
             renderRegionCards(retained, candidates.keys.any { it !in regionVisibleProofIds } || regionPendingGeocodes > 0)
+            webView.evaluateJavascript("window.retainRegionGeometry($retainedIds)", null)
             val token = java.util.UUID.randomUUID().toString()
             regionProof = token to proof@{ raw ->
                 if (regionCommitted != region || routeRenderGeneration != generation) return@proof
@@ -2058,6 +2084,13 @@ class MainActivity : ThemedActivity() {
             queue(index, item.dropoff, dropoffs)
         }
         showMap()
+        if (latestCaptureAt > 0L) Log.d("AnalyzerTiming", "map_projection_ms=${android.os.SystemClock.elapsedRealtime() - latestCaptureAt} candidates=${limited.size}")
+    }
+
+    private fun showRegionProjection(routes: List<RouteData>) {
+        if (latestCaptureAt <= 0L) return
+        UberAccessibilityService.instance?.showRegionProjection(latestCaptureAt,
+            routes.map { RideSelection.Identity(it.pickup, it.dropoff, it.price) })
     }
 
     private fun renderNoActiveRoutesState(showingAddressFilterResults: Boolean) {
@@ -2066,6 +2099,7 @@ class MainActivity : ThemedActivity() {
         regionVisibleProofIds = emptySet()
         currentActiveRoutes = mutableListOf()
         unverifiedRegionRoutes = emptySet()
+        if (regionCommitted != null) showRegionProjection(emptyList())
         routesCardsContainer.removeAllViews()
         if (showingAddressFilterResults) {
             val hasFix = DirectionLocation.current(this, android.os.SystemClock.elapsedRealtime()) != null
@@ -2101,7 +2135,7 @@ class MainActivity : ThemedActivity() {
         }
 
         val minKm = settingsManager.getMinKmValue().toDouble()
-        val targetRide = currentActiveRoutes.getOrNull(rideIndex) ?: currentActiveRoutes.firstOrNull()
+        val targetRide = currentActiveRoutes.getOrNull(rideIndex) ?: return
 
         if (targetRide != null) {
             val valuePerKm = if (targetRide.earningsPerKm > 0) targetRide.earningsPerKm else (if (targetRide.distanceKm > 0) targetRide.price / targetRide.distanceKm else 0.0)
@@ -2116,8 +2150,10 @@ class MainActivity : ThemedActivity() {
             ).show()
         }
 
-        // 1. Dispatch swipe gesture (left-to-right) via Accessibility Service
-        com.uberanalyzer.service.UberAccessibilityService.triggerHideTopTrip(this, itemIndex = rideIndex)
+        // Displayed indices can differ from the original list after filtering.
+        val sent = UberAccessibilityService.instance?.requestHideRide(
+            RideSelection.Identity(targetRide.pickup, targetRide.dropoff, targetRide.price)) == true
+        if (!sent) Toast.makeText(this, "Oferta mudou ou não pôde ser confirmada. Atualize a lista.", Toast.LENGTH_SHORT).show()
 
         // A fresh service capture confirms removal and updates both cards and map.
 
