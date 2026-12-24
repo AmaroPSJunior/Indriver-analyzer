@@ -37,3 +37,13 @@ assert.match(ui,/automationCard\(autoHideCheck/);
 assert.match(ui,/automationCard\(confirmHideCheck/);
 assert.match(ui,/automationCard\(protectHighProfitCheck/);
 assert.match(ui,/preferências pendentes também serão salvas/);
+
+
+// API 26 uses the common theme; API 27+ adds the supported navigation-bar attribute.
+const themeRoot = require('node:path').join(__dirname, '../app/src/main/res');
+const baseTheme = require('node:fs').readFileSync(require('node:path').join(themeRoot, 'values/themes.xml'), 'utf8');
+const theme27 = require('node:fs').readFileSync(require('node:path').join(themeRoot, 'values-v27/themes.xml'), 'utf8');
+require('node:assert/strict').doesNotMatch(baseTheme, /android:windowLightNavigationBar/);
+require('node:assert/strict').match(baseTheme, /Theme.UberAnalyzer" parent="Theme.UberAnalyzer.Base"/);
+require('node:assert/strict').match(theme27, /Theme.UberAnalyzer" parent="Theme.UberAnalyzer.Base"/);
+require('node:assert/strict').match(theme27, /android:windowLightNavigationBar/);

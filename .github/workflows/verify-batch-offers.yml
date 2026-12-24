@@ -26,10 +26,12 @@ jobs:
           set -euo pipefail
           trap 'rm -f debug.keystore' EXIT
           keytool -genkeypair -keystore debug.keystore -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 1 -dname CN=Isolated-CI-Test-Only
-          gradle testDebugUnitTest assembleDebug lintDebug -PbuildNumber=1
+          gradle testDebugUnitTest assembleDebug -PbuildNumber=1
       - name: Check APK manifest
         run: |
           set -euo pipefail
           APK=app/build/outputs/apk/debug/app-debug.apk
           test "$("$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest application-id "$APK")" = "com.uberanalyzer"
           test "$("$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest version-code "$APK")" = "1"
+      - name: Check Android lint
+        run: gradle lintDebug -PbuildNumber=1

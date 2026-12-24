@@ -51,6 +51,7 @@ import com.uberanalyzer.parser.RideAddressParser
 import com.uberanalyzer.service.DirectionFilterPolicy
 import com.uberanalyzer.service.DirectionLocation
 import com.uberanalyzer.service.DirectionPoint
+import com.uberanalyzer.service.PublicGeocoderThrottle
 import com.uberanalyzer.service.RegionPoint
 import com.uberanalyzer.service.RegionDismissPolicy
 import com.uberanalyzer.service.RegionDismissSession
@@ -260,11 +261,8 @@ class MainActivity : ThemedActivity() {
                 // Retain only prior confirmed identities present in this fresh capture and order.
                 // New directions are not exposed while their coordinates are being verified.
                 val previouslyVerified = if (latestRoutesDirectionFilterAddress == pendingTarget) latestCapturedRoutes else emptyList()
-                val oldKeys = previouslyVerified.map { RideSelection.Identity(it.pickup, it.dropoff, it.price) }
-                val newKeys = routesList.map { RideSelection.Identity(it.pickup, it.dropoff, it.price) }
-                val retained = routesList.filter { route ->
-                    val identity = RideSelection.Identity(route.pickup, route.dropoff, route.price)
-                    RideSelection.findUnique(identity, oldKeys) != null && RideSelection.findUnique(identity, newKeys) != null
+                val retained = RideSelection.retainPreviouslyVerified(routesList, previouslyVerified) {
+                    RideSelection.Identity(it.pickup, it.dropoff, it.price)
                 }
                 if (capture > 0L) latestCaptureAt = capture
                 directionProjectionPending = true
@@ -1556,8 +1554,6 @@ class MainActivity : ThemedActivity() {
     )
     private var lastMapInputs: List<MapInput>? = null
     private var nextMapRetryAt = Long.MAX_VALUE
-    private val publicGeocoderLock = Any()
-    private var lastPublicGeocodeAt = 0L
     @Volatile private var routeRenderGeneration = 0L
     private var verifiedDirectionPoint: Pair<String, DirectionPoint>? = null
 
@@ -2713,7 +2709,7 @@ class MainActivity : ThemedActivity() {
         // No new public geocoder requests for approximate areas. If the Android provider
         // cannot verify the neighborhood in the same city, keep the text and omit its pin.
         if (area || streetWithoutNumber || Thread.currentThread().isInterrupted) return null
-        return synchronized(publicGeocoderLock) {
+        return synchronized(PublicGeocoderThrottle.lock) {
             // If the map already had a position, never share the address with a
             // second provider just to reclassify it for Region.
             geocodeCache[rawAddress]?.let { existing ->
@@ -2723,9 +2719,7 @@ class MainActivity : ThemedActivity() {
             }
             var conn: HttpURLConnection? = null
             try {
-                val wait = 1050L - (android.os.SystemClock.elapsedRealtime() - lastPublicGeocodeAt)
-                if (wait > 0L) Thread.sleep(wait)
-                lastPublicGeocodeAt = android.os.SystemClock.elapsedRealtime()
+                PublicGeocoderThrottle.awaitSlot()
                 val query = URLEncoder.encode(clean, "UTF-8")
                 val url = URL("https://nominatim.openstreetmap.org/search?format=json&q=$query&limit=1&countrycodes=br&addressdetails=1")
                 conn = (url.openConnection() as HttpURLConnection).apply {

@@ -46,15 +46,20 @@ check('phase timing avoids address or passenger details', () => {
 check('rate projection runs before direction geocoder and capture keeps scanning', () => {
   assert.ok(service.indexOf('val valueEligible =') < service.indexOf('destinationFilterExecutor.execute'));
   assert.match(service,/if \(valueEligible.isEmpty\(\)\) \{[\s\S]*?sendEmptyProjection\(\)[\s\S]*?return true/);
-  assert.match(service,/sendPendingDirectionProjection\(valueEligible, targetAddress\)/);
+  assert.match(service,/sendPendingDirectionProjection\(valueEligible, targetAddress\)\s+scheduleValueDismiss\(\)/);
   const scan = service.slice(service.indexOf('fun requestImmediateInDriverScan()'), service.indexOf('override fun onServiceConnected()'));
   assert.doesNotMatch(scan,/destinationFilterCheckPending/);
-  assert.match(main,/previouslyVerified[\s\S]+?findUnique\(identity, oldKeys\)/);
+  assert.match(main,/RideSelection.retainPreviouslyVerified\(routesList, previouslyVerified\)/);
 });
 check('automatic and manual original row actions fail closed on deduplicated captures', () => {
   assert.match(service,/ride.regionIdentityUnique && ride.regionCaptureComplete/);
   assert.match(service,/recentRides.any \{ !isGestureReady\(it\) \}/);
   assert.match(service,/OfferDismissProgress/);
   assert.match(service,/offerDismissProgress.awaitingProgress/);
+});
+check('fallback evidence and both native public geocoders respect the same throttle', () => {
+  assert.match(service,/confirmedEmpty = CaptureEmptyPolicy.confirmed\(visibleText, rides.size\)/);
+  assert.match(service,/synchronized\(PublicGeocoderThrottle.lock\)/);
+  assert.match(main,/synchronized\(PublicGeocoderThrottle.lock\)/);
 });
 assert.equal(errors.length,0,errors.join(', '));

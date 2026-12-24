@@ -3,12 +3,15 @@ package com.uberanalyzer.service
 import java.util.concurrent.Callable
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.ThreadPoolExecutor
 
 /** Resolve one captured batch, deduplicating its inputs and bounding total wait. */
 internal class DirectionBatchResolver(private val workers: ExecutorService, private val timeoutMs: Long = 4500) {
     fun <K, V> resolve(keys: List<K>, lookup: (K) -> V?): Map<K, V?> {
         val distinct = keys.distinct()
         val futures = workers.invokeAll(distinct.map { key -> Callable { lookup(key) } }, timeoutMs, TimeUnit.MILLISECONDS)
+        // invokeAll cancels jobs outside the deadline; discard canceled queue entries.
+        (workers as? ThreadPoolExecutor)?.purge()
         return distinct.zip(futures.map { future ->
             if (future.isCancelled) null else runCatching { future.get() }.getOrNull()
         }).toMap()
@@ -46,4 +49,22 @@ internal object CaptureEmptyPolicy {
     private val fare = Regex("(?i)R\\s*\\$\\s*\\d")
     fun confirmed(text: String, rideCount: Int): Boolean =
         rideCount == 0 && !fare.containsMatchIn(text) && text.lineSequence().any { emptyLine.matches(it.trim()) }
+}
+
+
+/** Shared native fallback lock: parallel Android geocoding never multiplies public request rate. */
+internal object PublicGeocoderThrottle {
+    val lock = Any()
+    private var lastStartNanos = 0L
+
+    @Throws(InterruptedException::class)
+    fun awaitSlot() {
+        check(Thread.holdsLock(lock))
+        if (Thread.currentThread().isInterrupted) throw InterruptedException()
+        if (lastStartNanos != 0L) {
+            val remaining = 1_050_000_000L - (System.nanoTime() - lastStartNanos)
+            if (remaining > 0) Thread.sleep((remaining + 999_999L) / 1_000_000L)
+        }
+        lastStartNanos = System.nanoTime()
+    }
 }

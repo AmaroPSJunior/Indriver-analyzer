@@ -26,8 +26,6 @@ class UberAccessibilityService : AccessibilityService() {
     private val directionBatch = DirectionBatchResolver(directionWorkers)
     private val destinationCoordinateCache = DirectionCoordinateCache<Pair<Double, Double>>(
         clock = { android.os.SystemClock.elapsedRealtime() })
-    private val directionPublicLock = Any()
-    private var lastDirectionPublicLookup = 0L
     private val offerDismissProgress = OfferDismissProgress<RegionKey, Rect>()
     @Volatile
     private var isTaskPending = false
@@ -300,11 +298,16 @@ class UberAccessibilityService : AccessibilityService() {
 
     private fun performFallbackAccessibilityScan() {
         val bounds = findRideWindowBounds(inDriveOnly = true)
-        val rides = bounds?.let(::readPositionedAccessibilityRides).orEmpty()
-        processInDriverRides(rides, isOcrSource = false, capturedWindow = bounds)
+        var visibleText = ""
+        val rides = bounds?.let { window ->
+            readPositionedAccessibilityRides(window) { lines -> visibleText = lines.joinToString("\n") { it.text } }
+        }.orEmpty()
+        processInDriverRides(rides, isOcrSource = false, capturedWindow = bounds,
+            confirmedEmpty = CaptureEmptyPolicy.confirmed(visibleText, rides.size))
     }
 
-    private fun readPositionedAccessibilityRides(bounds: Rect): List<InDriverRide> {
+    private fun readPositionedAccessibilityRides(bounds: Rect,
+        onVisibleLines: ((List<MlKitScreenOcrEngine.OcrLine>) -> Unit)? = null): List<InDriverRide> {
         val lines = mutableListOf<MlKitScreenOcrEngine.OcrLine>()
         fun readRoot(root: AccessibilityNodeInfo) {
             try {
@@ -318,7 +321,9 @@ class UberAccessibilityService : AccessibilityService() {
             if (lines.isEmpty()) rootInActiveWindow?.let(::readRoot)
             val visible = lines.filter { it.boundingBox?.let(bounds::contains) == true }
                 .distinctBy { it.text to it.boundingBox }
-            RideParser.parseInDriverSpatialLines(visible, includeAddresslessCards = true)
+            val parsed = RideParser.parseInDriverSpatialLines(visible, includeAddresslessCards = true)
+            onVisibleLines?.invoke(visible)
+            parsed
         } catch (e: Exception) {
             Log.w("UberAccessibility", "Leitura dos elementos da tela falhou (${e.javaClass.simpleName}).")
             emptyList()
@@ -416,6 +421,7 @@ class UberAccessibilityService : AccessibilityService() {
             val targetAddress = settings.getSelectedDestinationFilterAddress()
             // Remove departed/rejected offers immediately; never introduce unverified direction offers.
             sendPendingDirectionProjection(valueEligible, targetAddress)
+            scheduleValueDismiss()
             if (!destinationFilterCheckPending) {
                 destinationFilterCheckPending = true
                 val snapshot = rides
@@ -646,18 +652,16 @@ class UberAccessibilityService : AccessibilityService() {
                 if (!result.isNullOrEmpty()) resolved = Pair(result[0].latitude, result[0].longitude)
             }
         } catch (e: Exception) {
-            Log.w("UberAccessibility", "Geocoder não resolveu endereço do filtro: ${e.message}")
+            Log.w("UberAccessibility", "Geocoder do filtro indisponível (${e.javaClass.simpleName}).")
         }
 
-        if (resolved == null && !Thread.currentThread().isInterrupted) synchronized(directionPublicLock) {
+        if (resolved == null && !Thread.currentThread().isInterrupted) synchronized(PublicGeocoderThrottle.lock) {
             destinationCoordinateCache.get(query)?.let { return it.value }
             if (Thread.currentThread().isInterrupted) return null
             var connection: HttpURLConnection? = null
             try {
-                val wait = (1000L - (android.os.SystemClock.elapsedRealtime() - lastDirectionPublicLookup)).coerceAtLeast(0L)
-                if (wait > 0) Thread.sleep(wait)
+                PublicGeocoderThrottle.awaitSlot()
                 if (Thread.currentThread().isInterrupted) return null
-                lastDirectionPublicLookup = android.os.SystemClock.elapsedRealtime()
                 val encoded = URLEncoder.encode(query, "UTF-8")
                 connection = (URL("https://nominatim.openstreetmap.org/search?format=json&q=$encoded&limit=1&countrycodes=br")
                     .openConnection() as HttpURLConnection).apply {
