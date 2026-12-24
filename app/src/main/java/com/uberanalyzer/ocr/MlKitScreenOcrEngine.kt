@@ -27,7 +27,7 @@ object MlKitScreenOcrEngine {
     @Volatile
     private var isProcessing = false
     private var lastCaptureTime = 0L
-    private const val CAPTURE_COOLDOWN_MS = 1500L
+    private const val CAPTURE_COOLDOWN_MS = 600L
 
     interface OcrResultCallback {
         fun onOcrCompleted(

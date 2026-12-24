@@ -5,21 +5,26 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class AutoHidePolicyTest {
-    @Test fun preservesLastRideUntilAnotherAppears() {
-        assertNull(AutoHidePolicy.firstBelowMinimum(listOf(1.0), 2.0))
+    @Test fun alsoRejectsTheLastRideWhenBelowMinimum() {
+        assertEquals(0, AutoHidePolicy.firstBelowMinimum(listOf(1.0), 2.0))
         assertEquals(0, AutoHidePolicy.firstBelowMinimum(listOf(1.0, 1.5), 2.0))
-        assertNull(AutoHidePolicy.firstBelowMinimum(listOf(1.5), 2.0))
+        assertEquals(0, AutoHidePolicy.firstBelowMinimum(listOf(1.5), 2.0))
     }
 
     @Test fun paddedPositionsDoNotCountAsVisibleRides() {
-        assertNull(AutoHidePolicy.firstBelowMinimum(listOf(1.0, 0.0, 0.0), 2.0, 1))
+        assertEquals(0, AutoHidePolicy.firstBelowMinimum(listOf(1.0, 0.0, 0.0), 2.0, 1))
         assertEquals(0, AutoHidePolicy.firstBelowMinimum(listOf(1.0, 0.0, 1.5), 2.0, 2))
     }
 
-    @Test fun consecutiveRemovalsNeverEmptyQueue() {
+    @Test fun consecutiveConfirmedRemovalsCanEmptyQueue() {
         val queue = mutableListOf(1.0, 1.2, 1.5)
         repeat(5) { AutoHidePolicy.firstBelowMinimum(queue, 2.0)?.let { queue.removeAt(it) } }
-        assertEquals(listOf(1.5), queue)
+        assertEquals(emptyList<Double>(), queue)
+    }
+
+    @Test fun evaluatesAllThreeInOnePassAndOrdersBottomFirst() {
+        assertEquals(listOf(2, 1, 0), AutoHidePolicy.allBelowMinimum(listOf(1.0, 1.2, 1.5), 2.0))
+        assertEquals(listOf(2), AutoHidePolicy.allBelowMinimum(listOf(2.0, Double.NaN, 1.5, 1.0), 2.0))
     }
 
     @Test fun checksSecondAndThirdEvenWhenFirstMeetsMinimum() {

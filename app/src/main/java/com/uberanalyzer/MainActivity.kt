@@ -147,10 +147,19 @@ class MainActivity : ThemedActivity() {
     )
 
     private var lastDetectedRidesJsonStr: String? = null
+    private var latestVisibleSnapshotAt = 0L
     private var activeJsonDialog: androidx.appcompat.app.AlertDialog? = null
 
     private val routeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            val captureTime = intent?.getLongExtra("capture_at", 0L) ?: 0L
+            if (captureTime > 0L && captureTime < latestVisibleSnapshotAt) return
+            if (intent?.action == "com.uberanalyzer.ACTION_INDRIVE_VISIBLE_SNAPSHOT") {
+                val keys = runCatching { JSONArray(intent.getStringExtra("snapshot_keys_json")) }.getOrNull() ?: return
+                latestVisibleSnapshotAt = captureTime
+                retainVisibleRoutes(keys)
+                return
+            }
             val ridesJsonStr = intent?.getStringExtra("rides_json")
             val directionFilterVerified = intent?.getBooleanExtra("direction_filter_verified", false) == true
             val verifiedTarget = if (directionFilterVerified) intent?.getStringExtra("direction_filter_address") else null
@@ -267,6 +276,7 @@ class MainActivity : ThemedActivity() {
         setContentView(buildUI())
 
         val filter = IntentFilter("com.uberanalyzer.ACTION_INDRIVE_ROUTE_DETECTED")
+        filter.addAction("com.uberanalyzer.ACTION_INDRIVE_VISIBLE_SNAPSHOT")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(routeReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
         } else {
@@ -1172,6 +1182,14 @@ class MainActivity : ThemedActivity() {
                         updateMultiRouteMap(JSON.stringify(rows),verified);
                     };
                     var lastRouteJson = '[]';
+                    // Prune from rendered coordinates before geocoding any replacement offers.
+                    function retainMapRoutes(identitiesJson) {
+                        var identities = JSON.parse(identitiesJson);
+                        function key(r) { return JSON.stringify([r.pickup, r.dropoff, r.price]); }
+                        var byKey = new Map(allRoutesData.map(function(r) { return [key(r), r]; }));
+                        var retained = identities.map(function(r) { return byKey.get(key(r)); }).filter(Boolean);
+                        updateMultiRouteMap(JSON.stringify(retained));
+                    }
                     var needsStreetRetry = false;
                     window.addEventListener('online', function() {
                         if (needsStreetRetry) updateMultiRouteMap(lastRouteJson);
@@ -1362,6 +1380,7 @@ class MainActivity : ThemedActivity() {
                         });
                     }
                     window.updateMultiRouteMap = updateMultiRouteMap;
+                    window.retainMapRoutes = retainMapRoutes;
                     window.updateInterestPoints = updateInterestPoints;
                     window.focusRouteByIdx = focusRouteByIdx;
                     window.addEventListener('resize', function() {
@@ -1879,6 +1898,37 @@ class MainActivity : ThemedActivity() {
         if (evidence.isNotEmpty()) service.requestRegionDismiss(session, regionGestureCaptureAt, evidence)
     }
 
+    private fun routeIdentityKey(route: RouteData): String = JSONArray()
+        .put(com.uberanalyzer.service.RideSelection.normalize(route.pickup))
+        .put(com.uberanalyzer.service.RideSelection.normalize(route.dropoff))
+        .put(kotlin.math.round(route.price * 100).toLong()).toString()
+
+    /** Removal is independent of filtering, geocoding and street geometry for new offers. */
+    private fun retainVisibleRoutes(keys: JSONArray) {
+        val order = (0 until keys.length()).map { keys.getJSONArray(it).toString() }
+        fun retained(routes: List<RouteData>): List<RouteData> {
+            val byKey = routes.associateBy(::routeIdentityKey)
+            return order.mapNotNull(byKey::get)
+        }
+        val captured = retained(latestCapturedRoutes)
+        val active = retained(currentActiveRoutes)
+        if (captured == latestCapturedRoutes && active == currentActiveRoutes) return
+        routeRenderGeneration++
+        mapGeocoder.queue.clear()
+        lastMapInputs = null
+        regionProof = null
+        latestCapturedRoutes = captured
+        pendingRoutes = pendingRoutes?.let(::retained)
+        currentActiveRoutes = active.toMutableList()
+        unverifiedRegionRoutes = unverifiedRegionRoutes.intersect(active.toSet())
+        renderCardsUi(active, notifyProfit = false)
+        if (isMapLoaded) {
+            val identities = JSONArray()
+            active.forEach { identities.put(JSONObject().put("pickup", it.pickup).put("dropoff", it.dropoff).put("price", it.price)) }
+            webView.evaluateJavascript("retainMapRoutes(" + JSONObject.quote(identities.toString()) + ")", null)
+        }
+    }
+
     private fun displayRoutesOnMap(routes: List<RouteData>, allowCached: Boolean = true) {
         if (routes.isNotEmpty() || !allowCached) latestCapturedRoutes = routes.toList()
         val configuredMaximum = settingsManager.getMaxRoutes()
@@ -2035,7 +2085,7 @@ class MainActivity : ThemedActivity() {
             if (region != null) regionPendingGeocodes++
             mapGeocoder.execute {
                 if (generation != routeRenderGeneration) return@execute
-                val point = resolveCoordinates(address, verifyRegion = region != null)
+                val point = resolveCoordinates(address, verifyRegion = region != null) { generation == routeRenderGeneration }
                 runOnUiThread {
                     if (generation != routeRenderGeneration || !isMapLoaded || isDestroyed) return@runOnUiThread
                     if (region != null) regionPendingGeocodes--
@@ -2577,7 +2627,8 @@ class MainActivity : ThemedActivity() {
         return result
     }
 
-    private fun resolveCoordinates(rawAddress: String, verifyRegion: Boolean = false): MapPoint? {
+    private fun resolveCoordinates(rawAddress: String, verifyRegion: Boolean = false, stillCurrent: () -> Boolean = { true }): MapPoint? {
+        if (!stillCurrent()) return null
         val prior = geocodeCache[rawAddress]
         if (prior != null && (!verifyRegion || prior.regionVerified || prior.regionChecked || prior.approximate)) return prior
         val area = RideAddressParser.isArea(rawAddress)
@@ -2650,8 +2701,9 @@ class MainActivity : ThemedActivity() {
         }
         // No new public geocoder requests for approximate areas. If the Android provider
         // cannot verify the neighborhood in the same city, keep the text and omit its pin.
-        if (area || streetWithoutNumber || Thread.currentThread().isInterrupted) return null
+        if (area || streetWithoutNumber || Thread.currentThread().isInterrupted || !stillCurrent()) return null
         return synchronized(publicGeocoderLock) {
+            if (!stillCurrent()) return@synchronized null
             // If the map already had a position, never share the address with a
             // second provider just to reclassify it for Region.
             geocodeCache[rawAddress]?.let { existing ->
@@ -2663,6 +2715,7 @@ class MainActivity : ThemedActivity() {
             try {
                 val wait = 1050L - (android.os.SystemClock.elapsedRealtime() - lastPublicGeocodeAt)
                 if (wait > 0L) Thread.sleep(wait)
+                if (!stillCurrent()) return@synchronized null
                 lastPublicGeocodeAt = android.os.SystemClock.elapsedRealtime()
                 val query = URLEncoder.encode(clean, "UTF-8")
                 val url = URL("https://nominatim.openstreetmap.org/search?format=json&q=$query&limit=1&countrycodes=br&addressdetails=1")
