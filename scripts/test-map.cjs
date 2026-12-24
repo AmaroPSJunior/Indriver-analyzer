@@ -33,6 +33,7 @@ const js = html.match(/<script>([\s\S]*?)<\/script>/)[1].replace('${mapProviders
 const compiled = new vm.Script(js); // Catch syntax errors in the actual Kotlin raw-string payload.
 let ready = 0;
 const layers = new Set();
+const activeOverlays = new Set();
 const status = {style: {}, textContent: ''};
 const mapEvents = {};
 const inputEvents = {};
@@ -45,7 +46,7 @@ const fits = [];
 const windowEvents = {};
 let invalidations = 0;
 const addressRequests = new Map();
-const map = {setView() { return this; }, removeLayer(layer) { layers.delete(layer); }, invalidateSize() { invalidations++; }, flyTo() {},
+const map = {setView() { return this; }, removeLayer(layer) { layers.delete(layer); activeOverlays.delete(layer); }, invalidateSize() { invalidations++; }, flyTo() {},
     distance() { return 0; }, fitBounds(bounds, options) { fits.push({bounds,options}); }, getContainer() { return mapContainer; }, on(type, handler) { mapEvents[type] = handler; }};
 const created = [];
 const overlays = [];
@@ -53,7 +54,7 @@ const selections = [];
 let failRoute = false;
 let delayRoute;
 function overlay(kind, options) {
-    const layer = {kind, options, events: {}, addTo() { overlays.push(this); return this; },
+    const layer = {kind, options, events: {}, addTo() { overlays.push(this); activeOverlays.add(this); return this; },
         getLatLng() { return {lat:this.coords[0],lng:this.coords[1]}; }, setLatLng(coords) { this.coords = coords; return this; }, bindPopup() { return this; }, bindTooltip(text) { this.tooltip = text; return this; },
         on(event, fn) { this.events[event] = fn; return this; }, setLatLngs(latlngs) { this.latlngs = latlngs; return this; }, setStyle() {}, bringToFront() {}};
     return layer;
@@ -334,4 +335,38 @@ async function strictBatchTests() {
     assert.equal(overlays.length,before+6,'native IDs cannot expose a geometry the batch rejected');
     delayRoute=null;
 }
-selectionTests().then(viewportTests).then(regionTests).then(strictGeometryTests).then(strictBatchTests).catch(error => { console.error(error); process.exitCode = 1; });
+async function immediateRegionProjectionTests() {
+    const offer = (id, lat, price) => ({regionId:id,pickup:'Rua Teste '+id,dropoff:'Rua Destino '+id,
+        price,pLat:lat,pLng:.001,dLat:lat+.001,dLng:.001});
+    const A=offer('a',.006,11), B=offer('b',.008,22), C=offer('c',.010,33);
+    const response = r => ({json: async()=>({routes:[{geometry:{coordinates:[[r.pLng,r.pLat],[r.dLng,r.dLat]]}}]})});
+    const flush=()=>new Promise(resolve=>setImmediate(resolve));
+    const markers=()=>[...activeOverlays].filter(l=>l.kind==='marker' && l.options.icon.html.includes('ride-marker-container'));
+    context.updateMultiRouteMap('[]');
+    delayRoute=[];
+    context.verifyRegionGeometry('batch-a',[0,0],2000,JSON.stringify([A,B]));
+    delayRoute[0](response(A)); delayRoute[1](response(B));
+    await flush();
+    context.commitRegionGeometry('batch-a',['a','b']);
+    assert.equal(markers().length,2);
+    const removed=markers()[0];
+    context.retainRegionGeometry(['b']);
+    assert.equal(markers().length,1,'obsolete route is removed immediately before new geometry is requested');
+    assert.match(markers()[0].options.icon.html,/22,00/);
+    assert.match(markers()[0].options.icon.html,/#00E5FF/,'survivor becomes first color, matching its new card index');
+    const sent=selections.length;
+    removed.events.click();
+    assert.equal(selections.length,sent,'removed marker cannot open an old ride');
+    context.verifyRegionGeometry('batch-b',[0,0],2000,JSON.stringify([C,B]));
+    assert.equal(markers().length,1,'verified survivor remains while C is pending');
+    context.retainRegionGeometry([]);
+    assert.equal(markers().length,0,'all removed clears immediately');
+    context.verifyRegionGeometry('batch-empty',[0,0],2000,'[]');
+    delayRoute[2](response(C));
+    await flush();
+    context.commitRegionGeometry('batch-b',['c','b']);
+    assert.equal(markers().length,0,'late prior proof cannot resurrect removed offers');
+    delayRoute=null;
+    console.log('Immediate region projection tests passed: remove/reorder, retain survivor, clear all, reject late proof.');
+}
+selectionTests().then(viewportTests).then(regionTests).then(strictGeometryTests).then(strictBatchTests).then(immediateRegionProjectionTests).catch(error => { console.error(error); process.exitCode = 1; });

@@ -1,0 +1,50 @@
+package com.uberanalyzer.service
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class OfferDismissProgressTest {
+    private fun row(key: String, y: Int) = OfferDismissProgress.Row(key, y)
+
+    @Test fun lastSlotRemovalDoesNotPermanentlyBlockNewOffers() {
+        val ledger = OfferDismissProgress<String, String>()
+        ledger.record("third", "window", 300, 10, 100)
+        assertFalse(ledger.observe("window", listOf(row("first", 100), row("second", 200)), 200))
+        assertTrue(ledger.observe("window", listOf(row("first", 100), row("second", 200)), 300))
+        assertFalse(ledger.awaitingProgress)
+    }
+
+    @Test fun replacementInSameSlotUnlocksAfterFreshCapture() {
+        val ledger = OfferDismissProgress<String, String>()
+        ledger.record("first", "window", 100, 10, 100)
+        assertFalse(ledger.observe("window", listOf(row("second", 100)), 100))
+        assertTrue(ledger.observe("window", listOf(row("second", 100)), 150))
+    }
+
+    @Test fun duplicateOrOmittedReadAndCanceledGestureDoNotAuthorizeNext() {
+        val ledger = OfferDismissProgress<String, String>()
+        ledger.record("first", "window", 100, 10, 100)
+        assertFalse(ledger.observe("window", null, 150))
+        assertFalse(ledger.observe("window", listOf(row("first", 100), row("second", 200)), 200))
+        assertFalse(ledger.observe("window", listOf(row("second", 200)), 250))
+        assertFalse(ledger.observe("window", null, 300))
+        assertFalse(ledger.observe("window", listOf(row("second", 200)), 350))
+        assertTrue(ledger.observe("window", listOf(row("second", 200)), 400))
+    }
+
+    @Test fun rotationRequiresTwoConsistentCompleteFreshCaptures() {
+        val ledger = OfferDismissProgress<String, String>()
+        ledger.record("first", "old", 100, 10, 100)
+        assertFalse(ledger.observe("new", listOf(row("second", 100)), 200))
+        assertFalse(ledger.observe("new", listOf(row("third", 100)), 250))
+        assertTrue(ledger.observe("new", listOf(row("third", 100)), 300))
+    }
+
+    @Test fun confirmedEmptyReleasesLedgerButUnknownEmptyDoesNot() {
+        val ledger = OfferDismissProgress<String, String>()
+        ledger.record("last", "window", 100, 10, 100)
+        assertFalse(ledger.observe("window", emptyList(), 200))
+        ledger.confirmEmpty()
+        assertFalse(ledger.awaitingProgress)
+    }
+}

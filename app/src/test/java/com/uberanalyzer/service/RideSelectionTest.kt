@@ -53,4 +53,15 @@ class RideSelectionTest {
             assertNull(RideSelection.findUnique(approximate, listOf(approximate)))
         }
     }
+    @Test fun retainedProjectionUsesLatestOrderAndCurrentMetricsOnly() {
+        data class Card(val identity: RideSelection.Identity, val rate: Double)
+        fun card(n: Int, rate: Double = 1.0) = Card(
+            RideSelection.Identity("Rua Origem Teste $n", "Rua Destino Teste $n", 20.0), rate
+        )
+        val old = listOf(card(1), card(2), card(3))
+        val current = listOf(card(3, 3.0), card(4), card(2, 2.0))
+        assertEquals(listOf(current[0], current[2]), RideSelection.retainPreviouslyVerified(current, old) { it.identity })
+        assertEquals(emptyList<Card>(), RideSelection.retainPreviouslyVerified(listOf(card(4)), old) { it.identity })
+        assertEquals(emptyList<Card>(), RideSelection.retainPreviouslyVerified(listOf(card(2), card(2)), old) { it.identity })
+    }
 }

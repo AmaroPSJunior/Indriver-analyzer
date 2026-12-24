@@ -11,6 +11,16 @@ internal object RideSelection {
 
     data class Identity(val pickup: String, val dropoff: String, val price: Double)
 
+    /** Keep only uniquely proven old offers in the new capture's order, with current metrics. */
+    fun <T> retainPreviouslyVerified(current: List<T>, previous: List<T>, identity: (T) -> Identity): List<T> {
+        val oldKeys = previous.map(identity)
+        val newKeys = current.map(identity)
+        return current.filter { item ->
+            val key = identity(item)
+            findUnique(key, oldKeys) != null && findUnique(key, newKeys) != null
+        }
+    }
+
     fun normalize(address: String): String = Normalizer.normalize(address, Normalizer.Form.NFD)
         .replace(Regex("\\p{M}+"), "")
         .lowercase(Locale.ROOT)

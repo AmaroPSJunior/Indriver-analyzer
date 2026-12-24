@@ -1,12 +1,14 @@
 package com.uberanalyzer.service
 
-/** Choose one removal per fresh scan; equality meets the minimum. */
+/** Decide the entire visible batch, but allow only one removal per fresh scan. */
 internal object AutoHidePolicy {
-    fun firstBelowMinimum(earningsPerKm: List<Double>, minimum: Double, visibleRideCount: Int = earningsPerKm.size): Int? {
-        if (visibleRideCount <= 1) return null
-        if (!minimum.isFinite() || minimum <= 0.0) return null
-        return earningsPerKm.take(3).indexOfFirst {
-            it.isFinite() && it > 0.0 && it < minimum
-        }.takeIf { it >= 0 }
+    fun rejectedPositions(earningsPerKm: List<Double>, minimum: Double, visibleRideCount: Int = earningsPerKm.size): List<Int> {
+        if (visibleRideCount <= 0 || !minimum.isFinite() || minimum <= 0.0) return emptyList()
+        return earningsPerKm.take(3).mapIndexedNotNull { index, rate ->
+            index.takeIf { rate.isFinite() && rate > 0.0 && rate < minimum }
+        }
     }
+
+    fun firstBelowMinimum(earningsPerKm: List<Double>, minimum: Double, visibleRideCount: Int = earningsPerKm.size): Int? =
+        rejectedPositions(earningsPerKm, minimum, visibleRideCount).firstOrNull()
 }
