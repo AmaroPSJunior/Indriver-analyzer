@@ -7,6 +7,8 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
 import android.view.View
 import android.view.WindowManager
 import android.graphics.PixelFormat
@@ -25,7 +27,7 @@ object RideBorderOverlay {
     private var owner: AccessibilityService? = null
     private var generation = 0L
 
-    fun show(service: AccessibilityService, rides: List<InDriverRide>, window: Rect?) {
+    fun show(service: AccessibilityService, rides: List<InDriverRide>, window: Rect?, captureGeneration: Long = 0L, captureAt: Long = 0L) {
         handler.post {
             if (window == null || window.isEmpty || rides.isEmpty()) {
                 clearOnMain()
@@ -60,7 +62,7 @@ object RideBorderOverlay {
                     ).apply { gravity = android.view.Gravity.TOP or android.view.Gravity.START })
                     owner = service
                 }
-                view?.update(Rect(window), markers)
+                view?.update(Rect(window), markers, captureGeneration, captureAt)
                 val thisGeneration = ++generation
                 handler.postDelayed({
                     if (generation == thisGeneration) clearOnMain()
@@ -91,9 +93,22 @@ object RideBorderOverlay {
             strokeWidth = resources.displayMetrics.density * 4f
         }
 
-        fun update(window: Rect, current: List<Marker>) {
+        private var drawGeneration = 0L
+        private var drawCaptureAt = 0L
+        private var reportedGeneration = 0L
+
+        fun update(window: Rect, current: List<Marker>, captureGeneration: Long, captureAt: Long) {
+            if (bounds == window && markers == current) {
+                if (captureGeneration > 0L && reportedGeneration != captureGeneration) {
+                    reportedGeneration = captureGeneration
+                    Log.d("AnalyzerTiming", "gen=$captureGeneration phase=overlay_same elapsed_ms=${SystemClock.elapsedRealtime() - captureAt} offers=${current.size}")
+                }
+                return
+            }
             bounds = window
             markers = current
+            drawGeneration = captureGeneration
+            drawCaptureAt = captureAt
             invalidate()
         }
 
@@ -114,6 +129,10 @@ object RideBorderOverlay {
                 if (right > left && bottom > top) {
                     canvas.drawRoundRect(left, top, right, bottom, radius, radius, paint)
                 }
+            }
+            if (drawGeneration > 0 && drawCaptureAt > 0 && reportedGeneration != drawGeneration) {
+                reportedGeneration = drawGeneration
+                Log.d("AnalyzerTiming", "gen=$drawGeneration phase=overlay_draw elapsed_ms=${SystemClock.elapsedRealtime() - drawCaptureAt} offers=${markers.size}")
             }
         }
     }

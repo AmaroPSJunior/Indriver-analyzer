@@ -21,6 +21,29 @@ class UberAccessibilityService : AccessibilityService() {
     
     private val destinationMemory = com.uberanalyzer.parser.RideDestinationMemory()
     private val executor = Executors.newSingleThreadExecutor()
+    private val captureCycle = CaptureCycle()
+    private var lastCommittedGeneration = 0L
+    private var queuedRequestedAt: Long? = null
+    private val queuedRead = Runnable { requestImmediateInDriverScan() }
+    private data class HistoryBatch(val generation: Long, val throughGeneration: Long,
+        val entries: List<com.uberanalyzer.db.RideHistoryManager.HistoryEntry>,
+        val signature: List<Triple<com.uberanalyzer.model.RideData, Double, String>>)
+    private val historyWriter = BoundedWorkWriter<HistoryBatch>(combine = { older, newer ->
+        // Only adjacent identical observations combine, retaining every timestamp/row.
+        if (older.signature == newer.signature && older.entries.size + newer.entries.size <= 32)
+            older.copy(throughGeneration = newer.throughGeneration, entries = older.entries + newer.entries)
+        else null
+    }) { batch ->
+        val started = android.os.SystemClock.elapsedRealtime()
+        try {
+            com.uberanalyzer.db.RideHistoryManager(applicationContext).saveBatch(batch.entries)
+            Log.d("AnalyzerTiming", "gen=${batch.generation} through_gen=${batch.throughGeneration} phase=history_commit elapsed_ms=${android.os.SystemClock.elapsedRealtime() - started} offers=${batch.entries.size}")
+        } catch (e: Exception) {
+            HistoryDiagnostics.writeFailed(batch.entries.size)
+            Log.w("AnalyzerTiming", "gen=${batch.generation} phase=history_error count=${batch.entries.size}")
+            sendDebugLog("Histórico: falha de gravação de um lote. Consulte o diagnóstico.")
+        }
+    }
     private val destinationFilterExecutor = Executors.newSingleThreadExecutor()
     private val directionWorkers = Executors.newFixedThreadPool(3)
     private val directionBatch = DirectionBatchResolver(directionWorkers)
@@ -42,6 +65,12 @@ class UberAccessibilityService : AccessibilityService() {
     @Volatile private var destinationFilterCheckPending = false
     @Volatile private var nextScanAfter = 0L
     private data class RegionWindow(val id: Int, val packageName: String, val bounds: android.graphics.Rect)
+    private data class CaptureOptions(val token: CaptureCycle.Token, val window: RegionWindow?,
+        val includePhotos: Boolean, val diagnosticTrial: Boolean)
+    private fun timing(capture: CaptureOptions, phase: String, phaseStarted: Long, count: Int? = null) {
+        Log.d("AnalyzerTiming", "gen=${capture.token.generation} phase=$phase elapsed_ms=${android.os.SystemClock.elapsedRealtime() - phaseStarted}" +
+            (count?.let { " offers=$it" } ?: ""))
+    }
     private data class RegionScan(
         val captureAt: Long,
         val screenRevision: Long,
@@ -154,7 +183,7 @@ class UberAccessibilityService : AccessibilityService() {
                           pkg.contains("rubus") || pkg.contains("ubercab") || 
                           pkg.contains("sinet")
 
-        val now = System.currentTimeMillis()
+        val now = android.os.SystemClock.elapsedRealtime()
 
         if (isTargetApp && (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
                 event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
@@ -163,7 +192,20 @@ class UberAccessibilityService : AccessibilityService() {
             if (isExactInDrivePackage(pkg)) regionScreenRevision++
         }
 
-        // Debounce scan calls to prevent CPU & memory overload
+        // Coalesce exact inDrive content events while a read is busy. Do not queue
+        // each event or let events from our own cards/overlay create a feedback loop.
+        if (isExactInDrivePackage(pkg) && (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
+                event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED)) {
+            if (isTaskPending) {
+                captureCycle.requestAnother(now)
+                return
+            }
+            if (!gesturePending && now - lastScanTime < 1500L) {
+                queueLatestRead(now)
+                return
+            }
+        }
+        // Debounce other events to prevent CPU & memory overload
         if (isTaskPending || (now - lastScanTime < 800)) return
 
         if (!isTargetApp) {
@@ -184,70 +226,131 @@ class UberAccessibilityService : AccessibilityService() {
         requestImmediateInDriverScan()
     }
 
-    private fun performInDriverScan() {
-        val targetBounds = findRideWindowBounds(inDriveOnly = true)
+    /** Only window/node inspection and commit run on the main service thread.
+     * OCR and pure parsing receive immutable copied lines and finish before their bitmap is recycled. */
+    private fun performInDriverScan(capture: CaptureOptions) {
+        check(android.os.Looper.myLooper() == scanHandler.looper)
+        val target = capture.window
+        val targetBounds = target?.bounds
         if (targetBounds == null) {
-            try { processInDriverRides(emptyList(), isOcrSource = false) } finally { isTaskPending = false }
+            commitScan(capture, emptyList(), isOcrSource = false, confirmedEmpty = false)
             return
         }
-        // Step 1: Attempt direct ML Kit OCR screen capture if Android 11+
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-            MlKitScreenOcrEngine.captureAndProcessScreen(
-                this,
-                targetBounds,
+            MlKitScreenOcrEngine.captureAndProcessScreen(this, Rect(targetBounds),
                 object : MlKitScreenOcrEngine.OcrResultCallback {
                     override fun onOcrCompleted(
                         extractedText: String, fullImage: android.graphics.Bitmap?,
                         textBlocks: List<MlKitScreenOcrEngine.OcrBlock>,
                         lines: List<MlKitScreenOcrEngine.OcrLine>
                     ) {
+                        // ML Kit callback uses its explicit background executor.
+                        val started = android.os.SystemClock.elapsedRealtime()
                         try {
                             if (destroyed) return
-                            if (targetBounds != findRideWindowBounds(inDriveOnly = true)) {
-                                performFallbackAccessibilityScan()
-                                return
-                            }
+                            timing(capture, "ocr_ready", capture.token.startedAt)
                             val rideLines = lines.filter { it.boundingBox?.let(targetBounds::contains) == true }
-                            val spatial = RideParser.parseInDriverSpatialLines(
-                                rideLines, fullImage, includeAddresslessCards = true
-                            )
-                            // Keep the calibrated experimental parser observational and inside the same window.
-                            if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0 && fullImage != null) {
-                                runCatching {
-                                    val trialLines = rideLines.map { line ->
-                                        com.uberanalyzer.parser.StrictSpatialRideParser.Line(line.text, line.boundingBox?.let {
-                                            com.uberanalyzer.parser.StrictSpatialRideParser.Box(
-                                                it.left.toDouble(), it.top.toDouble(), it.right.toDouble(), it.bottom.toDouble()
-                                            )
-                                        })
-                                    }
-                                    com.uberanalyzer.parser.SpatialParserTrial.compare(
-                                        trialLines, fullImage.width, fullImage.height, spatial.size
-                                    )?.let { report ->
-                                        Log.d("SpatialParserTrial", "legacy=${report.legacyRideCount}, strict=${report.strict.rides.size}, rejected=${report.strict.rejectedCards}")
-                                    }
-                                }.onFailure { Log.w("SpatialParserTrial", "Trial failed without changing the production parser.") }
+                            val spatial = RideParser.parseInDriverSpatialLines(rideLines, fullImage,
+                                includeAddresslessCards = true, includePassengerPhotos = capture.includePhotos)
+                            // Normal installed debug-signed APKs do not pay for the comparative parser.
+                            if (capture.diagnosticTrial && fullImage != null) runCatching {
+                                val trialLines = rideLines.map { line ->
+                                    com.uberanalyzer.parser.StrictSpatialRideParser.Line(line.text, line.boundingBox?.let {
+                                        com.uberanalyzer.parser.StrictSpatialRideParser.Box(
+                                            it.left.toDouble(), it.top.toDouble(), it.right.toDouble(), it.bottom.toDouble())
+                                    })
+                                }
+                                com.uberanalyzer.parser.SpatialParserTrial.compare(
+                                    trialLines, fullImage.width, fullImage.height, spatial.size
+                                )?.let { report ->
+                                    Log.d("SpatialParserTrial", "legacy=${report.legacyRideCount}, strict=${report.strict.rides.size}, rejected=${report.strict.rejectedCards}")
+                                }
+                            }.onFailure { Log.w("SpatialParserTrial", "Trial failed without changing the production parser.") }
+                            timing(capture, "parse", started, spatial.size)
+                            val visibleText = rideLines.joinToString("\n") { it.text }
+                            val needsRecovery = spatial.isEmpty() || spatial.any { !RideCaptureRecovery.hasBothAddresses(it) }
+                            scanHandler.post {
+                                if (!validateScanWindow(capture)) return@post
+                                if (needsRecovery) recoverScan(capture, spatial, visibleText)
+                                else commitScan(capture, spatial, isOcrSource = true,
+                                    confirmedEmpty = CaptureEmptyPolicy.confirmed(visibleText, spatial.size))
                             }
-                            val fallback = if (spatial.isEmpty() || spatial.any { !RideCaptureRecovery.hasBothAddresses(it) }) {
-                                readPositionedAccessibilityRides(targetBounds)
-                            } else emptyList()
-                            val rides = RideCaptureRecovery.resolve(spatial, fallback) {
-                                RideParser.parseInDriverList(rideLines.joinToString(" | ") { it.text })
-                            }
-                            val sourceIsOcr = spatial.isNotEmpty() || fallback.isEmpty()
-                            processInDriverRides(rides, isOcrSource = sourceIsOcr, capturedWindow = targetBounds,
-                                confirmedEmpty = CaptureEmptyPolicy.confirmed(rideLines.joinToString("\n") { it.text }, rides.size))
-                        } finally { isTaskPending = false }
+                        } catch (e: Exception) {
+                            scanHandler.post { if (validateScanWindow(capture)) recoverScan(capture, emptyList(), "") }
+                        }
                     }
 
                     override fun onError(error: Exception) {
-                        try { if (!destroyed) performFallbackAccessibilityScan() } finally { isTaskPending = false }
+                        scanHandler.post { if (validateScanWindow(capture)) recoverScan(capture, emptyList(), "") }
+                    }
+                })
+        } else recoverScan(capture, emptyList(), "")
+    }
+
+    private fun validateScanWindow(capture: CaptureOptions): Boolean {
+        check(android.os.Looper.myLooper() == scanHandler.looper)
+        if (destroyed || !captureCycle.isCurrent(capture.token)) return false
+        // Same physical application window, not merely the same screen bounds.
+        if (capture.window != findRideWindow(inDriveOnly = true)) {
+            timing(capture, "stale_window", capture.token.startedAt)
+            captureCycle.requestAnother(android.os.SystemClock.elapsedRealtime())
+            finishScan(capture)
+            return false
+        }
+        return true
+    }
+
+    private fun recoverScan(capture: CaptureOptions, spatial: List<InDriverRide>, ocrText: String) {
+        check(android.os.Looper.myLooper() == scanHandler.looper)
+        val started = android.os.SystemClock.elapsedRealtime()
+        val lines = capture.window?.let(::readPositionedAccessibilityLines).orEmpty()
+        timing(capture, "read_nodes", started, lines.size)
+        executor.execute {
+            val parsing = android.os.SystemClock.elapsedRealtime()
+            try {
+                val fallback = RideParser.parseInDriverSpatialLines(lines, includeAddresslessCards = true,
+                    includePassengerPhotos = capture.includePhotos)
+                val rides = RideCaptureRecovery.resolve(spatial, fallback) {
+                    RideParser.parseInDriverList(ocrText.replace("\n", " | ")).map {
+                        if (capture.includePhotos) it else it.copy(passengerPhoto = "")
                     }
                 }
-            )
-        } else {
-            try { performFallbackAccessibilityScan() } finally { isTaskPending = false }
+                val confirmedEmpty = CaptureEmptyPolicy.confirmed(
+                    lines.joinToString("\n") { it.text } + "\n" + ocrText, rides.size)
+                timing(capture, "recovery_parse", parsing, rides.size)
+                scanHandler.post {
+                    commitScan(capture, rides, isOcrSource = spatial.isNotEmpty(),
+                        confirmedEmpty = confirmedEmpty)
+                }
+            } catch (e: Exception) {
+                scanHandler.post { commitScan(capture, emptyList(), isOcrSource = false, confirmedEmpty = false) }
+            }
         }
+    }
+
+    private fun commitScan(capture: CaptureOptions, rides: List<InDriverRide>, isOcrSource: Boolean, confirmedEmpty: Boolean) {
+        check(android.os.Looper.myLooper() == scanHandler.looper)
+        if (!validateScanWindow(capture)) return
+        try {
+            if (selectionInvalidatedAt > capture.token.startedAt + 750L) {
+                timing(capture, "stale_revision", capture.token.startedAt)
+                captureCycle.requestAnother(selectionInvalidatedAt)
+                return
+            }
+            lastCommittedGeneration = capture.token.generation
+            val started = android.os.SystemClock.elapsedRealtime()
+            processInDriverRides(rides, isOcrSource, capturedWindow = capture.window?.bounds,
+                confirmedEmpty = confirmedEmpty)
+            timing(capture, "commit", started, rides.size)
+        } finally { finishScan(capture) }
+    }
+
+    private fun finishScan(capture: CaptureOptions) {
+        check(android.os.Looper.myLooper() == scanHandler.looper)
+        if (!captureCycle.isCurrent(capture.token)) return
+        val pending = captureCycle.finish(capture.token)
+        isTaskPending = false
+        if (!destroyed && pending != null) queueLatestRead(pending)
     }
 
     private fun isRidePackage(pkg: String): Boolean =
@@ -259,7 +362,12 @@ class UberAccessibilityService : AccessibilityService() {
 
     private fun findRideWindowBounds(
         inDriveOnly: Boolean = pendingSelection != null, exactInDrive: Boolean = false
-    ): android.graphics.Rect? {
+    ): android.graphics.Rect? = findRideWindow(inDriveOnly, exactInDrive)?.bounds
+
+    private fun findRideWindow(
+        inDriveOnly: Boolean = pendingSelection != null, exactInDrive: Boolean = false
+    ): RegionWindow? {
+        check(android.os.Looper.myLooper() == scanHandler.looper)
         fun matches(pkg: String) = if (exactInDrive) isExactInDrivePackage(pkg)
             else isRidePackage(pkg) && (!inDriveOnly || !pkg.contains("ubercab", true))
         return try {
@@ -267,13 +375,15 @@ class UberAccessibilityService : AccessibilityService() {
                 val root = window.root ?: return@firstNotNullOfOrNull null
                 try {
                     if (matches(root.packageName?.toString().orEmpty())) {
-                        android.graphics.Rect().also { window.getBoundsInScreen(it) }.takeUnless { it.isEmpty }
+                        val bounds = Rect().also { window.getBoundsInScreen(it) }
+                        RegionWindow(window.id, root.packageName.toString(), bounds).takeUnless { it.bounds.isEmpty }
                     } else null
                 } finally { root.recycle() }
             } ?: rootInActiveWindow?.let { root ->
                 try {
                     if (matches(root.packageName?.toString().orEmpty())) {
-                        android.graphics.Rect().also { root.getBoundsInScreen(it) }.takeUnless { it.isEmpty }
+                        val bounds = Rect().also { root.getBoundsInScreen(it) }
+                        RegionWindow(root.windowId, root.packageName.toString(), bounds).takeUnless { it.bounds.isEmpty }
                     } else null
                 } finally { root.recycle() }
             }
@@ -296,34 +406,22 @@ class UberAccessibilityService : AccessibilityService() {
         inDrive.takeUnless { android.graphics.Rect.intersects(it.bounds, analyzer.bounds) }
     }.getOrNull()
 
-    private fun performFallbackAccessibilityScan() {
-        val bounds = findRideWindowBounds(inDriveOnly = true)
-        var visibleText = ""
-        val rides = bounds?.let { window ->
-            readPositionedAccessibilityRides(window) { lines -> visibleText = lines.joinToString("\n") { it.text } }
-        }.orEmpty()
-        processInDriverRides(rides, isOcrSource = false, capturedWindow = bounds,
-            confirmedEmpty = CaptureEmptyPolicy.confirmed(visibleText, rides.size))
-    }
-
-    private fun readPositionedAccessibilityRides(bounds: Rect,
-        onVisibleLines: ((List<MlKitScreenOcrEngine.OcrLine>) -> Unit)? = null): List<InDriverRide> {
+    private fun readPositionedAccessibilityLines(window: RegionWindow): List<MlKitScreenOcrEngine.OcrLine> {
+        check(android.os.Looper.myLooper() == scanHandler.looper)
         val lines = mutableListOf<MlKitScreenOcrEngine.OcrLine>()
         fun readRoot(root: AccessibilityNodeInfo) {
             try {
-                val pkg = root.packageName?.toString().orEmpty()
-                if (isRidePackage(pkg) && !pkg.contains("ubercab", true)) collectPositionedText(root, lines)
+                if (root.packageName?.toString() == window.packageName && root.windowId == window.id)
+                    collectPositionedText(root, lines)
             } finally { root.recycle() }
         }
         return try {
-            val target = windows?.firstOrNull { window -> Rect().also(window::getBoundsInScreen) == bounds }
+            val target = windows?.firstOrNull { it.id == window.id && Rect().also(it::getBoundsInScreen) == window.bounds }
             target?.root?.let(::readRoot)
             if (lines.isEmpty()) rootInActiveWindow?.let(::readRoot)
-            val visible = lines.filter { it.boundingBox?.let(bounds::contains) == true }
+            lines.filter { it.boundingBox?.let(window.bounds::contains) == true }
                 .distinctBy { it.text to it.boundingBox }
-            val parsed = RideParser.parseInDriverSpatialLines(visible, includeAddresslessCards = true)
-            onVisibleLines?.invoke(visible)
-            parsed
+                .map { it.copy(boundingBox = it.boundingBox?.let(::Rect)) }
         } catch (e: Exception) {
             Log.w("UberAccessibility", "Leitura dos elementos da tela falhou (${e.javaClass.simpleName}).")
             emptyList()
@@ -342,6 +440,7 @@ class UberAccessibilityService : AccessibilityService() {
         directionTarget: DirectionPoint? = null,
         confirmedEmpty: Boolean = false
     ): Boolean {
+        check(android.os.Looper.myLooper() == scanHandler.looper)
         if (directionFilterAlreadyChecked && recentRides !== rides) return false
         if (rides.isEmpty()) com.uberanalyzer.overlay.RideBorderOverlay.clear()
         if (!directionFilterAlreadyChecked) {
@@ -506,7 +605,7 @@ class UberAccessibilityService : AccessibilityService() {
         // Region projects after geometry verification. Other displays keep the original limit.
         val mapRides = if (RegionDismissSession.needsVisualScan) detectedRides else capturedRides
         if (RegionDismissSession.needsVisualScan) com.uberanalyzer.overlay.RideBorderOverlay.clear()
-        else com.uberanalyzer.overlay.RideBorderOverlay.show(this, capturedRides, capturedWindow)
+        else com.uberanalyzer.overlay.RideBorderOverlay.show(this, capturedRides, capturedWindow, lastCommittedGeneration, capturedAt)
 
         // Projection is immediate, gestures remain sequential and require a fresh original row.
         scheduleValueDismiss()
@@ -551,6 +650,7 @@ class UberAccessibilityService : AccessibilityService() {
                 putExtra("rides_json", InDriverJsonFormatter.toJsonArray(mapRides).toString())
                 putExtra("region_capture_at", regionCapture?.scan?.captureAt ?: 0L)
                 putExtra("capture_at", capturedAt)
+            putExtra("capture_generation", lastCommittedGeneration)
                 putExtra("direction_filter_verified", directionFilterEnabled && directionFilterVerified)
                 if (directionFilterEnabled && directionFilterVerified) {
                     putExtra("direction_filter_address", directionTargetKey)
@@ -562,9 +662,9 @@ class UberAccessibilityService : AccessibilityService() {
             }
             sendBroadcast(intent)
 
-            // SAVE TO HISTORY DATABASE
-            val db = com.uberanalyzer.db.RideHistoryManager(this)
-            capturedRides.forEach { ride ->
+            // Snapshot once; database work is never on the capture or UI thread.
+            val wallTime = System.currentTimeMillis()
+            val entries = capturedRides.map { ride ->
                 val rideData = com.uberanalyzer.model.RideData(
                     price = ride.price,
                     distanceKm = ride.totalDistanceKm,
@@ -574,7 +674,14 @@ class UberAccessibilityService : AccessibilityService() {
                     pickupAddress = ride.pickupAddress,
                     dropoffAddress = ride.dropoffAddress
                 )
-                db.saveRide(rideData, ride.score, com.uberanalyzer.model.ScoreRating.fromScore(ride.score).name)
+                com.uberanalyzer.db.RideHistoryManager.HistoryEntry(rideData, ride.score,
+                    com.uberanalyzer.model.ScoreRating.fromScore(ride.score).name, wallTime)
+            }
+            val signature = entries.map { Triple(it.ride, it.score, it.rating) }
+            if (!historyWriter.submit(HistoryBatch(lastCommittedGeneration, lastCommittedGeneration, entries, signature))) {
+                HistoryDiagnostics.queueFull(entries.size)
+                Log.w("AnalyzerTiming", "gen=$lastCommittedGeneration phase=history_queue_full count=${entries.size}")
+                sendDebugLog("Histórico ocupado: uma leitura não pôde ser registrada.")
             }
 
             return true
@@ -588,6 +695,7 @@ class UberAccessibilityService : AccessibilityService() {
             setPackage(packageName)
             putExtra("rides_json", InDriverJsonFormatter.toJsonArray(rides).toString())
             putExtra("capture_at", capturedAt)
+            putExtra("capture_generation", lastCommittedGeneration)
             putExtra("direction_pending", true)
             putExtra("direction_filter_address", targetKey)
         })
@@ -600,6 +708,7 @@ class UberAccessibilityService : AccessibilityService() {
             putExtra("rides_json", "[]")
             putExtra("capture_empty_confirmed", true)
             putExtra("capture_at", capturedAt)
+            putExtra("capture_generation", lastCommittedGeneration)
             putExtra("direction_filter_verified", directionVerified)
             if (directionVerified) {
                 putExtra("direction_filter_address", targetKey)
@@ -895,7 +1004,7 @@ class UberAccessibilityService : AccessibilityService() {
             val keys = snapshot.map { RideSelection.Identity(it.pickupAddress, it.dropoffAddress, it.price) }
             val selected = identities.mapNotNull { RideSelection.findUnique(it, keys)?.let(snapshot::get) }
             if (selected.size == identities.size && selected.distinct().size == selected.size)
-                com.uberanalyzer.overlay.RideBorderOverlay.show(this, selected, bounds)
+                com.uberanalyzer.overlay.RideBorderOverlay.show(this, selected, bounds, lastCommittedGeneration, capturedAt)
             else com.uberanalyzer.overlay.RideBorderOverlay.clear()
         }
     }
@@ -959,23 +1068,49 @@ class UberAccessibilityService : AccessibilityService() {
         regionCapture = null
         scanHandler.postDelayed({ if (!destroyed) requestImmediateInDriverScan() }, 1300L)
     }
+    private fun queueLatestRead(requestedAt: Long) {
+        check(android.os.Looper.myLooper() == scanHandler.looper)
+        queuedRequestedAt = maxOf(queuedRequestedAt ?: requestedAt, requestedAt)
+        scanHandler.removeCallbacks(queuedRead)
+        val now = android.os.SystemClock.elapsedRealtime()
+        scanHandler.postDelayed(queuedRead, (maxOf(lastScanTime + 1500L, nextScanAfter) - now).coerceAtLeast(1L))
+    }
+
     @Synchronized
     fun requestImmediateInDriverScan() {
-        val now = System.currentTimeMillis()
-        if (destroyed || gesturePending || android.os.SystemClock.elapsedRealtime() < nextScanAfter || isTaskPending || (now - lastScanTime < 1500)) return
+        if (android.os.Looper.myLooper() != scanHandler.looper) {
+            scanHandler.post { requestImmediateInDriverScan() }
+            return
+        }
+        val now = android.os.SystemClock.elapsedRealtime()
+        val requested = queuedRequestedAt ?: now
+        queuedRequestedAt = null
+        if (destroyed || gesturePending) return
+        if (isTaskPending) {
+            captureCycle.requestAnother(requested)
+            return
+        }
+        if (now < nextScanAfter || now - lastScanTime < 1500L) {
+            queueLatestRead(requested)
+            return
+        }
+        val token = captureCycle.begin(now, requested) ?: return
         lastScanTime = now
         isTaskPending = true
-        scanStartedAt = android.os.SystemClock.elapsedRealtime()
+        scanStartedAt = now
+        val settings = com.uberanalyzer.settings.SettingsManager(this)
+        val options = CaptureOptions(token, findRideWindow(inDriveOnly = true), settings.getShowPassengerPhoto(),
+            settings.getSpatialParserDiagnosticEnabled() &&
+                applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0)
         regionScan = RegionDismissSession.active?.let { active ->
             findRegionWindow()?.let { RegionScan(scanStartedAt, regionScreenRevision, active, it) }
         }
-        executor.execute {
-            try {
-                performInDriverScan()
-            } catch (e: Exception) {
-                Log.e("UberAccessibility", "Erro no scan manual: ${e.message}", e)
-                isTaskPending = false
-            }
+        timing(options, "event_to_scan", token.requestedAt)
+        try {
+            performInDriverScan(options)
+        } catch (e: Exception) {
+            Log.w("AnalyzerTiming", "gen=${token.generation} phase=scan_error")
+            finishScan(options)
         }
     }
 
@@ -1000,6 +1135,8 @@ class UberAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         destroyed = true
+        captureCycle.invalidate()
+        isTaskPending = false
         regionCapture = null
         regionScan = null
         regionHold = null
@@ -1007,6 +1144,7 @@ class UberAccessibilityService : AccessibilityService() {
         pendingSelection = null
         scanHandler.removeCallbacksAndMessages(null)
         executor.shutdownNow()
+        historyWriter.close()
         destinationFilterExecutor.shutdownNow()
         directionWorkers.shutdownNow()
         super.onDestroy()

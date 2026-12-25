@@ -98,6 +98,9 @@ class SettingsManager(context: Context) {
     fun getMaxRoutes(): Int = prefs.getInt(KEY_MAX_ROUTES_VALUE, DEFAULT_MAX_ROUTES).coerceIn(1, 4)
     fun setMaxRoutes(value: Int) = prefs.edit().putInt(KEY_MAX_ROUTES_VALUE, value.coerceIn(1, 4)).apply()
 
+    fun getSpatialParserDiagnosticEnabled(): Boolean = prefs.getBoolean("spatial_parser_diagnostic_enabled", false)
+    fun setSpatialParserDiagnosticEnabled(enabled: Boolean) = prefs.edit().putBoolean("spatial_parser_diagnostic_enabled", enabled).apply()
+
     fun getShowPassengerPhoto(): Boolean = prefs.getBoolean(KEY_SHOW_PASSENGER_PHOTO, true)
     fun setShowPassengerPhoto(value: Boolean) = prefs.edit().putBoolean(KEY_SHOW_PASSENGER_PHOTO, value).apply()
 

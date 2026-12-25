@@ -71,22 +71,39 @@ class RideHistoryManager(context: Context) : SQLiteOpenHelper(context, DATABASE_
         }
     }
 
+    data class HistoryEntry(val ride: RideData, val score: Double, val rating: String, val capturedWallTime: Long)
+
     fun saveRide(ride: RideData, score: Double, rating: String) {
-        val db = this.writableDatabase
-        val values = ContentValues().apply {
-            put(COLUMN_TIME, System.currentTimeMillis())
-            put(COLUMN_PRICE, ride.price)
-            put(COLUMN_DIST, ride.distanceKm)
-            put(COLUMN_DURATION, ride.timeMin)
-            put(COLUMN_CAT, ride.category.displayName)
-            put(COLUMN_SCORE, score)
-            put(COLUMN_RATING, rating)
-            put(COLUMN_RAW, ride.raw)
-            put(COLUMN_LAT, ride.lat)
-            put(COLUMN_LON, ride.lon)
+        saveBatch(listOf(HistoryEntry(ride, score, rating, System.currentTimeMillis())))
+    }
+
+    /** One database open/transaction for an immutable observed batch, on the writer thread. */
+    fun saveBatch(entries: List<HistoryEntry>) {
+        if (entries.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            entries.forEach { entry ->
+                val ride = entry.ride
+                val values = ContentValues().apply {
+                    put(COLUMN_TIME, entry.capturedWallTime)
+                    put(COLUMN_PRICE, ride.price)
+                    put(COLUMN_DIST, ride.distanceKm)
+                    put(COLUMN_DURATION, ride.timeMin)
+                    put(COLUMN_CAT, ride.category.displayName)
+                    put(COLUMN_SCORE, entry.score)
+                    put(COLUMN_RATING, entry.rating)
+                    put(COLUMN_RAW, ride.raw)
+                    put(COLUMN_LAT, ride.lat)
+                    put(COLUMN_LON, ride.lon)
+                }
+                db.insertOrThrow(TABLE_RIDES, null, values)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+            close()
         }
-        db.insert(TABLE_RIDES, null, values)
-        db.close()
     }
 
     fun getAllRides(): List<RideRecord> {

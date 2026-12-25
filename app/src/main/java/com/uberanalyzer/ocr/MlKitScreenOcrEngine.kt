@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import android.view.Display
 import com.google.mlkit.vision.common.InputImage
@@ -58,7 +59,7 @@ object MlKitScreenOcrEngine {
         window: Rect,
         callback: OcrResultCallback
     ) {
-        val now = System.currentTimeMillis()
+        val now = SystemClock.elapsedRealtime()
         if (isProcessing || (now - lastCaptureTime < CAPTURE_COOLDOWN_MS)) {
             callback.onError(IllegalStateException("OCR ocupado ou em cooldown"))
             return
@@ -139,12 +140,14 @@ object MlKitScreenOcrEngine {
         }
         try {
             requireNotNull(clip) { "Janela de corridas fora da captura." }
+            val ocrStartedAt = SystemClock.elapsedRealtime()
             val cropped = Bitmap.createBitmap(fullBitmap, clip.left, clip.top,
                 clip.right - clip.left, clip.bottom - clip.top)
             region = cropped
             recognizer.process(InputImage.fromBitmap(cropped, 0))
-                .addOnSuccessListener { visionText ->
+                .addOnSuccessListener(ocrExecutor) { visionText ->
                     try {
+                        Log.d("AnalyzerTiming", "phase=ocr_model elapsed_ms=${SystemClock.elapsedRealtime() - ocrStartedAt}")
                         val blocks = visionText.textBlocks.map { OcrBlock(it.text, screenBox(it.boundingBox)) }
                         val lines = visionText.textBlocks.flatMap { block -> block.lines }
                             .map { OcrLine(it.text, screenBox(it.boundingBox)) }
@@ -158,7 +161,7 @@ object MlKitScreenOcrEngine {
                         recycle()
                     }
                 }
-                .addOnFailureListener { e ->
+                .addOnFailureListener(ocrExecutor) { e ->
                     isProcessing = false
                     recycle()
                     Log.e(TAG, "Falha do ML Kit (${e.javaClass.simpleName}).")
