@@ -54,5 +54,24 @@ class UpdateRecoveryPolicyTest {
         assertFalse(UpdateRecoveryPolicy.isCurrentQuery(8, -1))
         assertFalse(UpdateRecoveryPolicy.isCurrentQuery(8, 9))
         assertFalse(UpdateRecoveryPolicy.isCurrentQuery(-1, -1))
+        // Even when remove throws, the old successful query must not start installation.
+        assertFalse(UpdateRecoveryPolicy.isCurrentQuery(8, 8, cancelRequested = true))
+    }
+
+    @Test fun timedOutQueryBlocksSuccessorUntilActualCompletion() {
+        val gate = DownloadQueryGate()
+        val old = gate.tryStart(8, 100)!!
+        // User canceled ID 8; provider query can still be stuck. No new worker is queued.
+        repeat(100) { assertNull(gate.tryStart(9, 100 + UpdateRecoveryPolicy.QUERY_WAIT_MS + it)) }
+        assertEquals(old, gate.current())
+        assertTrue(gate.complete(old))
+        val next = gate.tryStart(9, 20000)!!
+        assertFalse(gate.complete(old))
+        assertFalse(gate.isLatest(old))
+        assertTrue(gate.isLatest(next))
+        assertEquals(next, gate.current())
+        assertFalse(UpdateRecoveryPolicy.isCurrentQuery(old.downloadId, next.downloadId))
+        assertTrue(gate.complete(next))
+        assertNull(gate.current())
     }
 }

@@ -32,6 +32,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.content.FileProvider
 import com.uberanalyzer.update.AppRelease
+import com.uberanalyzer.update.DownloadQueryGate
 import com.uberanalyzer.update.ReleaseClient
 import com.uberanalyzer.update.ReleasePolicy
 import com.uberanalyzer.update.UpdateRecoveryPolicy
@@ -46,6 +47,9 @@ import java.util.concurrent.Executors
 /** DownloadManager owns the download; this screen resumes it after recreation or reopening. */
 class AppUpdateActivity : ThemedActivity() {
     companion object {
+        // A blocked provider must not accumulate a new querying thread per recreated Activity.
+        private val queryWorker = Executors.newSingleThreadExecutor()
+        private val queryGate = DownloadQueryGate()
         fun open(from: android.app.Activity) {
             (from.application as? AnalyzerApplication)?.suppressForegroundOffer()
             from.startActivity(Intent(from, AppUpdateActivity::class.java))
@@ -53,7 +57,6 @@ class AppUpdateActivity : ThemedActivity() {
     }
     private val handler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
-    private val queryWorker = Executors.newSingleThreadExecutor()
     private val prefs by lazy { getSharedPreferences("app_update", MODE_PRIVATE) }
     private val downloads by lazy { getSystemService(DOWNLOAD_SERVICE) as DownloadManager }
     private enum class Phase {
@@ -90,9 +93,6 @@ class AppUpdateActivity : ThemedActivity() {
     private var started = false
     private var readyToInstall = false
     private var validatedId = -1L
-    private var queryInFlight = false
-    private var queryStartedAt = 0L
-    private var queryingId = -1L
     private var cancelingId = -1L
     private var lastProgressBytes = -1L
     private var lastProgressAt = 0L
@@ -101,6 +101,8 @@ class AppUpdateActivity : ThemedActivity() {
     private val queryTimeout = Runnable { presentSlowQuery() }
     private val externalPoll = Runnable { reconcileExternalFlow() }
     private val downloadId: Long get() = prefs.getLong("download_id", -1L)
+    private fun isCancelRequested(id: Long = downloadId): Boolean =
+        id >= 0L && prefs.getLong("cancel_requested", -1L) == id
     private val externalPhase: ExternalPhase?
         get() = prefs.getString("external_phase", null)?.let { runCatching { ExternalPhase.valueOf(it) }.getOrNull() }
     private var externalLauncher: ActivityResultLauncher<Intent>? = null
@@ -254,6 +256,10 @@ class AppUpdateActivity : ThemedActivity() {
                     reconcileExternalFlow()
                     return@setOnClickListener
                 }
+                if (isCancelRequested()) {
+                    cancelDownload()
+                    return@setOnClickListener
+                }
                 prefs.edit().remove("retry_phase").commit()
                 if (readyToInstall) {
                     install()
@@ -324,7 +330,7 @@ class AppUpdateActivity : ThemedActivity() {
         super.onResume()
         refreshInstalledLabel()
         resumed = true
-        if (reconcileInstalledDownload() || reconcileExternalFlow() || reconcileRetryState() || resumePendingCancel()) return
+        if (reconcileInstalledDownload() || reconcileExternalFlow() || resumePendingCancel() || reconcileRetryState()) return
         if (readyToInstall && UpdateRecoveryPolicy.isCurrentQuery(validatedId, downloadId)) {
             show(Phase.READY, "Arquivo verificado. Confirme a instalação no Android.", "Instalar atualização")
             return
@@ -434,7 +440,6 @@ class AppUpdateActivity : ThemedActivity() {
         externalLauncher?.unregister()
         externalLauncher = null
         worker.shutdownNow()
-        queryWorker.shutdownNow()
         super.onDestroy()
     }
 
@@ -506,7 +511,7 @@ class AppUpdateActivity : ThemedActivity() {
         action.visibility = if (primary == null) View.GONE else View.VISIBLE
         if (primary != null) action.text = primary
         action.isEnabled = !busy
-        cancel.visibility = if (canCancel && downloadId != -1L) View.VISIBLE else View.GONE
+        cancel.visibility = if (canCancel && downloadId != -1L && !isCancelRequested()) View.VISIBLE else View.GONE
         cancel.isEnabled = !busy && downloadId != -1L
     }
 
@@ -565,9 +570,9 @@ class AppUpdateActivity : ThemedActivity() {
     private data class DownloadQuery(val observation: QueryObservation, val state: DownloadState? = null)
 
     private fun presentSlowQuery() {
-        if (!queryInFlight || !resumed || busy || externalPhase != null ||
-            !UpdateRecoveryPolicy.isCurrentQuery(queryingId, downloadId)) return
-        val remaining = UpdateRecoveryPolicy.QUERY_WAIT_MS - (SystemClock.elapsedRealtime() - queryStartedAt)
+        val active = queryGate.current() ?: return
+        if (!resumed || busy || externalPhase != null || downloadId < 0L || isCancelRequested()) return
+        val remaining = UpdateRecoveryPolicy.QUERY_WAIT_MS - (SystemClock.elapsedRealtime() - active.startedAt)
         if (remaining > 0) {
             handler.removeCallbacks(queryTimeout)
             handler.postDelayed(queryTimeout, remaining)
@@ -579,13 +584,15 @@ class AppUpdateActivity : ThemedActivity() {
 
     /** DownloadManager owns byte/range resumption. One query may be in flight; never queue retries. */
     private fun queryDownload(id: Long) {
-        if (queryInFlight) {
+        if (isCancelRequested(id)) return
+        val lease = queryGate.tryStart(id, SystemClock.elapsedRealtime())
+        if (lease == null) {
             presentSlowQuery()
+            // The old Activity may no longer be alive to post its callback. Check the gate
+            // without submitting another provider call or creating another thread.
+            if (resumed) handler.postDelayed(poll, 700L)
             return
         }
-        queryInFlight = true
-        queryingId = id
-        queryStartedAt = SystemClock.elapsedRealtime()
         handler.removeCallbacks(queryTimeout)
         handler.postDelayed(queryTimeout, UpdateRecoveryPolicy.QUERY_WAIT_MS)
         queryWorker.execute {
@@ -605,12 +612,13 @@ class AppUpdateActivity : ThemedActivity() {
                     }
                 }
             }.getOrElse { DownloadQuery(QueryObservation.EXCEPTION) }
+            queryGate.complete(lease)
             handler.post {
-                queryInFlight = false
-                queryingId = -1L
-                handler.removeCallbacks(queryTimeout)
-                if (isDestroyed || isFinishing || !resumed || busy || externalPhase != null) return@post
-                if (!UpdateRecoveryPolicy.isCurrentQuery(id, downloadId)) {
+                // An older completion may deliver after the foreground started a new lease.
+                if (queryGate.current() == null) handler.removeCallbacks(queryTimeout)
+                if (isDestroyed || isFinishing || !resumed || busy || externalPhase != null || isCancelRequested() ||
+                    !queryGate.isLatest(lease)) return@post
+                if (!UpdateRecoveryPolicy.isCurrentQuery(id, downloadId, isCancelRequested(id))) {
                     // A canceled/replaced attempt cannot advance or clear its successor.
                     if (downloadId != -1L && externalPhase == null) handler.post(poll)
                     return@post
@@ -691,6 +699,10 @@ class AppUpdateActivity : ThemedActivity() {
 
     private fun startDownload(release: AppRelease) {
         if (busy || cancelingId != -1L || downloadId != -1L) return
+        if (queryGate.current() != null) {
+            show(Phase.ERROR, "Uma consulta anterior do Android ainda está em andamento. Não iniciaremos outro download até ela terminar.", "Tentar novamente")
+            return
+        }
         if (!ReleasePolicy.isNewer(release.tag, installedCode())) {
             candidate = null
             show(Phase.CURRENT, "Seu aplicativo já está atualizado.")
@@ -739,6 +751,7 @@ class AppUpdateActivity : ThemedActivity() {
 
     @Suppress("DEPRECATION")
     private fun validateAndInstall() {
+        if (isCancelRequested()) return
         val tag = prefs.getString("tag", "").orEmpty()
         if (ReleasePolicy.versionCode(tag) == null) {
             clearDownload()
@@ -774,7 +787,7 @@ class AppUpdateActivity : ThemedActivity() {
                 "O APK não é uma atualização compatível com esta instalação (versão, app ou assinatura diferente)."
             }
             check((archive.applicationInfo?.minSdkVersion ?: Int.MAX_VALUE) <= Build.VERSION.SDK_INT) { "Esta atualização exige uma versão mais recente do Android." }
-        }, failure = { clearDownload() }, stillCurrent = { UpdateRecoveryPolicy.isCurrentQuery(id, downloadId) }) {
+        }, failure = { clearDownload() }, stillCurrent = { UpdateRecoveryPolicy.isCurrentQuery(id, downloadId, isCancelRequested(id)) }) {
             validatedId = id
             readyToInstall = true
             if (resumed && hasWindowFocus()) install()
@@ -784,7 +797,7 @@ class AppUpdateActivity : ThemedActivity() {
 
     @Suppress("DEPRECATION")
     private fun install() {
-        if (externalPhase != null || !resumed) return
+        if (externalPhase != null || !resumed || isCancelRequested()) return
         if (!readyToInstall || !UpdateRecoveryPolicy.isCurrentQuery(validatedId, downloadId)) {
             readyToInstall = false
             resumeDownloadOrCheck()
@@ -832,8 +845,11 @@ class AppUpdateActivity : ThemedActivity() {
     /** An explicit cancellation may itself need Binder I/O. Keep the request ID until confirmed. */
     private fun resumePendingCancel(): Boolean {
         val id = downloadId
-        if (id < 0L || prefs.getLong("cancel_requested", -1L) != id) return false
-        if (cancelingId == -1L && !busy) cancelDownload()
+        if (!isCancelRequested(id)) return false
+        if (prefs.getBoolean("cancel_failed", false)) {
+            show(Phase.ERROR, "O Android não confirmou o cancelamento. A atualização continua bloqueada; tente cancelar novamente.",
+                "Tentar cancelar")
+        } else if (cancelingId == -1L && !busy) cancelDownload()
         else show(Phase.WAITING_DOWNLOAD, "Aguardando confirmação do Android. Você pode voltar e retornar depois.",
             waitTitle = "Cancelando download")
         return true
@@ -842,7 +858,7 @@ class AppUpdateActivity : ThemedActivity() {
     private fun cancelDownload() {
         val id = downloadId
         if (id < 0L || busy || cancelingId != -1L || externalPhase != null) return
-        if (!prefs.edit().putLong("cancel_requested", id).commit()) {
+        if (!prefs.edit().putLong("cancel_requested", id).putBoolean("cancel_failed", false).commit()) {
             show(Phase.ERROR, "Não foi possível registrar o cancelamento. Tente novamente.")
             return
         }
@@ -851,14 +867,20 @@ class AppUpdateActivity : ThemedActivity() {
         cancelingId = id
         show(Phase.WAITING_DOWNLOAD, "Aguardando confirmação do Android. Você pode voltar e retornar depois.",
             waitTitle = "Cancelando download")
-        background(task = { downloads.remove(id) }, failure = {
-            prefs.edit().remove("cancel_requested").commit()
+        background(task = { runCatching { downloads.remove(id) } },
+            stillCurrent = { UpdateRecoveryPolicy.isCurrentQuery(id, downloadId).also { if (!it) cancelingId = -1L } }) { result ->
             cancelingId = -1L
-        }, stillCurrent = { UpdateRecoveryPolicy.isCurrentQuery(id, downloadId) }) {
-            cancelingId = -1L
-            // Zero also means it had already been removed; this exact ID cannot be reused.
-            clearDownload(removeFromManager = false)
-            show(Phase.CANCELLED, "Você pode consultar novamente quando quiser.")
+            if (result.isSuccess) {
+                // Zero also means it had already been removed; this exact ID cannot be reused.
+                clearDownload(removeFromManager = false)
+                show(Phase.CANCELLED, "Você pode consultar novamente quando quiser.")
+            } else {
+                // Never let a previously started successful query launch the installer after
+                // the user canceled (even if the Android provider could not remove the row).
+                prefs.edit().putBoolean("cancel_failed", true).commit()
+                show(Phase.ERROR, "O Android não confirmou o cancelamento. A instalação foi bloqueada; tente cancelar novamente.",
+                    "Tentar cancelar")
+            }
         }
     }
 

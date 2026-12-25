@@ -29,6 +29,24 @@ internal object UpdateRecoveryPolicy {
     fun isStalled(lastProgressAt: Long, now: Long): Boolean =
         lastProgressAt > 0 && now >= lastProgressAt && now - lastProgressAt >= DOWNLOAD_STALL_MS
 
-    fun isCurrentQuery(requestId: Long, currentId: Long): Boolean =
-        requestId >= 0 && requestId == currentId
+    fun isCurrentQuery(requestId: Long, currentId: Long, cancelRequested: Boolean = false): Boolean =
+        requestId >= 0 && requestId == currentId && !cancelRequested
+}
+
+/** One process-wide lease, including across Activity recreation and a stuck provider query. */
+internal class DownloadQueryGate {
+    data class Lease(val token: Long, val downloadId: Long, val startedAt: Long)
+    private var active: Lease? = null
+    private var sequence = 0L
+    @Synchronized fun current(): Lease? = active
+    @Synchronized fun isLatest(lease: Lease): Boolean = lease.token == sequence
+    @Synchronized fun tryStart(downloadId: Long, now: Long): Lease? {
+        if (active != null || downloadId < 0L) return null
+        return Lease(++sequence, downloadId, now).also { active = it }
+    }
+    @Synchronized fun complete(lease: Lease): Boolean {
+        if (active != lease) return false
+        active = null
+        return true
+    }
 }
