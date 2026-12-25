@@ -41,6 +41,14 @@ class UpdateRecoveryPolicyTest {
         assertFalse(UpdateRecoveryPolicy.isStalled(0, 100000))
     }
 
+    @Test fun onlyConfirmedMissingOrTerminalFailureClearsDownload() {
+        assertFalse(UpdateRecoveryPolicy.shouldClearDownload(UpdateRecoveryPolicy.QueryObservation.NULL_CURSOR))
+        assertFalse(UpdateRecoveryPolicy.shouldClearDownload(UpdateRecoveryPolicy.QueryObservation.EXCEPTION))
+        assertFalse(UpdateRecoveryPolicy.shouldClearDownload(UpdateRecoveryPolicy.QueryObservation.AVAILABLE))
+        assertTrue(UpdateRecoveryPolicy.shouldClearDownload(UpdateRecoveryPolicy.QueryObservation.EMPTY_CURSOR))
+        assertTrue(UpdateRecoveryPolicy.shouldClearDownload(UpdateRecoveryPolicy.QueryObservation.FAILED))
+    }
+
     @Test fun staleQueryCannotCompleteCanceledOrReplacedDownload() {
         assertTrue(UpdateRecoveryPolicy.isCurrentQuery(8, 8))
         assertFalse(UpdateRecoveryPolicy.isCurrentQuery(8, -1))

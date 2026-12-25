@@ -37,6 +37,7 @@ import com.uberanalyzer.update.ReleasePolicy
 import com.uberanalyzer.update.UpdateRecoveryPolicy
 import com.uberanalyzer.update.UpdateRecoveryPolicy.ExternalPhase
 import com.uberanalyzer.update.UpdateRecoveryPolicy.Outcome
+import com.uberanalyzer.update.UpdateRecoveryPolicy.QueryObservation
 import java.io.File
 import java.security.MessageDigest
 import java.util.UUID
@@ -52,6 +53,7 @@ class AppUpdateActivity : ThemedActivity() {
     }
     private val handler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
+    private val queryWorker = Executors.newSingleThreadExecutor()
     private val prefs by lazy { getSharedPreferences("app_update", MODE_PRIVATE) }
     private val downloads by lazy { getSystemService(DOWNLOAD_SERVICE) as DownloadManager }
     private enum class Phase {
@@ -89,10 +91,14 @@ class AppUpdateActivity : ThemedActivity() {
     private var readyToInstall = false
     private var validatedId = -1L
     private var queryInFlight = false
+    private var queryStartedAt = 0L
+    private var queryingId = -1L
+    private var cancelingId = -1L
     private var lastProgressBytes = -1L
     private var lastProgressAt = 0L
     private var lastProgressId = -1L
     private val poll = Runnable { resumeDownloadOrCheck() }
+    private val queryTimeout = Runnable { presentSlowQuery() }
     private val externalPoll = Runnable { reconcileExternalFlow() }
     private val downloadId: Long get() = prefs.getLong("download_id", -1L)
     private val externalPhase: ExternalPhase?
@@ -262,9 +268,7 @@ class AppUpdateActivity : ThemedActivity() {
             text = "Cancelar download"
             setOnClickListener {
                 if (busy || downloadId == -1L || externalPhase != null) return@setOnClickListener
-                handler.removeCallbacks(poll)
-                clearDownload()
-                show(Phase.CANCELLED, "Você pode consultar novamente quando quiser.")
+                cancelDownload()
             }
         }
         card.addView(action, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
@@ -320,7 +324,7 @@ class AppUpdateActivity : ThemedActivity() {
         super.onResume()
         refreshInstalledLabel()
         resumed = true
-        if (reconcileInstalledDownload() || reconcileExternalFlow() || reconcileRetryState()) return
+        if (reconcileInstalledDownload() || reconcileExternalFlow() || reconcileRetryState() || resumePendingCancel()) return
         if (readyToInstall && UpdateRecoveryPolicy.isCurrentQuery(validatedId, downloadId)) {
             show(Phase.READY, "Arquivo verificado. Confirme a instalação no Android.", "Instalar atualização")
             return
@@ -334,6 +338,7 @@ class AppUpdateActivity : ThemedActivity() {
     override fun onPause() {
         resumed = false
         handler.removeCallbacks(poll)
+        handler.removeCallbacks(queryTimeout)
         handler.removeCallbacks(externalPoll)
         super.onPause()
     }
@@ -429,6 +434,7 @@ class AppUpdateActivity : ThemedActivity() {
         externalLauncher?.unregister()
         externalLauncher = null
         worker.shutdownNow()
+        queryWorker.shutdownNow()
         super.onDestroy()
     }
 
@@ -532,7 +538,7 @@ class AppUpdateActivity : ThemedActivity() {
     private fun resumeDownloadOrCheck() {
         if (busy || externalPhase != null) return
         handler.removeCallbacks(poll)
-        if (reconcileInstalledDownload()) return
+        if (reconcileInstalledDownload() || resumePendingCancel()) return
         val id = downloadId
         if (id == -1L) {
             val available = candidate
@@ -556,40 +562,71 @@ class AppUpdateActivity : ThemedActivity() {
     }
 
     private data class DownloadState(val status: Int, val reason: Int, val done: Long, val total: Long)
+    private data class DownloadQuery(val observation: QueryObservation, val state: DownloadState? = null)
 
-    /** DownloadManager owns byte/range resumption. Query its database off the UI thread. */
+    private fun presentSlowQuery() {
+        if (!queryInFlight || !resumed || busy || externalPhase != null ||
+            !UpdateRecoveryPolicy.isCurrentQuery(queryingId, downloadId)) return
+        val remaining = UpdateRecoveryPolicy.QUERY_WAIT_MS - (SystemClock.elapsedRealtime() - queryStartedAt)
+        if (remaining > 0) {
+            handler.removeCallbacks(queryTimeout)
+            handler.postDelayed(queryTimeout, remaining)
+            return
+        }
+        show(Phase.WAITING_DOWNLOAD, "O Android ainda não respondeu à consulta. O download não foi apagado; aguarde ou cancele.",
+            label = "Verificar agora", waitTitle = "Aguardando o Android")
+    }
+
+    /** DownloadManager owns byte/range resumption. One query may be in flight; never queue retries. */
     private fun queryDownload(id: Long) {
-        if (queryInFlight) return
+        if (queryInFlight) {
+            presentSlowQuery()
+            return
+        }
         queryInFlight = true
-        worker.execute {
+        queryingId = id
+        queryStartedAt = SystemClock.elapsedRealtime()
+        handler.removeCallbacks(queryTimeout)
+        handler.postDelayed(queryTimeout, UpdateRecoveryPolicy.QUERY_WAIT_MS)
+        queryWorker.execute {
             val result = runCatching {
-                downloads.query(DownloadManager.Query().setFilterById(id)).use { cursor ->
-                    if (cursor == null || !cursor.moveToFirst()) null else DownloadState(
-                        cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)),
-                        cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON)),
-                        cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)),
-                        cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)))
+                val cursor = downloads.query(DownloadManager.Query().setFilterById(id))
+                if (cursor == null) DownloadQuery(QueryObservation.NULL_CURSOR)
+                else cursor.use {
+                    if (!it.moveToFirst()) DownloadQuery(QueryObservation.EMPTY_CURSOR)
+                    else {
+                        val state = DownloadState(
+                            it.getInt(it.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)),
+                            it.getInt(it.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON)),
+                            it.getLong(it.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)),
+                            it.getLong(it.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)))
+                        DownloadQuery(if (state.status == DownloadManager.STATUS_FAILED) QueryObservation.FAILED
+                            else QueryObservation.AVAILABLE, state)
+                    }
                 }
-            }
+            }.getOrElse { DownloadQuery(QueryObservation.EXCEPTION) }
             handler.post {
                 queryInFlight = false
+                queryingId = -1L
+                handler.removeCallbacks(queryTimeout)
                 if (isDestroyed || isFinishing || !resumed || busy || externalPhase != null) return@post
                 if (!UpdateRecoveryPolicy.isCurrentQuery(id, downloadId)) {
                     // A canceled/replaced attempt cannot advance or clear its successor.
                     if (downloadId != -1L && externalPhase == null) handler.post(poll)
                     return@post
                 }
-                result.fold({ current -> presentDownloadState(current) }, {
-                    show(Phase.ERROR, "Não foi possível consultar o download. O progresso foi mantido; tente novamente.")
-                })
+                presentDownloadState(result)
             }
         }
     }
 
-    private fun presentDownloadState(current: DownloadState?) {
+    private fun presentDownloadState(query: DownloadQuery) {
+        val current = query.state
         if (current == null) {
-            clearDownload()
-            show(Phase.ERROR, "O download não está mais disponível. Tente novamente.")
+            if (UpdateRecoveryPolicy.shouldClearDownload(query.observation)) {
+                clearDownload(removeFromManager = false)
+                show(Phase.ERROR, "O download não está mais disponível. Tente novamente.")
+            } else show(Phase.ERROR, "Não foi possível consultar o download. O progresso foi mantido; tente novamente.")
             return
         }
         when (current.status) {
@@ -604,7 +641,7 @@ class AppUpdateActivity : ThemedActivity() {
                     DownloadManager.ERROR_TOO_MANY_REDIRECTS -> "O servidor ou a conexão interrompeu o download. Tente novamente."
                     else -> "O download falhou (código ${current.reason}). Tente novamente."
                 }
-                clearDownload()
+                if (UpdateRecoveryPolicy.shouldClearDownload(query.observation)) clearDownload()
                 show(Phase.ERROR, reason)
             }
             DownloadManager.STATUS_PAUSED, DownloadManager.STATUS_PENDING, DownloadManager.STATUS_RUNNING -> {
@@ -653,7 +690,7 @@ class AppUpdateActivity : ThemedActivity() {
     }
 
     private fun startDownload(release: AppRelease) {
-        if (busy || downloadId != -1L) return
+        if (busy || cancelingId != -1L || downloadId != -1L) return
         if (!ReleasePolicy.isNewer(release.tag, installedCode())) {
             candidate = null
             show(Phase.CURRENT, "Seu aplicativo já está atualizado.")
@@ -792,13 +829,48 @@ class AppUpdateActivity : ThemedActivity() {
         checkNotNull(externalLauncher).launch(intent)
     }
 
-    private fun clearDownload() {
+    /** An explicit cancellation may itself need Binder I/O. Keep the request ID until confirmed. */
+    private fun resumePendingCancel(): Boolean {
+        val id = downloadId
+        if (id < 0L || prefs.getLong("cancel_requested", -1L) != id) return false
+        if (cancelingId == -1L && !busy) cancelDownload()
+        else show(Phase.WAITING_DOWNLOAD, "Aguardando confirmação do Android. Você pode voltar e retornar depois.",
+            waitTitle = "Cancelando download")
+        return true
+    }
+
+    private fun cancelDownload() {
+        val id = downloadId
+        if (id < 0L || busy || cancelingId != -1L || externalPhase != null) return
+        if (!prefs.edit().putLong("cancel_requested", id).commit()) {
+            show(Phase.ERROR, "Não foi possível registrar o cancelamento. Tente novamente.")
+            return
+        }
+        handler.removeCallbacks(poll)
+        handler.removeCallbacks(queryTimeout)
+        cancelingId = id
+        show(Phase.WAITING_DOWNLOAD, "Aguardando confirmação do Android. Você pode voltar e retornar depois.",
+            waitTitle = "Cancelando download")
+        background(task = { downloads.remove(id) }, failure = {
+            prefs.edit().remove("cancel_requested").commit()
+            cancelingId = -1L
+        }, stillCurrent = { UpdateRecoveryPolicy.isCurrentQuery(id, downloadId) }) {
+            cancelingId = -1L
+            // Zero also means it had already been removed; this exact ID cannot be reused.
+            clearDownload(removeFromManager = false)
+            show(Phase.CANCELLED, "Você pode consultar novamente quando quiser.")
+        }
+    }
+
+    private fun clearDownload(removeFromManager: Boolean = true) {
         clearExternalFlow()
         val id = downloadId
-        if (id != -1L) runCatching { downloads.remove(id) }
+        if (removeFromManager && id != -1L) runCatching { downloads.remove(id) }
         prefs.edit().clear().commit()
         handler.removeCallbacks(poll)
+        handler.removeCallbacks(queryTimeout)
         handler.removeCallbacks(externalPoll)
+        cancelingId = -1L
         lastProgressId = -1L
         lastProgressBytes = -1L
         lastProgressAt = 0L
