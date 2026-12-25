@@ -13,4 +13,12 @@ check('capture photo work follows visible preference',()=>{assert.match(parser,/
 check('history separate bounded writer and batch transaction',()=>{assert.match(service,/historyWriter\.submit\(/);assert.match(db,/fun saveBatch\(/);assert.match(db,/beginTransaction\(/);assert.match(db,/endTransaction\(/);assert.doesNotMatch(service,/db\.saveRide\(/)});
 check('no rebuild for identical card projection or unchanged outlines',()=>{assert.match(main,/skipIfUnchanged = true/);assert.match(main,/lastRenderedCards/);assert.match(overlay,/bounds == window && markers == current/)});
 check('privacy-safe correlation and actual overlay draw timing',()=>{assert.match(service,/putExtra\("capture_generation"/);assert.match(service,/AnalyzerTiming/);assert.match(overlay,/phase=overlay_draw/);assert.match(main,/phase=cards_commit/)});
+check('every physical gesture invalidates in-flight captures before dispatch',()=>{
+  assert.match(service,/pendingSelection = null\s+invalidateCaptureForGesture\(\)[\s\S]*?dispatchGesture\(/);
+  assert.match(service,/fun dispatchHideGesture[^\n]*\{\s+invalidateCaptureForGesture\(\)[\s\S]*?dispatchGesture\(/);
+  assert.match(service,/fun invalidateCaptureForGesture[\s\S]*?captureCycle\.invalidate\(\)/);
+  assert.match(service,/destroyed \|\| gesturePending \|\| !captureCycle\.isCurrent\(capture.token\)/);
+  assert.match(service,/tryOpenRequestedRide\(rides, capturedWindow\)\s+if \(gesturePending \|\| recentRides !== rides\) return false/);
+});
+check('photo saturation retries bounded with live binding',()=>{assert.match(main,/PhotoRetryPolicy.nextDelay/); assert.match(main,/fun stillBound\(\)[\s\S]*?view.tag === binding/);});
 assert.equal(failures.length,0,failures.join(', '));

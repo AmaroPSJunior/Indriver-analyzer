@@ -134,7 +134,7 @@ class UberAccessibilityService : AccessibilityService() {
                 now - request.requestedAt >= 8000L || !RideSelection.isFresh(scanTime, now, selectionInvalidatedAt) ||
                 bounds != findRideWindowBounds(inDriveOnly = true) || y <= bounds.top || y >= bounds.bottom) return@Runnable
             pendingSelection = null
-            gesturePending = true
+            invalidateCaptureForGesture()
             val path = android.graphics.Path().apply { moveTo(bounds.exactCenterX(), y.toFloat()) }
             val gesture = android.accessibilityservice.GestureDescription.Builder()
                 .addStroke(android.accessibilityservice.GestureDescription.StrokeDescription(path, 0, 1)).build()
@@ -143,6 +143,8 @@ class UberAccessibilityService : AccessibilityService() {
                 gesturePending = false
                 recentRides = emptyList()
                 recentWindow = null
+                regionCapture = null
+                scanHandler.postDelayed({ if (!destroyed) requestImmediateInDriverScan() }, 2100L)
                 request.result(message)
             }
             try {
@@ -289,7 +291,7 @@ class UberAccessibilityService : AccessibilityService() {
 
     private fun validateScanWindow(capture: CaptureOptions): Boolean {
         check(android.os.Looper.myLooper() == scanHandler.looper)
-        if (destroyed || !captureCycle.isCurrent(capture.token)) return false
+        if (destroyed || gesturePending || !captureCycle.isCurrent(capture.token)) return false
         // Same physical application window, not merely the same screen bounds.
         if (capture.window != findRideWindow(inDriveOnly = true)) {
             timing(capture, "stale_window", capture.token.startedAt)
@@ -441,7 +443,7 @@ class UberAccessibilityService : AccessibilityService() {
         confirmedEmpty: Boolean = false
     ): Boolean {
         check(android.os.Looper.myLooper() == scanHandler.looper)
-        if (directionFilterAlreadyChecked && recentRides !== rides) return false
+        if (gesturePending || (directionFilterAlreadyChecked && recentRides !== rides)) return false
         if (rides.isEmpty()) com.uberanalyzer.overlay.RideBorderOverlay.clear()
         if (!directionFilterAlreadyChecked) {
             recentRides = rides
@@ -460,6 +462,7 @@ class UberAccessibilityService : AccessibilityService() {
                 offerDismissProgress.observe(capturedWindow, completeRows, capturedAt)
             }
             tryOpenRequestedRide(rides, capturedWindow)
+            if (gesturePending || recentRides !== rides) return false
         }
         if (rides.isEmpty()) {
             if (confirmedEmpty) {
@@ -1018,8 +1021,22 @@ class UberAccessibilityService : AccessibilityService() {
         return performSwipeHideItem(index)
     }
 
-    private fun dispatchHideGesture(itemIndex: Int, target: SwipeTarget.Gesture, logGesture: Boolean = true): Boolean {
+    // A physical action invalidates all observations started before it, even when
+    // Android cancels the gesture or sends no content-change event.
+    private fun invalidateCaptureForGesture() {
+        check(android.os.Looper.myLooper() == scanHandler.looper)
         gesturePending = true
+        captureCycle.invalidate()
+        isTaskPending = false
+        scanHandler.removeCallbacks(queuedRead)
+        queuedRequestedAt = null
+        regionCapture = null
+        regionScan = null
+        selectionInvalidatedAt = android.os.SystemClock.elapsedRealtime()
+    }
+
+    private fun dispatchHideGesture(itemIndex: Int, target: SwipeTarget.Gesture, logGesture: Boolean = true): Boolean {
+        invalidateCaptureForGesture()
         return try {
             val startX = target.startX
             val endX = target.endX
@@ -1045,7 +1062,7 @@ class UberAccessibilityService : AccessibilityService() {
                     finishHideGesture()
                     if (logGesture) sendDebugLog("⚠️ Gesto de deslizar cancelado pelo sistema Android (verifique se em modo split-screen).")
                 }
-            }, null)
+            }, scanHandler)
 
             if (!success) finishHideGesture()
 

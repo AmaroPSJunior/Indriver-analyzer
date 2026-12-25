@@ -2626,20 +2626,29 @@ class MainActivity : ThemedActivity() {
         val binding = Any()
         view.tag = binding
         val capture = latestCaptureGeneration
-        try {
-            photoDecoder.execute {
-                val started = android.os.SystemClock.elapsedRealtime()
-                val decoded = avatarCache.get(photo) ?: decodePassengerPhoto(photo)?.also { avatarCache.put(photo, it) }
-                Log.d("AnalyzerTiming", "gen=$capture phase=photo_decode elapsed_ms=${android.os.SystemClock.elapsedRealtime() - started}")
-                if (decoded != null) runOnUiThread {
-                    // Identical cards may persist across generations; a detached or rebound view may not.
-                    if (!isDestroyed && view.isAttachedToWindow && view.tag === binding &&
-                        settingsManager.getShowPassengerPhoto()) apply(decoded)
+        fun stillBound() = !isDestroyed && view.isAttachedToWindow && view.tag === binding &&
+            settingsManager.getShowPassengerPhoto()
+        fun schedule(attempt: Int) {
+            try {
+                photoDecoder.execute {
+                    val started = android.os.SystemClock.elapsedRealtime()
+                    val decoded = avatarCache.get(photo) ?: decodePassengerPhoto(photo)?.also { avatarCache.put(photo, it) }
+                    Log.d("AnalyzerTiming", "gen=$capture phase=photo_decode elapsed_ms=${android.os.SystemClock.elapsedRealtime() - started}")
+                    if (decoded != null) runOnUiThread {
+                        if (stillBound()) apply(decoded)
+                        else if (!isDestroyed && view.tag === binding && settingsManager.getShowPassengerPhoto()) {
+                            view.post { if (stillBound()) apply(decoded) }
+                        }
+                    }
                 }
+            } catch (_: java.util.concurrent.RejectedExecutionException) {
+                Log.d("AnalyzerTiming", "gen=$capture phase=photo_queue_full")
+                val delay = PhotoRetryPolicy.nextDelay(attempt)
+                if (delay != null) view.postDelayed({ if (stillBound()) schedule(attempt + 1) }, delay)
+                else if (!isDestroyed && view.tag === binding) lastRenderedCards = null
             }
-        } catch (_: java.util.concurrent.RejectedExecutionException) {
-            Log.d("AnalyzerTiming", "gen=$capture phase=photo_queue_full")
         }
+        schedule(0)
     }
 
     private fun decodePassengerPhoto(photo: String): android.graphics.Bitmap? {

@@ -27,6 +27,19 @@ class CaptureCycleTest {
         assertNull(cycle.finish(second))
     }
 
+    @Test fun preGestureCallbackCannotCommitEvenAfterFreshCaptureStarts() {
+        val cycle = CaptureCycle()
+        val beforeGesture = cycle.begin(100)!!
+        cycle.requestAnother(110)
+        cycle.invalidate()
+        assertFalse(cycle.isCurrent(beforeGesture))
+        val afterGesture = cycle.begin(130)!!
+        assertFalse(cycle.isCurrent(beforeGesture))
+        assertNull(cycle.finish(beforeGesture))
+        assertTrue(cycle.isCurrent(afterGesture))
+        assertNull(cycle.finish(afterGesture))
+    }
+
     @Test fun pendingEventsDoNotMultiplyWork() {
         val cycle = CaptureCycle()
         val snapshot = cycle.begin(100)!!
