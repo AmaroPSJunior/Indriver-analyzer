@@ -1000,7 +1000,7 @@ class UberAccessibilityService : AccessibilityService() {
     internal fun showRegionProjection(capture: Long, identities: List<RideSelection.Identity>) {
         scanHandler.post {
             val snapshot = recentRides
-            if (!RegionDismissSession.needsVisualScan || capturedAt != capture ||
+            if (gesturePending || !RegionDismissSession.needsVisualScan || capturedAt != capture ||
                 !RideSelection.isFresh(capture, android.os.SystemClock.elapsedRealtime(), selectionInvalidatedAt)) return@post
             val bounds = recentWindow ?: return@post
             if (findRideWindowBounds(inDriveOnly = true) != bounds) return@post
@@ -1030,6 +1030,10 @@ class UberAccessibilityService : AccessibilityService() {
         isTaskPending = false
         scanHandler.removeCallbacks(queuedRead)
         queuedRequestedAt = null
+        // Retire the previous committed snapshot too: an already queued region
+        // projection must not redraw its old markers during the gesture.
+        recentRides = emptyList()
+        recentWindow = null
         regionCapture = null
         regionScan = null
         selectionInvalidatedAt = android.os.SystemClock.elapsedRealtime()

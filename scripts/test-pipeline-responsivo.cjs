@@ -16,7 +16,8 @@ check('privacy-safe correlation and actual overlay draw timing',()=>{assert.matc
 check('every physical gesture invalidates in-flight captures before dispatch',()=>{
   assert.match(service,/pendingSelection = null\s+invalidateCaptureForGesture\(\)[\s\S]*?dispatchGesture\(/);
   assert.match(service,/fun dispatchHideGesture[^\n]*\{\s+invalidateCaptureForGesture\(\)[\s\S]*?dispatchGesture\(/);
-  assert.match(service,/fun invalidateCaptureForGesture[\s\S]*?captureCycle\.invalidate\(\)/);
+  assert.match(service,/fun invalidateCaptureForGesture[\s\S]*?captureCycle\.invalidate\(\)[\s\S]*?recentRides = emptyList\(\)[\s\S]*?recentWindow = null/);
+  assert.match(service,/if \(gesturePending \|\| !RegionDismissSession.needsVisualScan/);
   assert.match(service,/destroyed \|\| gesturePending \|\| !captureCycle\.isCurrent\(capture.token\)/);
   assert.match(service,/tryOpenRequestedRide\(rides, capturedWindow\)\s+if \(gesturePending \|\| recentRides !== rides\) return false/);
 });
