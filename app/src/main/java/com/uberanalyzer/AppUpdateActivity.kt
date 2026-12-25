@@ -11,6 +11,9 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
 import android.provider.Settings
 import android.graphics.Canvas
 import android.graphics.Color
@@ -31,8 +34,12 @@ import androidx.core.content.FileProvider
 import com.uberanalyzer.update.AppRelease
 import com.uberanalyzer.update.ReleaseClient
 import com.uberanalyzer.update.ReleasePolicy
+import com.uberanalyzer.update.UpdateRecoveryPolicy
+import com.uberanalyzer.update.UpdateRecoveryPolicy.ExternalPhase
+import com.uberanalyzer.update.UpdateRecoveryPolicy.Outcome
 import java.io.File
 import java.security.MessageDigest
+import java.util.UUID
 import java.util.concurrent.Executors
 
 /** DownloadManager owns the download; this screen resumes it after recreation or reopening. */
@@ -79,18 +86,40 @@ class AppUpdateActivity : ThemedActivity() {
     private var busy = false
     private var resumed = false
     private var started = false
-    private var waitingPermission = false
-    private var installerOpened = false
     private var readyToInstall = false
+    private var validatedId = -1L
+    private var queryInFlight = false
+    private var lastProgressBytes = -1L
+    private var lastProgressAt = 0L
+    private var lastProgressId = -1L
     private val poll = Runnable { resumeDownloadOrCheck() }
+    private val externalPoll = Runnable { reconcileExternalFlow() }
     private val downloadId: Long get() = prefs.getLong("download_id", -1L)
+    private val externalPhase: ExternalPhase?
+        get() = prefs.getString("external_phase", null)?.let { runCatching { ExternalPhase.valueOf(it) }.getOrNull() }
+    private var externalLauncher: ActivityResultLauncher<Intent>? = null
+    private var registeredExternalToken: String? = null
+
+    /** A stale Activity result from an expired attempt cannot finish a newer attempt. */
+    private fun registerExternalResult(token: String) {
+        if (registeredExternalToken == token && externalLauncher != null) return
+        externalLauncher?.unregister()
+        registeredExternalToken = token
+        val launcher = activityResultRegistry.register("update-external-$token",
+            ActivityResultContracts.StartActivityForResult()) {
+            if (prefs.getString("external_token", null) == token)
+                reconcileExternalFlow(returned = true)
+        }
+        // Registration can synchronously deliver a restored result.
+        if (registeredExternalToken == token && prefs.getString("external_token", null) == token) {
+            externalLauncher = launcher
+        } else launcher.unregister()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         candidate = (application as? AnalyzerApplication)?.consumeForegroundOffer()
         UiDesign.applyWindow(this)
-        waitingPermission = savedInstanceState?.getBoolean("permission") ?: false
-        installerOpened = savedInstanceState?.getBoolean("installer") ?: false
         window.statusBarColor = screenColor
         window.navigationBarColor = screenColor
         val root = LinearLayout(this).apply {
@@ -215,7 +244,15 @@ class AppUpdateActivity : ThemedActivity() {
         action = button(true).apply {
             setOnClickListener {
                 if (busy) return@setOnClickListener
-                installerOpened = false
+                if (externalPhase != null) {
+                    reconcileExternalFlow()
+                    return@setOnClickListener
+                }
+                prefs.edit().remove("retry_phase").commit()
+                if (readyToInstall) {
+                    install()
+                    return@setOnClickListener
+                }
                 val release = candidate
                 if (release != null && downloadId == -1L) startDownload(release)
                 else resumeDownloadOrCheck()
@@ -224,7 +261,7 @@ class AppUpdateActivity : ThemedActivity() {
         cancel = button(false).apply {
             text = "Cancelar download"
             setOnClickListener {
-                if (busy || downloadId == -1L) return@setOnClickListener
+                if (busy || downloadId == -1L || externalPhase != null) return@setOnClickListener
                 handler.removeCallbacks(poll)
                 clearDownload()
                 show(Phase.CANCELLED, "Você pode consultar novamente quando quiser.")
@@ -244,6 +281,7 @@ class AppUpdateActivity : ThemedActivity() {
         })
         refreshInstalledLabel()
         show(Phase.CHECKING, "Consultando o repositório oficial.")
+        prefs.getString("external_token", null)?.let(::registerExternalResult)
     }
 
     private fun refreshInstalledLabel() {
@@ -282,41 +320,114 @@ class AppUpdateActivity : ThemedActivity() {
         super.onResume()
         refreshInstalledLabel()
         resumed = true
-        when {
-            waitingPermission -> {
-                waitingPermission = false
-                if (packageManager.canRequestPackageInstalls()) resumeDownloadOrCheck()
-                else show(Phase.PERMISSION, "Autorize o inDrive Analyzer na tela do Android para continuar.", "Continuar instalação")
-            }
-            installerOpened -> {
-                val tag = prefs.getString("tag", "").orEmpty()
-                if (tag.isNotBlank() && !ReleasePolicy.isNewer(tag, installedCode())) {
-                    installerOpened = false
-                    clearDownload()
-                    show(Phase.CURRENT, "A versão instalada já está atualizada.")
-                } else {
-                    show(Phase.NOT_INSTALLED, "A versão instalada não mudou.", "Tentar instalar")
-                }
-            }
-            readyToInstall -> install()
-            !started || downloadId != -1L -> { started = true; resumeDownloadOrCheck() }
+        if (reconcileInstalledDownload() || reconcileExternalFlow() || reconcileRetryState()) return
+        if (readyToInstall && UpdateRecoveryPolicy.isCurrentQuery(validatedId, downloadId)) {
+            show(Phase.READY, "Arquivo verificado. Confirme a instalação no Android.", "Instalar atualização")
+            return
+        }
+        if (!started || downloadId != -1L) {
+            started = true
+            resumeDownloadOrCheck()
         }
     }
 
     override fun onPause() {
         resumed = false
         handler.removeCallbacks(poll)
+        handler.removeCallbacks(externalPoll)
         super.onPause()
     }
 
-    override fun onSaveInstanceState(outState: Bundle) {
-        outState.putBoolean("permission", waitingPermission)
-        outState.putBoolean("installer", installerOpened)
-        super.onSaveInstanceState(outState)
+    /** Version is the source of truth even if a self-update killed the original Activity. */
+    private fun reconcileInstalledDownload(): Boolean {
+        if (downloadId == -1L) return false
+        val version = ReleasePolicy.versionCode(prefs.getString("tag", "").orEmpty()) ?: return false
+        if (installedCode() < version) return false
+        clearDownload()
+        candidate = null
+        started = true
+        show(Phase.CURRENT, "A versão instalada já está atualizada.")
+        return true
+    }
+
+    private fun clearExternalFlow() {
+        handler.removeCallbacks(externalPoll)
+        prefs.edit().remove("external_phase").remove("external_started_at").remove("external_token").commit()
+        externalLauncher?.unregister()
+        externalLauncher = null
+        registeredExternalToken = null
+    }
+
+    private fun rememberRetry(phase: Outcome) {
+        prefs.edit().putString("retry_phase", phase.name).commit()
+    }
+
+    /** Returning or recreating must not relaunch a denied/canceled external request. */
+    private fun reconcileRetryState(): Boolean {
+        if (downloadId == -1L) return false
+        val retry = prefs.getString("retry_phase", null)?.let { runCatching { Outcome.valueOf(it) }.getOrNull() } ?: return false
+        when (retry) {
+            Outcome.READY -> show(Phase.READY, "Arquivo disponível. Toque para conferir e instalar.", "Instalar atualização")
+            Outcome.PERMISSION_REQUIRED -> if (packageManager.canRequestPackageInstalls())
+                show(Phase.READY, "Permissão concedida. Toque para conferir e instalar.", "Instalar atualização")
+            else show(Phase.PERMISSION, "A permissão ainda não foi concedida.", "Continuar instalação")
+            Outcome.NOT_INSTALLED -> show(Phase.NOT_INSTALLED,
+                "A versão instalada ainda não mudou. Se o instalador estiver aberto, conclua ali.", "Tentar instalar")
+            else -> return false
+        }
+        return true
+    }
+
+    private fun reconcileExternalFlow(returned: Boolean = false): Boolean {
+        val phase = externalPhase ?: return false
+        handler.removeCallbacks(externalPoll)
+        val expected = ReleasePolicy.versionCode(prefs.getString("tag", "").orEmpty())
+        val outcome = UpdateRecoveryPolicy.resolve(phase, expected, installedCode(),
+            packageManager.canRequestPackageInstalls(), returned, prefs.getLong("external_started_at", 0L),
+            SystemClock.elapsedRealtime())
+        when (outcome) {
+            Outcome.INVALID_RECORD -> {
+                clearDownload()
+                show(Phase.ERROR, "O registro da atualização não está disponível. Consulte novamente.")
+            }
+            Outcome.INSTALLED -> {
+                clearDownload()
+                candidate = null
+                started = true
+                show(Phase.CURRENT, "A versão instalada já está atualizada.")
+            }
+            Outcome.READY -> {
+                rememberRetry(Outcome.READY)
+                clearExternalFlow()
+                // A restored Activity cannot trust an old in-memory validation.
+                show(Phase.READY, "Permissão concedida. Toque para conferir o arquivo e instalar.", "Instalar atualização")
+            }
+            Outcome.PERMISSION_REQUIRED -> {
+                rememberRetry(Outcome.PERMISSION_REQUIRED)
+                clearExternalFlow()
+                show(Phase.PERMISSION, "A permissão ainda não foi concedida. Tente novamente quando quiser.", "Continuar instalação")
+            }
+            Outcome.NOT_INSTALLED -> {
+                rememberRetry(Outcome.NOT_INSTALLED)
+                clearExternalFlow()
+                show(Phase.NOT_INSTALLED, "O Android ainda não confirmou a atualização. Se o instalador estiver aberto, conclua ali; senão, tente novamente.", "Tentar instalar")
+            }
+            Outcome.WAITING_PERMISSION -> {
+                show(Phase.PERMISSION, "Aguardando a permissão na tela do Android.", "Verificar permissão")
+                if (resumed) handler.postDelayed(externalPoll, 1000L)
+            }
+            Outcome.WAITING_INSTALLER -> {
+                show(Phase.CONFIRM_ANDROID, "Conclua a instalação na janela do Android.", "Verificar instalação")
+                if (resumed) handler.postDelayed(externalPoll, 1000L)
+            }
+        }
+        return true
     }
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
+        externalLauncher?.unregister()
+        externalLauncher = null
         worker.shutdownNow()
         super.onDestroy()
     }
@@ -356,7 +467,8 @@ class AppUpdateActivity : ThemedActivity() {
         val detail = if (phase == Phase.AVAILABLE) "Seus dados são mantidos." else message
         status.visibility = if (detail.isBlank()) View.GONE else View.VISIBLE
         if (status.text.toString() != detail) status.text = detail
-        val canCancel = phase == Phase.DOWNLOADING || phase == Phase.WAITING_DOWNLOAD
+        val canCancel = externalPhase == null && (phase == Phase.DOWNLOADING || phase == Phase.WAITING_DOWNLOAD ||
+            phase == Phase.ERROR)
         val inProgress = phase == Phase.CHECKING || phase == Phase.DOWNLOADING || phase == Phase.VALIDATING ||
             (phase == Phase.WAITING_DOWNLOAD && percent != null)
         progressRow.visibility = if (inProgress) View.VISIBLE else View.GONE
@@ -394,7 +506,8 @@ class AppUpdateActivity : ThemedActivity() {
 
     private fun versionLabel(raw: String) = raw.removePrefix("v").removePrefix("V")
 
-    private fun <T> background(task: () -> T, failure: () -> Unit = {}, success: (T) -> Unit) {
+    private fun <T> background(task: () -> T, failure: () -> Unit = {},
+                               stillCurrent: () -> Boolean = { true }, success: (T) -> Unit) {
         busy = true
         action.isEnabled = false
         cancel.isEnabled = false
@@ -403,6 +516,10 @@ class AppUpdateActivity : ThemedActivity() {
             handler.post {
                 if (isDestroyed || isFinishing) return@post
                 busy = false
+                if (!stillCurrent()) {
+                    if (resumed) resumeDownloadOrCheck()
+                    return@post
+                }
                 result.fold(success, { error ->
                     failure()
                     show(Phase.ERROR, if (error is IllegalStateException) error.message ?: "Falha na atualização."
@@ -413,8 +530,9 @@ class AppUpdateActivity : ThemedActivity() {
     }
 
     private fun resumeDownloadOrCheck() {
-        if (busy) return
+        if (busy || externalPhase != null) return
         handler.removeCallbacks(poll)
+        if (reconcileInstalledDownload()) return
         val id = downloadId
         if (id == -1L) {
             val available = candidate
@@ -434,53 +552,104 @@ class AppUpdateActivity : ThemedActivity() {
             }
             return
         }
-        try {
-            downloads.query(DownloadManager.Query().setFilterById(id)).use { cursor ->
-                if (cursor == null || !cursor.moveToFirst()) {
-                    clearDownload()
-                    show(Phase.ERROR, "O download não está mais disponível. Tente novamente.")
-                    return
-                }
-                when (val downloadStatus = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))) {
-                    DownloadManager.STATUS_SUCCESSFUL -> validateAndInstall()
-                    DownloadManager.STATUS_FAILED -> {
-                        clearDownload()
-                        show(Phase.ERROR, "O download falhou. Verifique a conexão e o espaço livre.")
-                    }
-                    DownloadManager.STATUS_PAUSED, DownloadManager.STATUS_PENDING, DownloadManager.STATUS_RUNNING -> {
-                        val done = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR))
-                        val total = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
-                        if (done > ReleasePolicy.MAX_APK_BYTES || total > ReleasePolicy.MAX_APK_BYTES) {
-                            clearDownload()
-                            show(Phase.ERROR, "O arquivo excede o tamanho permitido.")
-                            return
-                        }
-                        val percent = if (total > 0) (100 * done / total).coerceIn(0, 100).toInt() else null
-                        val backNote = "Voltar não cancela o download."
-                        when (downloadStatus) {
-                            DownloadManager.STATUS_PAUSED -> {
-                                val reason = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON))
-                                val title = when (reason) {
-                                    DownloadManager.PAUSED_WAITING_FOR_NETWORK -> "Aguardando conexão"
-                                    DownloadManager.PAUSED_QUEUED_FOR_WIFI -> "Aguardando Wi-Fi"
-                                    DownloadManager.PAUSED_WAITING_TO_RETRY -> "Aguardando nova tentativa"
-                                    else -> "Download em espera"
-                                }
-                                show(Phase.WAITING_DOWNLOAD, backNote, percent = percent, waitTitle = title)
-                            }
-                            DownloadManager.STATUS_PENDING ->
-                                show(Phase.WAITING_DOWNLOAD, backNote, percent = percent, waitTitle = "Na fila para baixar")
-                            else -> show(Phase.DOWNLOADING, backNote, percent = percent)
-                        }
-                        if (resumed) handler.postDelayed(poll, 700L)
-                    }
-                    else -> {
-                        show(Phase.WAITING_DOWNLOAD, "Voltar não cancela o download.")
-                        if (resumed) handler.postDelayed(poll, 700L)
-                    }
+        queryDownload(id)
+    }
+
+    private data class DownloadState(val status: Int, val reason: Int, val done: Long, val total: Long)
+
+    /** DownloadManager owns byte/range resumption. Query its database off the UI thread. */
+    private fun queryDownload(id: Long) {
+        if (queryInFlight) return
+        queryInFlight = true
+        worker.execute {
+            val result = runCatching {
+                downloads.query(DownloadManager.Query().setFilterById(id)).use { cursor ->
+                    if (cursor == null || !cursor.moveToFirst()) null else DownloadState(
+                        cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)),
+                        cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON)),
+                        cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)),
+                        cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)))
                 }
             }
-        } catch (_: Exception) { show(Phase.ERROR, "Não foi possível consultar o download. Tente novamente.") }
+            handler.post {
+                queryInFlight = false
+                if (isDestroyed || isFinishing || !resumed || busy || externalPhase != null) return@post
+                if (!UpdateRecoveryPolicy.isCurrentQuery(id, downloadId)) {
+                    // A canceled/replaced attempt cannot advance or clear its successor.
+                    if (downloadId != -1L && externalPhase == null) handler.post(poll)
+                    return@post
+                }
+                result.fold({ current -> presentDownloadState(current) }, {
+                    show(Phase.ERROR, "Não foi possível consultar o download. O progresso foi mantido; tente novamente.")
+                })
+            }
+        }
+    }
+
+    private fun presentDownloadState(current: DownloadState?) {
+        if (current == null) {
+            clearDownload()
+            show(Phase.ERROR, "O download não está mais disponível. Tente novamente.")
+            return
+        }
+        when (current.status) {
+            DownloadManager.STATUS_SUCCESSFUL -> validateAndInstall()
+            DownloadManager.STATUS_FAILED -> {
+                val reason = when (current.reason) {
+                    DownloadManager.ERROR_CANNOT_RESUME -> "O Android não conseguiu retomar o download. Baixe novamente."
+                    DownloadManager.ERROR_INSUFFICIENT_SPACE -> "Não há espaço livre suficiente. Libere espaço e tente novamente."
+                    DownloadManager.ERROR_FILE_ALREADY_EXISTS, DownloadManager.ERROR_FILE_ERROR,
+                    DownloadManager.ERROR_DEVICE_NOT_FOUND -> "Não foi possível salvar o APK. Confira o armazenamento e tente novamente."
+                    DownloadManager.ERROR_HTTP_DATA_ERROR, DownloadManager.ERROR_UNHANDLED_HTTP_CODE,
+                    DownloadManager.ERROR_TOO_MANY_REDIRECTS -> "O servidor ou a conexão interrompeu o download. Tente novamente."
+                    else -> "O download falhou (código ${current.reason}). Tente novamente."
+                }
+                clearDownload()
+                show(Phase.ERROR, reason)
+            }
+            DownloadManager.STATUS_PAUSED, DownloadManager.STATUS_PENDING, DownloadManager.STATUS_RUNNING -> {
+                if (current.done > ReleasePolicy.MAX_APK_BYTES || current.total > ReleasePolicy.MAX_APK_BYTES) {
+                    clearDownload()
+                    show(Phase.ERROR, "O arquivo excede o tamanho permitido.")
+                    return
+                }
+                val now = SystemClock.elapsedRealtime()
+                if (lastProgressId != downloadId || lastProgressBytes != current.done) {
+                    lastProgressId = downloadId
+                    lastProgressBytes = current.done
+                    lastProgressAt = now
+                }
+                val stalled = UpdateRecoveryPolicy.isStalled(lastProgressAt, now)
+                val total = current.total
+                val done = current.done
+                val percent = if (total > 0) (100 * done / total).coerceIn(0, 100).toInt() else null
+                val backNote = if (stalled) "O Android ainda está tentando. O progresso foi mantido; você pode verificar ou cancelar."
+                    else "Voltar não cancela o download."
+                when (current.status) {
+                    DownloadManager.STATUS_PAUSED -> {
+                        val title = when (current.reason) {
+                            DownloadManager.PAUSED_WAITING_FOR_NETWORK -> "Aguardando conexão"
+                            DownloadManager.PAUSED_QUEUED_FOR_WIFI -> "Aguardando Wi-Fi"
+                            DownloadManager.PAUSED_WAITING_TO_RETRY -> "Aguardando nova tentativa"
+                            else -> "Download em espera"
+                        }
+                        show(Phase.WAITING_DOWNLOAD, backNote, label = if (stalled) "Verificar agora" else null,
+                            percent = percent, waitTitle = title)
+                    }
+                    DownloadManager.STATUS_PENDING ->
+                        show(Phase.WAITING_DOWNLOAD, backNote, label = if (stalled) "Verificar agora" else null,
+                            percent = percent, waitTitle = "Na fila para baixar")
+                    else -> if (stalled) show(Phase.WAITING_DOWNLOAD, backNote, label = "Verificar agora",
+                            percent = percent, waitTitle = "Download sem avanço")
+                        else show(Phase.DOWNLOADING, backNote, percent = percent)
+                }
+                if (resumed) handler.postDelayed(poll, 700L)
+            }
+            else -> {
+                show(Phase.WAITING_DOWNLOAD, "Voltar não cancela o download.")
+                if (resumed) handler.postDelayed(poll, 700L)
+            }
+        }
     }
 
     private fun startDownload(release: AppRelease) {
@@ -534,11 +703,17 @@ class AppUpdateActivity : ThemedActivity() {
     @Suppress("DEPRECATION")
     private fun validateAndInstall() {
         val tag = prefs.getString("tag", "").orEmpty()
+        if (ReleasePolicy.versionCode(tag) == null) {
+            clearDownload()
+            show(Phase.ERROR, "O registro da versão é inválido. Consulte novamente.")
+            return
+        }
         if (!ReleasePolicy.isNewer(tag, installedCode())) {
             clearDownload()
             show(Phase.CURRENT, "Seu aplicativo já está atualizado.")
             return
         }
+        val id = downloadId
         val expectedSize = prefs.getLong("size", -1L)
         val expectedDigest = prefs.getString("digest", "").orEmpty()
         show(Phase.VALIDATING, "Conferindo a integridade e a assinatura do arquivo.")
@@ -562,41 +737,72 @@ class AppUpdateActivity : ThemedActivity() {
                 "O APK não é uma atualização compatível com esta instalação (versão, app ou assinatura diferente)."
             }
             check((archive.applicationInfo?.minSdkVersion ?: Int.MAX_VALUE) <= Build.VERSION.SDK_INT) { "Esta atualização exige uma versão mais recente do Android." }
-        }, failure = { clearDownload() }) {
+        }, failure = { clearDownload() }, stillCurrent = { UpdateRecoveryPolicy.isCurrentQuery(id, downloadId) }) {
+            validatedId = id
             readyToInstall = true
-            if (resumed) install() else show(Phase.READY, "Arquivo verificado. Confirme a instalação no Android.", "Instalar atualização")
+            if (resumed && hasWindowFocus()) install()
+            else show(Phase.READY, "Arquivo verificado. Confirme a instalação no Android.", "Instalar atualização")
         }
     }
 
+    @Suppress("DEPRECATION")
     private fun install() {
+        if (externalPhase != null || !resumed) return
+        if (!readyToInstall || !UpdateRecoveryPolicy.isCurrentQuery(validatedId, downloadId)) {
+            readyToInstall = false
+            resumeDownloadOrCheck()
+            return
+        }
         readyToInstall = false
+        validatedId = -1L
         try {
+            if (reconcileInstalledDownload()) return
             if (!packageManager.canRequestPackageInstalls()) {
-                waitingPermission = true
-                show(Phase.PERMISSION, "Permita atualizações deste aplicativo na tela do Android para continuar.")
-                startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+                beginExternalFlow(ExternalPhase.PERMISSION,
+                    Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+                reconcileExternalFlow()
                 return
             }
             val uri = FileProvider.getUriForFile(this, "$packageName.updates", apkFile())
-            val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, "application/vnd.android.package-archive")
+            // ACTION_INSTALL_PACKAGE supports an explicit result, unlike ACTION_VIEW.
+            // Android remains responsible for confirmation, policy and installation.
+            val intent = Intent(Intent.ACTION_INSTALL_PACKAGE).apply {
+                data = uri
+                putExtra(Intent.EXTRA_RETURN_RESULT, true)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 clipData = ClipData.newRawUri("Atualização", uri)
             }
-            installerOpened = true
-            show(Phase.CONFIRM_ANDROID, "Toque em Instalar na janela do Android para concluir.")
-            startActivity(intent)
+            beginExternalFlow(ExternalPhase.INSTALLER, intent)
+            reconcileExternalFlow()
         } catch (_: Exception) {
-            waitingPermission = false
-            installerOpened = false
+            rememberRetry(Outcome.NOT_INSTALLED)
+            clearExternalFlow()
             show(Phase.ERROR, "Não foi possível abrir o instalador. Verifique se a instalação de apps está permitida.", "Tentar instalar")
         }
     }
 
+    private fun beginExternalFlow(phase: ExternalPhase, intent: Intent) {
+        check(externalPhase == null)
+        val token = UUID.randomUUID().toString()
+        check(prefs.edit().remove("retry_phase").putString("external_phase", phase.name).putString("external_token", token)
+            .putLong("external_started_at", SystemClock.elapsedRealtime()).commit()) {
+            "Não foi possível salvar o estado da instalação."
+        }
+        registerExternalResult(token)
+        checkNotNull(externalLauncher).launch(intent)
+    }
+
     private fun clearDownload() {
+        clearExternalFlow()
         val id = downloadId
         if (id != -1L) runCatching { downloads.remove(id) }
         prefs.edit().clear().commit()
+        handler.removeCallbacks(poll)
+        handler.removeCallbacks(externalPoll)
+        lastProgressId = -1L
+        lastProgressBytes = -1L
+        lastProgressAt = 0L
+        validatedId = -1L
         readyToInstall = false
     }
 }

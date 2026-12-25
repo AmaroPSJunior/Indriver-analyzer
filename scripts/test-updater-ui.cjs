@@ -5,9 +5,7 @@ for (const phase of ['CHECKING','CURRENT','AVAILABLE','DOWNLOADING','VALIDATING'
 assert.match(src, /total > 0.+coerceIn/);
 assert.match(src, /ACCESSIBILITY_LIVE_REGION_POLITE/);
 assert.match(src, /cancel\.visibility = if \(canCancel && downloadId != -1L\)/);
-assert.match(src, /installerOpened ->[\s\S]*?if \(tag\.isNotBlank\(\) && !ReleasePolicy\.isNewer\(tag, installedCode\(\)\)\)/);
-assert.match(src, /readyToInstall = true\s+if \(resumed\) install\(\)/);
-assert.match(src, /Intent\(Intent\.ACTION_VIEW\)/);
+assert.match(src, /Intent\(Intent\.ACTION_INSTALL_PACKAGE\)/);
 assert.match(src, /"Instalada"/);
 assert.match(src, /"Baixar atualização"/);
 assert.match(src, /if \(release != null && downloadId == -1L\) startDownload\(release\)/);
@@ -31,3 +29,23 @@ assert.match(src, /Voltar não cancela o download/);
 assert.match(src, /percent \/ 25/);
 assert.match(src, /stateDescription =/);
 console.log('Contrato da interface do atualizador conferido');
+
+// Multi-window installer and permissions may return without onResume; restore tokenized results.
+assert.match(src, /activityResultRegistry\.register/);
+assert.match(src, /ActivityResultContracts\.StartActivityForResult/);
+assert.match(src, /putExtra\(Intent\.EXTRA_RETURN_RESULT, true\)/);
+assert.match(src, /putString\("external_phase"/);
+assert.match(src, /prefs\.getString\("external_token", null\) == token/);
+assert.match(src, /reconcileRetryState\(\)/);
+assert.match(src, /rememberRetry\(Outcome\.NOT_INSTALLED\)/);
+assert.match(src, /Outcome\.WAITING_INSTALLER ->[\s\S]*?"Verificar instalação"/);
+assert.match(src, /UpdateRecoveryPolicy\.isStalled/);
+assert.match(src, /DownloadManager\.ERROR_CANNOT_RESUME/);
+assert.match(src, /queryDownload\(id: Long\)[\s\S]*?worker\.execute[\s\S]*?downloads\.query/);
+assert.match(src, /UpdateRecoveryPolicy\.isCurrentQuery\(id, downloadId\)/);
+assert.match(src, /stillCurrent = \{ UpdateRecoveryPolicy\.isCurrentQuery\(id, downloadId\) \}/);
+assert.match(src, /readyToInstall = true[\s\S]*?if \(resumed && hasWindowFocus\(\)\) install\(\)/);
+assert.match(src, /packageManager\.canRequestPackageInstalls/);
+assert.match(src, /Intent\.FLAG_GRANT_READ_URI_PERMISSION/);
+assert.doesNotMatch(src, /startActivity\(intent\)/);
+console.log('Recuperação de instalação e download conferida');
