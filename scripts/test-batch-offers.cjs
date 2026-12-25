@@ -58,7 +58,7 @@ check('automatic and manual original row actions fail closed on deduplicated cap
   assert.match(service,/offerDismissProgress.awaitingProgress/);
 });
 check('fallback evidence and both native public geocoders respect the same throttle', () => {
-  assert.match(service,/confirmedEmpty = CaptureEmptyPolicy.confirmed\(visibleText, rides.size\)/);
+  assert.match(service,/val confirmedEmpty = CaptureEmptyPolicy.confirmed\([\s\S]*?ocrText, rides.size\)/);
   assert.match(service,/synchronized\(PublicGeocoderThrottle.lock\)/);
   assert.match(main,/synchronized\(PublicGeocoderThrottle.lock\)/);
 });

@@ -69,7 +69,8 @@ object RideParser {
     fun parseInDriverSpatialLines(
         lines: List<com.uberanalyzer.ocr.MlKitScreenOcrEngine.OcrLine>,
         fullBitmap: android.graphics.Bitmap? = null,
-        includeAddresslessCards: Boolean = false
+        includeAddresslessCards: Boolean = false,
+        includePassengerPhotos: Boolean = true
     ): List<InDriverRide> {
         if (lines.isEmpty()) return emptyList()
 
@@ -126,7 +127,7 @@ object RideParser {
             // RED REGION: Dynamic Crop of Passenger Avatar Photo
             val nameLine = cluster.firstOrNull { extractPassengerNameClean(listOf(it.text)) != null }
             val nameBox = nameLine?.boundingBox
-            val croppedAvatarBase64 = if (nameBox != null && nameBox.right < cardLeft + cardBox.width() * 0.25) {
+            val croppedAvatarBase64 = if (includePassengerPhotos && nameBox != null && nameBox.right < cardLeft + cardBox.width() * 0.25) {
                 val size = (nameBox.height() * 4).coerceAtMost((cardBox.width() * 0.12).toInt())
                 val left = nameBox.centerX() - size / 2
                 val top = nameBox.top - size
@@ -134,7 +135,7 @@ object RideParser {
                     cropAvatarBase64(fullBitmap, android.graphics.Rect(left, top, left + size, top + size))
                 else ""
             } else ""
-            val passengerPhoto = if (croppedAvatarBase64.isNotBlank()) croppedAvatarBase64 else extractPassengerPhotoUrl(clusterTexts)
+            val passengerPhoto = if (!includePassengerPhotos) "" else if (croppedAvatarBase64.isNotBlank()) croppedAvatarBase64 else extractPassengerPhotoUrl(clusterTexts)
 
             // BLUE REGION: Main price (R$ XX)
             val price = extractRidePrices(fullBlockText).firstOrNull() ?: continue

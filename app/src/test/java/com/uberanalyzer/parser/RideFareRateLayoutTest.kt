@@ -53,4 +53,13 @@ class RideFareRateLayoutTest {
         assertTrue(firstGroup.none { it == cards[1].pickup || it == cards[1].dropoff })
         assertTrue(RideParser.parseInDriverList(all.joinToString(" | ") { it.text }).isEmpty())
     }
+    @Test fun fourVisibleCardsKeepTheirIndependentFareAndAddressIdentity() {
+        val fourth = Card("R$ 18", "R$ 1,8/km", "Rua do Quarto Teste, 19", "Rua do Lago, 82")
+        val allCards = cards + fourth
+        val source = allCards.flatMapIndexed { i, card -> lines(card, 160 + i * 180) }.reversed()
+        val groups = RideCardLayout.group(source)
+        val parsed = groups.flatMap { group -> RideParser.parseInDriverList(group.joinToString(" | ") { source[it].text }) }
+        assertEquals(4, parsed.size)
+        assertEquals(allCards.map { it.pickup to it.dropoff }, parsed.map { it.pickupAddress to it.dropoffAddress })
+    }
 }

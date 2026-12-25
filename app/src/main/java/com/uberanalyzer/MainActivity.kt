@@ -51,6 +51,7 @@ import com.uberanalyzer.parser.RideAddressParser
 import com.uberanalyzer.service.DirectionFilterPolicy
 import com.uberanalyzer.service.DirectionLocation
 import com.uberanalyzer.service.DirectionPoint
+import com.uberanalyzer.service.HistoryDiagnostics
 import com.uberanalyzer.service.PublicGeocoderThrottle
 import com.uberanalyzer.service.RegionPoint
 import com.uberanalyzer.service.RegionDismissPolicy
@@ -99,6 +100,14 @@ class MainActivity : ThemedActivity() {
     private var regionGestureVisible = false
     private var regionGestureCaptureAt = 0L
     private var latestCaptureAt = 0L
+    private var latestCaptureGeneration = 0L
+    private data class CardsRenderState(val routes: List<RouteData>, val layout: String, val palette: UiDesign.Palette,
+        val minimized: Boolean, val photo: Boolean, val name: Boolean, val metrics: Boolean,
+        val minKm: Float, val alertKm: Float)
+    private var lastRenderedCards: CardsRenderState? = null
+    private val photoDecoder = java.util.concurrent.ThreadPoolExecutor(1, 1, 0L,
+        java.util.concurrent.TimeUnit.MILLISECONDS, java.util.concurrent.ArrayBlockingQueue<Runnable>(8))
+    private val avatarCache = android.util.LruCache<String, android.graphics.Bitmap>(8)
     private var directionProjectionPending = false
     private var lastRegionProjectionInputs: Pair<List<RouteData>, Int>? = null
     private var regionLastOfferAt = 0L
@@ -158,6 +167,7 @@ class MainActivity : ThemedActivity() {
             val ridesJsonStr = intent?.getStringExtra("rides_json")
             val confirmedEmpty = intent?.getBooleanExtra("capture_empty_confirmed", false) == true
             val capture = intent?.getLongExtra("capture_at", 0L) ?: 0L
+            val captureGen = intent?.getLongExtra("capture_generation", 0L) ?: 0L
             val directionPending = intent?.getBooleanExtra("direction_pending", false) == true
             val pendingTarget = if (directionPending) intent?.getStringExtra("direction_filter_address") else null
             if (capture > 0L && capture < latestCaptureAt) return
@@ -264,7 +274,7 @@ class MainActivity : ThemedActivity() {
                 val retained = RideSelection.retainPreviouslyVerified(routesList, previouslyVerified) {
                     RideSelection.Identity(it.pickup, it.dropoff, it.price)
                 }
-                if (capture > 0L) latestCaptureAt = capture
+                if (capture > 0L) { latestCaptureAt = capture; latestCaptureGeneration = captureGen }
                 directionProjectionPending = true
                 regionGestureCaptureAt = 0L
                 regionLastOfferAt = if (retained.isEmpty()) 0L else android.os.SystemClock.elapsedRealtime()
@@ -274,7 +284,7 @@ class MainActivity : ThemedActivity() {
             // A verified empty result clears stale routes; transient, unverified reads do not.
             if (routesList.isEmpty() && verifiedTarget == null && !confirmedEmpty) return
             directionProjectionPending = false
-            if (capture > 0L) latestCaptureAt = capture
+            if (capture > 0L) { latestCaptureAt = capture; latestCaptureGeneration = captureGen }
             latestRoutesDirectionFilterAddress = verifiedTarget
 
             regionGestureCaptureAt = intent?.getLongExtra("region_capture_at", 0L) ?: 0L
@@ -445,6 +455,8 @@ class MainActivity : ThemedActivity() {
         window.decorView.removeCallbacks(startupSplitCheck)
         routeRenderGeneration++
         mapGeocoder.shutdownNow()
+        photoDecoder.shutdownNow()
+        avatarCache.evictAll()
         if (::webView.isInitialized) { webView.removeJavascriptInterface("AndroidBridge"); webView.destroy() }
         try { currentLocationListener?.let { locationManager?.removeUpdates(it) } } catch (_: Exception) {}
         try { unregisterReceiver(routeReceiver) } catch (e: Exception) {}
@@ -1949,7 +1961,7 @@ class MainActivity : ThemedActivity() {
             regionVisibleProofIds = emptySet()
             currentActiveRoutes = limited.toMutableList()
             unverifiedRegionRoutes = emptySet()
-            renderCardsUi(limited)
+            renderCardsUi(limited, skipIfUnchanged = true)
         }
         // Evidence uses the capture list before visual Region filtering, never a rendered index.
         if (region != null) emitRegionEvidence(limited.take(maxVisibleRoutes))
@@ -1969,6 +1981,7 @@ class MainActivity : ThemedActivity() {
         lastRegionProjectionInputs = projectionInputs
         nextMapRetryAt = Long.MAX_VALUE
         val generation = ++routeRenderGeneration
+        val timingGeneration = latestCaptureGeneration
         mapGeocoder.queue.clear()
         val pickups = arrayOfNulls<MapPoint>(inputs.size)
         val dropoffs = arrayOfNulls<MapPoint>(inputs.size)
@@ -1982,7 +1995,7 @@ class MainActivity : ThemedActivity() {
             displayedRegionStatus = confirmed to waiting
             currentActiveRoutes = confirmed.toMutableList()
             unverifiedRegionRoutes = emptySet()
-            renderCardsUi(confirmed, notifyProfit = confirmed.isNotEmpty() && !regionEverAnnounced)
+            renderCardsUi(confirmed, notifyProfit = confirmed.isNotEmpty() && !regionEverAnnounced, skipIfUnchanged = confirmed.isNotEmpty())
             showRegionProjection(confirmed)
             Log.d("AnalyzerTiming", "region_projection_ms=${android.os.SystemClock.elapsedRealtime() - latestCaptureAt} visible=${confirmed.size}")
             if (confirmed.isNotEmpty()) regionEverAnnounced = true
@@ -2080,7 +2093,9 @@ class MainActivity : ThemedActivity() {
             if (region != null) regionPendingGeocodes++
             mapGeocoder.execute {
                 if (generation != routeRenderGeneration) return@execute
+                val started = android.os.SystemClock.elapsedRealtime()
                 val point = resolveCoordinates(address, verifyRegion = region != null)
+                Log.d("AnalyzerTiming", "gen=$timingGeneration phase=geocode elapsed_ms=${android.os.SystemClock.elapsedRealtime() - started} success=${point != null}")
                 runOnUiThread {
                     if (generation != routeRenderGeneration || !isMapLoaded || isDestroyed) return@runOnUiThread
                     if (region != null) regionPendingGeocodes--
@@ -2117,6 +2132,7 @@ class MainActivity : ThemedActivity() {
         regionProofSelection = null
         regionVisibleProofIds = emptySet()
         currentActiveRoutes = mutableListOf()
+        lastRenderedCards = null
         unverifiedRegionRoutes = emptySet()
         if (regionCommitted != null) showRegionProjection(emptyList())
         routesCardsContainer.removeAllViews()
@@ -2260,9 +2276,17 @@ class MainActivity : ThemedActivity() {
         })
     }
 
-    private fun renderCardsUi(limitedRoutes: List<RouteData>, notifyProfit: Boolean = true) {
+    private fun renderCardsUi(limitedRoutes: List<RouteData>, notifyProfit: Boolean = true, skipIfUnchanged: Boolean = false) {
+        val started = android.os.SystemClock.elapsedRealtime()
         val dp = { v: Int -> TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt() }
         val visual = UiDesign.palette(this@MainActivity)
+        val key = CardsRenderState(limitedRoutes.toList(), uiLayoutMode, visual, cardsMinimized,
+            settingsManager.getShowPassengerPhoto(), settingsManager.getShowPassengerName(), settingsManager.getShowRouteMetrics(),
+            settingsManager.getMinKmValue(), settingsManager.getHighProfitAlertKm())
+        if (skipIfUnchanged && lastRenderedCards == key) {
+            Log.d("AnalyzerTiming", "gen=$latestCaptureGeneration phase=cards_same offers=${limitedRoutes.size}")
+            return
+        }
         routesCardsContainer.removeAllViews()
         refreshLayoutMetrics(limitedRoutes)
         val minKm = settingsManager.getMinKmValue().toDouble()
@@ -2394,11 +2418,17 @@ class MainActivity : ThemedActivity() {
                 card.addView(itinerary)
 
                 val passengerRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; tag = "card_detail" }
-                decodePassengerPhoto(route)?.let { bitmap ->
-                    passengerRow.addView(android.widget.ImageView(this).apply {
-                        setImageBitmap(bitmap); contentDescription = "Foto do passageiro"; scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+                if (hasPassengerPhoto(route)) {
+                    val image = android.widget.ImageView(this).apply {
+                        visibility = View.GONE
+                        contentDescription = "Foto do passageiro"; scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
                         layoutParams = LinearLayout.LayoutParams(dp(30), dp(30)).apply { marginEnd = dp(8) }
-                    })
+                    }
+                    passengerRow.addView(image)
+                    bindPassengerPhoto(image, route) { bitmap ->
+                        image.setImageBitmap(bitmap)
+                        image.visibility = View.VISIBLE
+                    }
                 }
                 passengerRow.addView(TextView(this).apply {
                     text = if (route.passenger.isNotBlank()) route.passenger else "Passageiro inDrive"
@@ -2489,16 +2519,13 @@ class MainActivity : ThemedActivity() {
                 layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
             }
 
-            val photoBitmap = decodePassengerPhoto(route)
-            if (photoBitmap != null) {
-                passRow.addView(android.widget.ImageView(this).apply {
-                    setImageBitmap(photoBitmap)
-                    contentDescription = "Foto do passageiro"
-                    scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
-                    layoutParams = LinearLayout.LayoutParams(dp(32), dp(32)).apply { marginEnd = dp(6) }
-                })
-            } else {
-                passRow.addView(passIcon)
+            passRow.addView(passIcon)
+            if (hasPassengerPhoto(route)) bindPassengerPhoto(passIcon, route) { bitmap ->
+                passIcon.clearColorFilter()
+                passIcon.setImageBitmap(bitmap)
+                passIcon.contentDescription = "Foto do passageiro"
+                passIcon.scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+                passIcon.layoutParams = LinearLayout.LayoutParams(dp(32), dp(32)).apply { marginEnd = dp(6) }
             }
             passRow.addView(passName)
             passRow.tag = "card_detail"
@@ -2559,13 +2586,20 @@ class MainActivity : ThemedActivity() {
         }
 
         applyCardsDisplayMode()
+        lastRenderedCards = key
+        Log.d("AnalyzerTiming", "gen=$latestCaptureGeneration phase=cards_commit elapsed_ms=${android.os.SystemClock.elapsedRealtime() - started} offers=${limitedRoutes.size}")
     }
 
     private fun pushMapRoutes(jsRoutesArray: JSONArray) {
         val jsonStr = JSONObject.quote(jsRoutesArray.toString())
         val jsCall = "javascript:updateMultiRouteMap($jsonStr);"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
-            webView.evaluateJavascript("updateMultiRouteMap($jsonStr)", null)
+            val generation = latestCaptureGeneration
+            val start = android.os.SystemClock.elapsedRealtime()
+            webView.evaluateJavascript("updateMultiRouteMap($jsonStr)") {
+                if (generation == latestCaptureGeneration)
+                    Log.d("AnalyzerTiming", "gen=$generation phase=map_js_commit elapsed_ms=${android.os.SystemClock.elapsedRealtime() - start} offers=${jsRoutesArray.length()}")
+            }
         } else {
             webView.loadUrl(jsCall)
         }
@@ -2580,11 +2614,53 @@ class MainActivity : ThemedActivity() {
         else -> value
     }
 
-    private fun decodePassengerPhoto(route: RouteData): android.graphics.Bitmap? {
-        if (!settingsManager.getShowPassengerPhoto() || !route.passengerPhoto.startsWith("data:image/") || !route.passengerPhoto.contains(";base64,")) return null
+    private fun hasPassengerPhoto(route: RouteData): Boolean =
+        settingsManager.getShowPassengerPhoto() && route.passengerPhoto.length <= 200_000 &&
+            route.passengerPhoto.startsWith("data:image/") && route.passengerPhoto.contains(";base64,")
+
+    private fun bindPassengerPhoto(view: android.widget.ImageView, route: RouteData,
+        apply: (android.graphics.Bitmap) -> Unit) {
+        if (!hasPassengerPhoto(route)) return
+        val photo = route.passengerPhoto
+        avatarCache.get(photo)?.let { apply(it); return }
+        val binding = Any()
+        view.tag = binding
+        val capture = latestCaptureGeneration
+        fun stillBound() = !isDestroyed && view.isAttachedToWindow && view.tag === binding &&
+            settingsManager.getShowPassengerPhoto()
+        fun schedule(attempt: Int) {
+            try {
+                photoDecoder.execute {
+                    val started = android.os.SystemClock.elapsedRealtime()
+                    val decoded = avatarCache.get(photo) ?: decodePassengerPhoto(photo)?.also { avatarCache.put(photo, it) }
+                    Log.d("AnalyzerTiming", "gen=$capture phase=photo_decode elapsed_ms=${android.os.SystemClock.elapsedRealtime() - started}")
+                    if (decoded != null) runOnUiThread {
+                        if (stillBound()) apply(decoded)
+                        else if (!isDestroyed && view.tag === binding && settingsManager.getShowPassengerPhoto()) {
+                            view.post { if (stillBound()) apply(decoded) }
+                        }
+                    }
+                }
+            } catch (_: java.util.concurrent.RejectedExecutionException) {
+                Log.d("AnalyzerTiming", "gen=$capture phase=photo_queue_full")
+                val delay = PhotoRetryPolicy.nextDelay(attempt)
+                if (delay != null) view.postDelayed({ if (stillBound()) schedule(attempt + 1) }, delay)
+                else if (!isDestroyed && view.tag === binding) lastRenderedCards = null
+            }
+        }
+        schedule(0)
+    }
+
+    private fun decodePassengerPhoto(photo: String): android.graphics.Bitmap? {
         return try {
-            val bytes = android.util.Base64.decode(route.passengerPhoto.substringAfter(";base64,"), android.util.Base64.DEFAULT)
-            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            val bytes = android.util.Base64.decode(photo.substringAfter(";base64,"), android.util.Base64.DEFAULT)
+            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            var sample = 1
+            while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 128) sample *= 2
+            val options = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
         } catch (_: IllegalArgumentException) { null }
     }
 
@@ -3562,6 +3638,20 @@ class MainActivity : ThemedActivity() {
         titleRow.addView(titleView)
         titleRow.addView(closeX)
         container.addView(titleRow)
+        val historyLoss = HistoryDiagnostics.counts()
+        container.addView(TextView(this).apply {
+            text = "Histórico nesta sessão: ${historyLoss.first} leitura(s) não gravadas por fila cheia, ${historyLoss.second} por erro."
+            setTextColor(UiDesign.palette(this@MainActivity).secondary)
+            textSize = 11f
+        })
+        if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0) {
+            container.addView(android.widget.CheckBox(this).apply {
+                text = "Comparar parser experimental (diagnóstico local; pode deixar a leitura mais lenta)"
+                setTextColor(UiDesign.palette(this@MainActivity).text)
+                isChecked = settingsManager.getSpatialParserDiagnosticEnabled()
+                setOnCheckedChangeListener { _, enabled -> settingsManager.setSpatialParserDiagnosticEnabled(enabled) }
+            })
+        }
 
         // Subtitle Info
         val subText = TextView(this).apply {
