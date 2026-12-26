@@ -4,7 +4,7 @@ package com.uberanalyzer.service
 internal class OfferDismissProgress<K, W> {
     data class Row<K>(val key: K, val y: Int)
     private data class Attempt<K, W>(val key: K, val window: W, val y: Int, val tolerance: Int, val capture: Long, val viewportEpoch: Long, val allowPartialPrefix: Boolean)
-    private data class Observation<K, W>(val window: W, val rows: List<Row<K>>, val capture: Long, val viewportEpoch: Long, val completeList: Boolean)
+    private data class Observation<K, W>(val window: W, val rows: List<Row<K>>, val capture: Long, val viewportEpoch: Long, val completeList: Boolean, val absenceProofComplete: Boolean)
     private var pending: Attempt<K, W>? = null
     private var observation: Observation<K, W>? = null
     private var idleObservation: Observation<K, W>? = null
@@ -23,7 +23,7 @@ internal class OfferDismissProgress<K, W> {
     }
 
     /** Partial input must be a freshly proven, contiguous fare prefix; it never proves disappearance. */
-    @Synchronized fun observe(window: W, rows: List<Row<K>>?, capture: Long, viewportEpoch: Long = 0L, completeList: Boolean = true): Boolean {
+    @Synchronized fun observe(window: W, rows: List<Row<K>>?, capture: Long, viewportEpoch: Long = 0L, completeList: Boolean = true, absenceProofComplete: Boolean = true): Boolean {
         val attempt = pending
         if (capture <= (attempt?.capture ?: 0L) || capture <= lastObservedAt) return attempt == null
         lastObservedAt = capture
@@ -36,7 +36,7 @@ internal class OfferDismissProgress<K, W> {
         }
         val keys = rows.map { it.key }
         fun stable(previous: Observation<K, W>?): Boolean = previous != null &&
-            window == previous.window && viewportEpoch == previous.viewportEpoch && completeList == previous.completeList && capture > previous.capture &&
+            window == previous.window && viewportEpoch == previous.viewportEpoch && completeList == previous.completeList && absenceProofComplete == previous.absenceProofComplete && capture > previous.capture &&
             previous.rows.map { it.key } == keys && previous.rows.zip(rows).all { (a, b) ->
                 kotlin.math.abs(a.y - b.y) <= (attempt?.tolerance ?: 8)
             }
@@ -47,7 +47,7 @@ internal class OfferDismissProgress<K, W> {
             if (stable(priorIdle)) {
                 attempts.entries.removeAll { it.value.window == window && it.value.viewportEpoch == viewportEpoch && it.key !in keys }
             }
-            idleObservation = Observation(window, rows, capture, viewportEpoch, completeList)
+            idleObservation = Observation(window, rows, capture, viewportEpoch, completeList, absenceProofComplete)
             return true
         }
         idleObservation = null
@@ -65,14 +65,14 @@ internal class OfferDismissProgress<K, W> {
                 observation = null
                 return true
             }
-            observation = Observation(window, rows, capture, viewportEpoch, completeList)
+            observation = Observation(window, rows, capture, viewportEpoch, completeList, absenceProofComplete)
             return false
         }
         if (window == attempt.window && viewportEpoch == attempt.viewportEpoch && rows.any { kotlin.math.abs(it.y - attempt.y) <= attempt.tolerance }) {
             retirePending(attempt.key, completeList && viewportEpoch == attempt.viewportEpoch)
             return true
         }
-        if (stable(prior)) {
+        if ((completeList || absenceProofComplete) && stable(prior)) {
             if (window == attempt.window) retirePending(attempt.key, completeList && viewportEpoch == attempt.viewportEpoch)
             else {
                 // A newly opened/rotated window is not evidence that the old offer was removed.
@@ -82,7 +82,7 @@ internal class OfferDismissProgress<K, W> {
             }
             return true
         }
-        observation = Observation(window, rows, capture, viewportEpoch, completeList)
+        observation = Observation(window, rows, capture, viewportEpoch, completeList, absenceProofComplete)
         return false
     }
 
