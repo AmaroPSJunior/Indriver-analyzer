@@ -71,7 +71,7 @@ class UberAccessibilityService : AccessibilityService() {
     @Volatile private var nextScanAfter = 0L
     private data class RegionWindow(val id: Int, val packageName: String, val bounds: android.graphics.Rect)
     private data class CaptureOptions(val token: CaptureCycle.Token, val window: RegionWindow?,
-        val includePhotos: Boolean, val diagnosticTrial: Boolean)
+        val includePhotos: Boolean, val diagnosticTrial: Boolean, val viewportEpoch: Long)
     private fun timing(capture: CaptureOptions, phase: String, phaseStarted: Long, count: Int? = null) {
         Log.d("AnalyzerTiming", "gen=${capture.token.generation} phase=$phase elapsed_ms=${android.os.SystemClock.elapsedRealtime() - phaseStarted}" +
             (count?.let { " offers=$it" } ?: ""))
@@ -338,17 +338,17 @@ class UberAccessibilityService : AccessibilityService() {
         check(android.os.Looper.myLooper() == scanHandler.looper)
         if (!validateScanWindow(capture)) return
         try {
-            if (selectionInvalidatedAt > capture.token.startedAt + 750L) {
+            if (selectionInvalidatedAt > capture.token.startedAt + 750L || capture.viewportEpoch != dismissViewportEpoch) {
                 consecutiveStaleCaptures = (consecutiveStaleCaptures + 1).coerceAtMost(2)
                 timing(capture, "stale_revision", capture.token.startedAt)
                 captureCycle.requestAnother(selectionInvalidatedAt)
                 return
             }
-            consecutiveStaleCaptures = 0
+            consecutiveStaleCaptures = CaptureCadence.afterCommit(consecutiveStaleCaptures, rides.isNotEmpty(), confirmedEmpty)
             lastCommittedGeneration = capture.token.generation
             val started = android.os.SystemClock.elapsedRealtime()
             processInDriverRides(rides, isOcrSource, capturedWindow = capture.window?.bounds,
-                confirmedEmpty = confirmedEmpty, captureWindowIdentity = capture.window)
+                confirmedEmpty = confirmedEmpty, captureWindowIdentity = capture.window, captureViewportEpoch = capture.viewportEpoch)
             timing(capture, "commit", started, rides.size)
         } finally { finishScan(capture) }
     }
@@ -447,7 +447,8 @@ class UberAccessibilityService : AccessibilityService() {
         directionTargetKey: String? = null,
         directionTarget: DirectionPoint? = null,
         confirmedEmpty: Boolean = false,
-        captureWindowIdentity: RegionWindow? = null
+        captureWindowIdentity: RegionWindow? = null,
+        captureViewportEpoch: Long = -1L
     ): Boolean {
         check(android.os.Looper.myLooper() == scanHandler.looper)
         if (gesturePending || (directionFilterAlreadyChecked && recentRides !== rides)) return false
@@ -456,12 +457,12 @@ class UberAccessibilityService : AccessibilityService() {
             recentRides = rides
             recentWindow = capturedWindow?.let { android.graphics.Rect(it) }
             recentPhysicalWindow = captureWindowIdentity
-            recentViewportEpoch = dismissViewportEpoch
+            recentViewportEpoch = captureViewportEpoch
             capturedAt = scanStartedAt
             regionCapture = regionScan?.takeIf { it.captureAt == capturedAt && it.window.bounds == capturedWindow &&
                 it.session === RegionDismissSession.active && it.screenRevision == regionScreenRevision && rides.isNotEmpty() &&
                 it.window == findRegionWindow() }?.let { RegionCapture(it, rides) }
-            if (captureWindowIdentity != null && RideSelection.isFresh(capturedAt, android.os.SystemClock.elapsedRealtime(), selectionInvalidatedAt)) {
+            if (captureWindowIdentity != null && captureViewportEpoch == dismissViewportEpoch && RideSelection.isFresh(capturedAt, android.os.SystemClock.elapsedRealtime(), selectionInvalidatedAt)) {
                 val completeRows = rides.takeIf { it.isNotEmpty() && it.all(::isGestureReady) }
                     ?.mapNotNull { ride -> regionKey(RideSelection.Identity(ride.pickupAddress, ride.dropoffAddress, ride.price))
                         ?.let { OfferDismissProgress.Row(it, ride.screenRowY!!) } }
@@ -1137,7 +1138,7 @@ class UberAccessibilityService : AccessibilityService() {
         val settings = com.uberanalyzer.settings.SettingsManager(this)
         val options = CaptureOptions(token, findRideWindow(inDriveOnly = true), settings.getShowPassengerPhoto(),
             settings.getSpatialParserDiagnosticEnabled() &&
-                applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0)
+                applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0, dismissViewportEpoch)
         regionScan = RegionDismissSession.active?.let { active ->
             findRegionWindow()?.let { RegionScan(scanStartedAt, regionScreenRevision, active, it) }
         }
