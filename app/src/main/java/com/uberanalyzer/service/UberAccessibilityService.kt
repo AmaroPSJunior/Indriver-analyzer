@@ -426,14 +426,16 @@ class UberAccessibilityService : AccessibilityService() {
             findRideWindow(inDriveOnly = true) != window) return false
         val original = FareDismissEvidence.verifiedRows(staleRides)
         val fresh = FareDismissEvidence.verifiedRows(positioned)
-        val keys = fresh.mapNotNull { row ->
+        val originalByKey = fresh.mapNotNull { row ->
             val matched = RideSelection.findUnique(FareDismissEvidence.identity(row), original.map(FareDismissEvidence::identity))
                 ?.let { original.getOrNull(it) } ?: return@mapNotNull null
             if (!matched.fareDismissRateKnown || !row.fareDismissRateKnown ||
                 matched.earningsPerKm != row.earningsPerKm || matched.explicitRatePerKm != row.explicitRatePerKm ||
-                matched.corroboratingRatePerKm != row.corroboratingRatePerKm) null
-            else regionKey(FareDismissEvidence.identity(row))
-        }.toSet()
+                (matched.corroboratingRatePerKm != null && row.corroboratingRatePerKm != null &&
+                    matched.corroboratingRatePerKm != row.corroboratingRatePerKm)) null
+            else regionKey(FareDismissEvidence.identity(row))?.let { it to matched }
+        }.toMap()
+        val keys = originalByKey.keys
         if (keys.isEmpty()) return false
         // Store only current positions. The key allowlist is independent of screen order.
         recentRides = positioned
@@ -446,9 +448,11 @@ class UberAccessibilityService : AccessibilityService() {
         recentFareProofKeys = keys
         recentVisualPositions = false
         observeDismissEvidence(window, positioned)
+        fun belowCurrentRule(row: InDriverRide) = FareDismissEvidence.canDismiss(row, settings.getMinKmValue().toDouble(),
+            settings.getProtectHighProfitEnabled(), settings.getProtectHighProfitRate().toDouble())
         val candidate = fresh.firstOrNull { row -> isFareKeyAdmitted(row) && canAttemptDismiss(row) &&
-            FareDismissEvidence.canDismiss(row, settings.getMinKmValue().toDouble(),
-                settings.getProtectHighProfitEnabled(), settings.getProtectHighProfitRate().toDouble())
+            belowCurrentRule(row) &&
+            regionKey(FareDismissEvidence.identity(row))?.let { originalByKey[it]?.let(::belowCurrentRule) } == true
         }
         val index = candidate?.screenListIndex
         val attempted = index != null && performSwipeHideItem(index, automatic = true)
@@ -697,7 +701,7 @@ class UberAccessibilityService : AccessibilityService() {
         val autoHide = settings.getAutoHideEnabled()
         val maxRoutes = settings.getMaxRoutes()
         // Fare decision needs no geocoder: classify every original visible position first.
-        val fareLimit = if (FareDismissEvidence.verifiedRows(rides).any { it.screenListIndex == 3 && it.fareDismissRateKnown && it.corroboratingRatePerKm != null }) 4 else 3
+        val fareLimit = if (FareDismissEvidence.verifiedRows(rides).any { it.screenListIndex == 3 && it.fareDismissRateKnown }) 4 else 3
         val values = (0 until fareLimit).map { position ->
             val ride = rides.singleOrNull { it.screenListIndex == position }
             ride?.earningsPerKm?.takeIf { it.isFinite() && it > 0.0 } ?: Double.POSITIVE_INFINITY
