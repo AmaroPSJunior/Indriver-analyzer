@@ -18,4 +18,21 @@ class CaptureCadenceTest {
         assertEquals(750L, CaptureCadence.nextDelay(1100L, 1000L, 1750L, true))
         assertEquals(0L, CaptureCadence.nextDelay(1900L, 1000L, 1750L, true))
     }
+    @Test fun asynchronousProofHasTimeToReturnBeforeNextNormalRead() {
+        val active = CaptureCadence.fast(valueEnabled = true, asyncProofEnabled = true,
+            awaitingProgress = false, staleCount = 0)
+        assertEquals(false, active)
+        assertEquals(500L, CaptureCadence.nextDelay(2000L, 1000L, 0L, active))
+        assertEquals(false, CaptureCadence.fast(false, true, false, 0))
+        assertEquals(true, CaptureCadence.fast(true, false, false, 0))
+        assertEquals(true, CaptureCadence.fast(false, true, true, 0))
+        assertEquals(false, CaptureCadence.fast(false, false, false, 0))
+    }
+
+    @Test fun twoStaleCapturesBackOffUntilValidCommitOrGesture() {
+        assertEquals(true, CaptureCadence.fast(true, false, false, 1))
+        assertEquals(false, CaptureCadence.fast(true, false, false, 2))
+        assertEquals(false, CaptureCadence.fast(true, false, true, 3))
+        assertEquals(true, CaptureCadence.fast(true, false, true, 0))
+    }
 }
