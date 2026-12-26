@@ -9,13 +9,14 @@ internal class OfferDismissProgress<K, W> {
     private var observation: Observation<K, W>? = null
     private var idleObservation: Observation<K, W>? = null
     private var lastObservedAt = 0L
-    private val attempts = mutableMapOf<K, Int>()
-    @Synchronized fun canAttempt(key: K): Boolean = !awaitingProgress && (attempts[key] ?: 0) < 2
+    private data class AttemptCount<W>(val window: W, val count: Int)
+    private val attempts = mutableMapOf<K, AttemptCount<W>>()
+    @Synchronized fun canAttempt(key: K): Boolean = !awaitingProgress && (attempts[key]?.count ?: 0) < 2
     val awaitingProgress: Boolean @Synchronized get() = pending != null
 
     @Synchronized fun record(key: K, window: W, y: Int, tolerance: Int, capture: Long) {
         idleObservation = null
-        attempts[key] = (attempts[key] ?: 0) + 1
+        attempts[key] = AttemptCount(window, (attempts[key]?.count ?: 0) + 1)
         pending = Attempt(key, window, y, tolerance, capture)
         observation = null
         lastObservedAt = capture
@@ -39,7 +40,7 @@ internal class OfferDismissProgress<K, W> {
             // complete stable lists corroborate its disappearance.
             val priorIdle = idleObservation
             if (priorIdle != null && window == priorIdle.window && keys == priorIdle.rows) {
-                attempts.keys.retainAll(keys.toSet())
+                attempts.entries.removeAll { it.value.window == window && it.key !in keys }
             }
             idleObservation = Observation(window, keys, capture)
             return true
@@ -67,7 +68,13 @@ internal class OfferDismissProgress<K, W> {
             return true
         }
         if (prior != null && window == prior.window && keys == prior.rows && capture > prior.capture) {
-            clearConfirmedAttempt(attempt.key)
+            if (window == attempt.window) clearConfirmedAttempt(attempt.key)
+            else {
+                // A newly opened/rotated window is not evidence that the old offer was removed.
+                // Retire only the pending action; retain its attempt count.
+                pending = null
+                observation = null
+            }
             return true
         }
         observation = Observation(window, keys, capture)
