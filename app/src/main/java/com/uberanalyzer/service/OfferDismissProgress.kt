@@ -4,7 +4,7 @@ package com.uberanalyzer.service
 internal class OfferDismissProgress<K, W> {
     data class Row<K>(val key: K, val y: Int)
     private data class Attempt<K, W>(val key: K, val window: W, val y: Int, val tolerance: Int, val capture: Long, val viewportEpoch: Long)
-    private data class Observation<K, W>(val window: W, val rows: List<K>, val capture: Long, val viewportEpoch: Long)
+    private data class Observation<K, W>(val window: W, val rows: List<Row<K>>, val capture: Long, val viewportEpoch: Long)
     private var pending: Attempt<K, W>? = null
     private var observation: Observation<K, W>? = null
     private var idleObservation: Observation<K, W>? = null
@@ -35,14 +35,19 @@ internal class OfferDismissProgress<K, W> {
             return attempt == null
         }
         val keys = rows.map { it.key }
+        fun stable(previous: Observation<K, W>?): Boolean = previous != null &&
+            window == previous.window && viewportEpoch == previous.viewportEpoch && capture > previous.capture &&
+            previous.rows.map { it.key } == keys && previous.rows.zip(rows).all { (a, b) ->
+                kotlin.math.abs(a.y - b.y) <= (attempt?.tolerance ?: 8)
+            }
         if (attempt == null) {
             // A previously failed key can become eligible again only after two
             // complete stable lists corroborate its disappearance.
             val priorIdle = idleObservation
-            if (priorIdle != null && window == priorIdle.window && keys == priorIdle.rows && viewportEpoch == priorIdle.viewportEpoch) {
+            if (stable(priorIdle)) {
                 attempts.entries.removeAll { it.value.window == window && it.value.viewportEpoch == viewportEpoch && it.key !in keys }
             }
-            idleObservation = Observation(window, keys, capture, viewportEpoch)
+            idleObservation = Observation(window, rows, capture, viewportEpoch)
             return true
         }
         idleObservation = null
@@ -51,23 +56,23 @@ internal class OfferDismissProgress<K, W> {
         if (same != null) {
             // A failed or cancelled gesture must not freeze the entire queue.
             // Retry only after two complete fresh observations of the same key in the same slot.
-            if (window != attempt.window || viewportEpoch != attempt.viewportEpoch || kotlin.math.abs(same.y - attempt.y) > attempt.tolerance) {
-                observation = null
-                return false
-            }
-            if (prior != null && window == prior.window && keys == prior.rows && viewportEpoch == prior.viewportEpoch && capture > prior.capture) {
+            if (stable(prior)) {
+                // Reordered rows may recover only with two stable full captures.
+                // A different window/viewport must not authorize repeating the old action.
+                if (window != attempt.window || viewportEpoch != attempt.viewportEpoch)
+                    attempts[attempt.key] = AttemptCount(attempt.window, 2, attempt.viewportEpoch)
                 pending = null
                 observation = null
                 return true
             }
-            observation = Observation(window, keys, capture, viewportEpoch)
+            observation = Observation(window, rows, capture, viewportEpoch)
             return false
         }
-        if (window == attempt.window && rows.any { kotlin.math.abs(it.y - attempt.y) <= attempt.tolerance }) {
+        if (window == attempt.window && viewportEpoch == attempt.viewportEpoch && rows.any { kotlin.math.abs(it.y - attempt.y) <= attempt.tolerance }) {
             clearConfirmedAttempt(attempt.key, viewportEpoch == attempt.viewportEpoch)
             return true
         }
-        if (prior != null && window == prior.window && keys == prior.rows && viewportEpoch == prior.viewportEpoch && capture > prior.capture) {
+        if (stable(prior)) {
             if (window == attempt.window) clearConfirmedAttempt(attempt.key, viewportEpoch == attempt.viewportEpoch)
             else {
                 // A newly opened/rotated window is not evidence that the old offer was removed.
@@ -77,7 +82,7 @@ internal class OfferDismissProgress<K, W> {
             }
             return true
         }
-        observation = Observation(window, keys, capture, viewportEpoch)
+        observation = Observation(window, rows, capture, viewportEpoch)
         return false
     }
 
@@ -89,8 +94,12 @@ internal class OfferDismissProgress<K, W> {
 
     @Synchronized fun confirmEmptyForWindow(window: W) {
         // A different application window cannot prove that the attempted offer left.
-        if (pending != null && pending?.window != window) return
-        confirmEmpty()
+        attempts.entries.removeAll { it.value.window == window }
+        if (pending?.window == window) {
+            pending = null
+            observation = null
+        }
+        idleObservation = null
     }
 
     @Synchronized fun confirmEmpty() {
