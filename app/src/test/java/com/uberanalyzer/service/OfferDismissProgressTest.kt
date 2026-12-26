@@ -129,4 +129,45 @@ class OfferDismissProgressTest {
         assertFalse(ledger.canAttempt("first"))
         assertTrue(ledger.canAttempt("second"))
     }
+    @Test fun provenPrefixAdvancesSequentiallyAfterReplacementButKeepsAttemptCounts() {
+        val ledger = OfferDismissProgress<String, String>()
+        ledger.record("A", "window", 100, 10, 100, 1, allowPartialPrefix = true)
+        assertTrue(ledger.observe("window", listOf(row("B",100), row("C",200)), 200, 1, completeList = false))
+        assertTrue(ledger.canAttempt("B"))
+        ledger.record("B", "window", 100, 10, 200, 1, allowPartialPrefix = true)
+        assertTrue(ledger.observe("window", listOf(row("C",100), row("D",200)), 300, 1, completeList = false))
+        ledger.record("C", "window", 100, 10, 300, 1, allowPartialPrefix = true)
+        assertTrue(ledger.observe("window", listOf(row("D",100)), 400, 1, completeList = false))
+        assertTrue(ledger.canAttempt("D"))
+        ledger.record("A", "window", 100, 10, 400, 1, allowPartialPrefix = true)
+        assertTrue(ledger.observe("window", listOf(row("D",100)), 500, 1, completeList = false))
+        assertFalse(ledger.canAttempt("A"))
+        ledger.observe("window", listOf(row("D",100)), 600, 1, completeList = false)
+        ledger.observe("window", listOf(row("D",100)), 700, 1, completeList = false)
+        assertFalse(ledger.canAttempt("A"))
+    }
+
+    @Test fun partialReadCannotRetireNonFareGestureOrProveSimpleAbsence() {
+        val ledger = OfferDismissProgress<String, String>()
+        ledger.record("A", "window", 100, 10, 100, 1)
+        assertFalse(ledger.observe("window", listOf(row("B",100)), 200, 1, completeList = false))
+        assertFalse(ledger.observe("window", listOf(row("B",100)), 300, 1, completeList = false))
+        assertFalse(ledger.canAttempt("B"))
+        ledger.confirmEmptyForWindow("window")
+        ledger.record("A", "window", 300, 10, 400, 1, allowPartialPrefix = true)
+        assertFalse(ledger.observe("window", listOf(row("B",100)), 500, 1, completeList = false))
+        assertFalse(ledger.observe("window", null, 550, 1, completeList = false))
+        assertFalse(ledger.observe("window", listOf(row("B",100)), 600, 1, completeList = false))
+        assertTrue(ledger.observe("window", listOf(row("B",100)), 700, 1, completeList = false))
+        assertTrue(ledger.canAttempt("B"))
+    }
+
+    @Test fun scrollAndUnchangedOfferDoNotAllowPrematureRetry() {
+        val ledger = OfferDismissProgress<String, String>()
+        ledger.record("A", "window", 100, 10, 100, 1, allowPartialPrefix = true)
+        assertFalse(ledger.observe("window", listOf(row("A",100),row("B",200)), 200, 2, completeList = false))
+        assertTrue(ledger.observe("window", listOf(row("A",100),row("B",200)), 300, 2, completeList = false))
+        assertFalse(ledger.canAttempt("A"))
+        assertTrue(ledger.canAttempt("B"))
+    }
 }
