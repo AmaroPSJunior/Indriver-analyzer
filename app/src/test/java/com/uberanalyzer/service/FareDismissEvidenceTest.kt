@@ -40,7 +40,9 @@ class FareDismissEvidenceTest {
         assertFalse(FareDismissEvidence.canDismiss(cheap, 4.0, true, 3.0))
         assertFalse(FareDismissEvidence.canDismiss(cheap.copy(corroboratingRatePerKm = 4.5), 4.0, false, 0.0))
         assertFalse(FareDismissEvidence.canDismiss(cheap.copy(fareDismissRateKnown = false), 4.0, false, 0.0))
-        assertFalse(FareDismissEvidence.canDismiss(cheap.copy(corroboratingRatePerKm = null), 4.0, false, 0.0))
+        assertTrue(FareDismissEvidence.canDismiss(cheap.copy(corroboratingRatePerKm = null), 4.0, false, 0.0))
+        assertFalse(FareDismissEvidence.canDismiss(cheap.copy(explicitRatePerKm = null, corroboratingRatePerKm = null), 4.0, false, 0.0))
+        assertFalse(FareDismissEvidence.canDismiss(cheap.copy(corroboratingRatePerKm = 3.6), 4.0, false, 0.0))
         assertFalse(FareDismissEvidence.canDismiss(row(1, 4.2), 4.0, true, 4.0))
         assertTrue(FareDismissEvidence.canDismiss(cheap.copy(explicitRatePerKm = null), 4.0, false, 0.0))
     }
