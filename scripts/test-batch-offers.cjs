@@ -65,7 +65,8 @@ check('fallback evidence and both native public geocoders respect the same throt
 check('all automatic filters recheck their own current rule; manual is not denied by automatic retry ledger', () => {
   const value = service.slice(service.indexOf('fun scheduleValueDismiss()'), service.indexOf('if (valueEligible.isEmpty())'));
   assert.match(value,/currentSettings\.getAutoHideEnabled\(\)/);
-  assert.match(value,/availableValueDismiss\(currentSettings, snapshot\) == index/);
+  assert.match(value,/FareDismissEvidence\.findRejected\(intended, recentRides,/);
+  assert.match(value,/target\.screenListIndex\?\.let \{ performSwipeHideItem\(it, automatic = true\)/);
   assert.match(service,/currentSettings\.getSelectedDestinationFilterAddress\(\) != targetAddress/);
   assert.match(service,/currentSettings\.getDestinationDirectionFilterEnabled\(\)/);
   assert.match(service,/geometryMatches\(\).*findRegionWindow\(\)/);
