@@ -47,4 +47,30 @@ class OfferDismissProgressTest {
         ledger.confirmEmpty()
         assertFalse(ledger.awaitingProgress)
     }
+    @Test fun stableUnchangedSlotAllowsOneRetryAndThenOtherOffers() {
+        val ledger = OfferDismissProgress<String, String>()
+        val rows = listOf(row("first", 100), row("second", 200))
+        ledger.record("first", "window", 100, 10, 100)
+        assertFalse(ledger.observe("window", rows, 200))
+        assertTrue(ledger.observe("window", rows, 300))
+        assertTrue(ledger.canAttempt("first"))
+        ledger.record("first", "window", 100, 10, 300)
+        assertFalse(ledger.observe("window", rows, 400))
+        assertTrue(ledger.observe("window", rows, 500))
+        assertFalse(ledger.canAttempt("first"))
+        assertTrue(ledger.canAttempt("second"))
+        ledger.confirmEmpty()
+        assertTrue(ledger.canAttempt("first"))
+    }
+
+    @Test fun movedOrIncompleteRowsNeverAuthorizeRetry() {
+        val ledger = OfferDismissProgress<String, String>()
+        ledger.record("first", "window", 100, 10, 100)
+        assertFalse(ledger.observe("window", listOf(row("first", 200)), 200))
+        assertFalse(ledger.observe("window", listOf(row("first", 200)), 300))
+        assertFalse(ledger.observe("window", listOf(row("first", 100)), 400))
+        assertFalse(ledger.observe("window", null, 500))
+        assertFalse(ledger.observe("window", listOf(row("first", 100)), 600))
+        assertTrue(ledger.observe("window", listOf(row("first", 100)), 700))
+    }
 }
