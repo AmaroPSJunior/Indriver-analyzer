@@ -197,7 +197,7 @@ class UberAccessibilityService : AccessibilityService() {
                 event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED)) {
             selectionInvalidatedAt = android.os.SystemClock.elapsedRealtime()
             recentFareActionable = false
-        recentFareProofKeys = null
+            recentFareProofKeys = null
             if (isExactInDrivePackage(pkg)) {
                 regionScreenRevision++
                 if (!recentActionable && recentVisualPositions) {
@@ -428,7 +428,7 @@ class UberAccessibilityService : AccessibilityService() {
         val fresh = FareDismissEvidence.verifiedRows(positioned)
         val keys = fresh.mapNotNull { row ->
             val matched = RideSelection.findUnique(FareDismissEvidence.identity(row), original.map(FareDismissEvidence::identity))
-                ?.let(original::getOrNull) ?: return@mapNotNull null
+                ?.let { original.getOrNull(it) } ?: return@mapNotNull null
             if (!matched.fareDismissRateKnown || !row.fareDismissRateKnown ||
                 matched.earningsPerKm != row.earningsPerKm || matched.explicitRatePerKm != row.explicitRatePerKm ||
                 matched.corroboratingRatePerKm != row.corroboratingRatePerKm) null
@@ -462,7 +462,7 @@ class UberAccessibilityService : AccessibilityService() {
     }
 
     private fun isFareKeyAdmitted(ride: InDriverRide): Boolean =
-        recentFareActionable && (recentFareProofKeys?.let { regionKey(FareDismissEvidence.identity(ride)) in it } ?: true)
+        recentFareActionable && (recentFareProofKeys?.let { keys -> regionKey(FareDismissEvidence.identity(ride))?.let(keys::contains) == true } ?: true)
 
     private fun observeDismissEvidence(window: RegionWindow, rides: List<InDriverRide>) {
         fun ledgerRows(items: List<InDriverRide>): List<OfferDismissProgress.Row<RegionKey>>? =
@@ -1201,7 +1201,7 @@ class UberAccessibilityService : AccessibilityService() {
         } else if (!recentActionable) return false
         // Every automatic filter shares one verified gesture ledger.
         if (automatic && offerDismissProgress.awaitingProgress) return false
-        if (destroyed || pendingSelection != null || itemIndex < 0 || (automatic && itemIndex > if (fareFilter) 3 else 2) || gesturePending || android.os.SystemClock.elapsedRealtime() < nextScanAfter) return false
+        if (destroyed || pendingSelection != null || itemIndex < 0 || (automatic && itemIndex > (if (fareFilter) 3 else 2)) || gesturePending || android.os.SystemClock.elapsedRealtime() < nextScanAfter) return false
         val settings = com.uberanalyzer.settings.SettingsManager(this)
         if (addressFilter && !settings.getDestinationDirectionFilterEnabled()) return false
         val physicalWindow = findRideWindow(inDriveOnly = true, exactInDrive = addressFilter) ?: return false
@@ -1269,7 +1269,7 @@ class UberAccessibilityService : AccessibilityService() {
         gesturePending = true
         recentActionable = false
         recentFareActionable = false
-            recentFareProofKeys = null
+        recentFareProofKeys = null
         visualAdmission.clear()
         captureCycle.invalidate()
         isTaskPending = false
@@ -1421,7 +1421,7 @@ class UberAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         destroyed = true
         recentFareActionable = false
-            recentFareProofKeys = null
+        recentFareProofKeys = null
         captureCycle.invalidate()
         isTaskPending = false
         regionCapture = null
