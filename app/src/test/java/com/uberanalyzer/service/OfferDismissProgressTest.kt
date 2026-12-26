@@ -170,4 +170,13 @@ class OfferDismissProgressTest {
         assertFalse(ledger.canAttempt("A"))
         assertTrue(ledger.canAttempt("B"))
     }
+    @Test fun individualRowsWithoutCompletePrefixCannotProveAbsenceButCanProveSlotReplacement() {
+        val ledger = OfferDismissProgress<String, String>()
+        ledger.record("A", "window", 200, 10, 100, 1, allowPartialPrefix = true)
+        assertFalse(ledger.observe("window", listOf(row("B",300)), 200, 1, completeList = false, absenceProofComplete = false))
+        assertFalse(ledger.observe("window", listOf(row("B",300)), 300, 1, completeList = false, absenceProofComplete = false))
+        assertFalse(ledger.canAttempt("B"))
+        assertTrue(ledger.observe("window", listOf(row("B",200)), 400, 1, completeList = false, absenceProofComplete = false))
+        assertTrue(ledger.canAttempt("B"))
+    }
 }
