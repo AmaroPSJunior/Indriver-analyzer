@@ -35,4 +35,9 @@ class CaptureCadenceTest {
         assertEquals(false, CaptureCadence.fast(true, false, true, 3))
         assertEquals(true, CaptureCadence.fast(true, false, true, 0))
     }
+    @Test fun failedOcrCannotResetStaleBackoff() {
+        assertEquals(2, CaptureCadence.afterCommit(2, false, false))
+        assertEquals(0, CaptureCadence.afterCommit(2, true, false))
+        assertEquals(0, CaptureCadence.afterCommit(2, false, true))
+    }
 }
