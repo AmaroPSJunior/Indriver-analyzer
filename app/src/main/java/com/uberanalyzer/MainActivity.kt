@@ -101,6 +101,7 @@ class MainActivity : ThemedActivity() {
     private var regionGestureCaptureAt = 0L
     private var latestCaptureAt = 0L
     private var latestCaptureGeneration = 0L
+    private var latestCaptureVisualOnly = false
     private data class CardsRenderState(val routes: List<RouteData>, val layout: String, val palette: UiDesign.Palette,
         val minimized: Boolean, val photo: Boolean, val name: Boolean, val metrics: Boolean,
         val minKm: Float, val alertKm: Float)
@@ -168,6 +169,9 @@ class MainActivity : ThemedActivity() {
             val confirmedEmpty = intent?.getBooleanExtra("capture_empty_confirmed", false) == true
             val capture = intent?.getLongExtra("capture_at", 0L) ?: 0L
             val captureGen = intent?.getLongExtra("capture_generation", 0L) ?: 0L
+            val visualOnly = intent?.getBooleanExtra("capture_visual_only", false) == true
+            if (visualOnly && (settingsManager.getDestinationDirectionFilterEnabled() || regionCommitted != null ||
+                    regionPreferences.getBoolean("enabled", false))) return
             val directionPending = intent?.getBooleanExtra("direction_pending", false) == true
             val pendingTarget = if (directionPending) intent?.getStringExtra("direction_filter_address") else null
             if (capture > 0L && capture < latestCaptureAt) return
@@ -275,6 +279,7 @@ class MainActivity : ThemedActivity() {
                     RideSelection.Identity(it.pickup, it.dropoff, it.price)
                 }
                 if (capture > 0L) { latestCaptureAt = capture; latestCaptureGeneration = captureGen }
+                latestCaptureVisualOnly = false
                 directionProjectionPending = true
                 regionGestureCaptureAt = 0L
                 regionLastOfferAt = if (retained.isEmpty()) 0L else android.os.SystemClock.elapsedRealtime()
@@ -282,14 +287,26 @@ class MainActivity : ThemedActivity() {
                 return
             }
             // A verified empty result clears stale routes; transient, unverified reads do not.
-            if (routesList.isEmpty() && verifiedTarget == null && !confirmedEmpty) return
+            if (routesList.isEmpty() && verifiedTarget == null && !confirmedEmpty && !visualOnly) return
             directionProjectionPending = false
+            latestCaptureVisualOnly = visualOnly
             if (capture > 0L) { latestCaptureAt = capture; latestCaptureGeneration = captureGen }
             latestRoutesDirectionFilterAddress = verifiedTarget
 
-            regionGestureCaptureAt = intent?.getLongExtra("region_capture_at", 0L) ?: 0L
-            regionLastOfferAt = if (routesList.isEmpty()) 0L else android.os.SystemClock.elapsedRealtime()
-            displayRoutesOnMap(routesList, allowCached = verifiedTarget == null && !confirmedEmpty)
+            regionGestureCaptureAt = if (visualOnly) 0L else intent?.getLongExtra("region_capture_at", 0L) ?: 0L
+            regionLastOfferAt = if (visualOnly || routesList.isEmpty()) 0L else android.os.SystemClock.elapsedRealtime()
+            displayRoutesOnMap(routesList, allowCached = verifiedTarget == null && !confirmedEmpty && !visualOnly)
+            if (visualOnly && capture > 0L) {
+                // This corroborated display is provisional, not a confirmed empty screen or a gesture proof.
+                val expiresIn = (capture + 5000L - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+                regionProjectionHandler.postDelayed({
+                    if (!isDestroyed && !isFinishing && latestCaptureAt == capture && latestCaptureGeneration == captureGen) {
+                        regionGestureCaptureAt = 0L
+                        regionLastOfferAt = 0L
+                        displayRoutesOnMap(emptyList(), allowCached = false)
+                    }
+                }, expiresIn)
+            }
         }
     }
 
@@ -1926,11 +1943,16 @@ class MainActivity : ThemedActivity() {
     }
 
     private fun displayRoutesOnMap(routes: List<RouteData>, allowCached: Boolean = true) {
-        if (routes.isNotEmpty() || !allowCached) latestCapturedRoutes = routes.toList()
         val configuredMaximum = settingsManager.getMaxRoutes()
         val directionEnabled = settingsManager.getDestinationDirectionFilterEnabled()
+        val suppressProvisional = latestCaptureVisualOnly && (directionEnabled || regionCommitted != null)
+        if (suppressProvisional) {
+            latestCapturedRoutes = emptyList()
+            regionGestureCaptureAt = 0L
+            regionLastOfferAt = 0L
+        } else if (routes.isNotEmpty() || !allowCached) latestCapturedRoutes = routes.toList()
         val maxVisibleRoutes = if (directionEnabled) minOf(configuredMaximum, 3) else configuredMaximum
-        val sourceRoutes = if (routes.isNotEmpty() || !allowCached) routes else latestCapturedRoutes
+        val sourceRoutes = if (suppressProvisional) emptyList() else if (routes.isNotEmpty() || !allowCached) routes else latestCapturedRoutes
         val region = regionCommitted
         val limited = if (region == null) sourceRoutes.take(maxVisibleRoutes) else sourceRoutes
         val selectedAddress = settingsManager.getSelectedDestinationFilterAddress()
@@ -1961,7 +1983,7 @@ class MainActivity : ThemedActivity() {
             regionVisibleProofIds = emptySet()
             currentActiveRoutes = limited.toMutableList()
             unverifiedRegionRoutes = emptySet()
-            renderCardsUi(limited, skipIfUnchanged = true)
+            renderCardsUi(limited, notifyProfit = !latestCaptureVisualOnly, skipIfUnchanged = true)
         }
         // Evidence uses the capture list before visual Region filtering, never a rendered index.
         if (region != null) emitRegionEvidence(limited.take(maxVisibleRoutes))

@@ -74,6 +74,6 @@ check('all automatic filters recheck their own current rule; manual is not denie
   assert.match(service,/recentViewportEpoch != dismissViewportEpoch/);
   const manual = service.slice(service.indexOf('fun performSwipeHideItem('), service.indexOf('internal fun showRegionProjection('));
   assert.match(manual,/if \(automatic && offerDismissProgress\.awaitingProgress\) return false/);
-  assert.match(manual,/if \(automatic && ride != null\) \{[\s\S]*canAttemptDismiss\(ride\)/);
+  assert.match(manual,/if \(automatic\) \{[\s\S]*canAttemptDismiss\(ride\)/);
 });
 assert.equal(errors.length,0,errors.join(', '));
