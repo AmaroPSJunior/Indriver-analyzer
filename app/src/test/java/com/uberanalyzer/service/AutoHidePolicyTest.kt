@@ -48,4 +48,9 @@ class AutoHidePolicyTest {
         assertNull(AutoHidePolicy.firstBelowMinimum(listOf(0.0, Double.NaN, Double.POSITIVE_INFINITY), 2.0))
         assertNull(AutoHidePolicy.firstBelowMinimum(emptyList(), 2.0))
     }
+    @Test fun fourthOnlyWithExplicitProofAndDisplayedEquality() {
+        assertEquals(listOf(1, 2), AutoHidePolicy.rejectedPositions(listOf(2.5, 2.4, 2.3, 2.2), 2.5))
+        assertEquals(listOf(1, 2, 3), AutoHidePolicy.rejectedPositions(listOf(2.499999, 2.4, 2.3, 2.2), 2.5, 4, 4))
+        assertEquals(listOf(0, 1, 2), AutoHidePolicy.rejectedPositions(listOf(3.0, 3.5, 3.9, 4.0), 4.0, 4, 4))
+    }
 }
