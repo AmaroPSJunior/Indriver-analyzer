@@ -3,7 +3,6 @@ package com.uberanalyzer.service
 import com.uberanalyzer.model.InDriverRide
 import com.uberanalyzer.parser.RideAddressParser
 import kotlin.math.abs
-import kotlin.math.round
 
 /** Individual complete fare identities within a structurally verified visible prefix.
  * Never use this evidence to authorize address, region, manual or selection gestures. */
@@ -54,9 +53,7 @@ internal object FareDismissEvidence {
         if (!ride.fareDismissRateKnown || !ride.farePositionVerified || !minimum.isFinite() || minimum <= 0.0 ||
             (protect && (!protectRate.isFinite() || protectRate <= 0.0))) return false
         val limit = if (protect) minOf(minimum, protectRate) else minimum
-        // A value shown rounded to the configured limit (e.g. R$2.50) is not below it.
-        fun rejected(rate: Double): Boolean = rate.isFinite() && rate > 0.0 &&
-            rate < limit && round(rate * 100.0) / 100.0 < limit
+        fun rejected(rate: Double): Boolean = rate.isFinite() && rate > 0.0 && rate < limit
         val primary = ride.explicitRatePerKm ?: ride.corroboratingRatePerKm ?: return false
         if (!rejected(primary) || !rejected(ride.earningsPerKm)) return false
         // If independent evidence suggests this could be eligible, err on the side of retention.
