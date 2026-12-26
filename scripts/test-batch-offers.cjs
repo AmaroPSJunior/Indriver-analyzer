@@ -15,7 +15,7 @@ check('one remaining known low-value offer can be rejected', () => {
 check('whole batch is filtered before visual truncation; no swipe batch',() => {
   assert.match(service,/AutoHidePolicy\.rejectedPositions/);
   assert.match(service,/val visibleRides = .*filter/);
-  assert.match(service,/firstBelowMinimum/);
+  assert.match(service,/availableValueDismiss/);
   assert.match(service,/finishHideGesture[\s\S]*recentRides = emptyList\(\)[\s\S]*requestImmediateInDriverScan\(\)/);
 });
 check('explicit empty result clears previous cards and map, not OCR failure', () => {
