@@ -10,6 +10,9 @@ internal object CaptureCadence {
     fun fast(valueEnabled: Boolean, asyncProofEnabled: Boolean, awaitingProgress: Boolean, staleCount: Int): Boolean =
         staleCount < 2 && (awaitingProgress || (valueEnabled && !asyncProofEnabled))
 
+    fun afterCommit(staleCount: Int, hasRides: Boolean, confirmedEmpty: Boolean): Int =
+        if (hasRides || confirmedEmpty) 0 else staleCount
+
     fun interval(activeFilter: Boolean): Long =
         if (activeFilter) ACTIVE_INTERVAL_MS else BACKGROUND_INTERVAL_MS
 
