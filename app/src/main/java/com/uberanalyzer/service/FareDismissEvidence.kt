@@ -54,11 +54,17 @@ internal object FareDismissEvidence {
             (protect && (!protectRate.isFinite() || protectRate <= 0.0))) return false
         val limit = if (protect) minOf(minimum, protectRate) else minimum
         fun rejected(rate: Double): Boolean = AutoHidePolicy.isBelowThreshold(rate, limit)
-        // The pickup plus complete trip distance must be corroborated; a badge alone
-        // cannot prove that the price covers every travelled kilometre.
-        val totalRate = ride.corroboratingRatePerKm ?: return false
-        if (!rejected(totalRate) || !rejected(ride.earningsPerKm)) return false
-        return ride.explicitRatePerKm?.let(::rejected) ?: true
+        val displayed = ride.explicitRatePerKm
+        val calculated = ride.corroboratingRatePerKm
+        val primary = displayed ?: calculated ?: return false
+        if (!rejected(primary) || !rejected(ride.earningsPerKm)) return false
+        // When the independent two-distance calculation is available, a discrepant
+        // badge is uncertain even if one or both readings happen to be low.
+        if (displayed != null && calculated != null) {
+            if (!rejected(calculated) || abs(displayed - calculated) > maxOf(0.05, displayed * 0.03) + 1e-6)
+                return false
+        }
+        return true
     }
 
     /** Match the original queued identity again; the previous screen index is never retained. */
