@@ -57,6 +57,8 @@ class UberAccessibilityService : AccessibilityService() {
     @Volatile private var recentWindow: android.graphics.Rect? = null
     @Volatile private var recentPhysicalWindow: RegionWindow? = null
     @Volatile private var recentActionable = false
+    @Volatile private var recentFareActionable = false
+    private var recentFareProofKeys: Set<RegionKey>? = null
     private var recentVisualPositions = false
     private val visualAdmission = StaleVisualAdmission<RegionWindow, List<Any>, List<Int?>>()
     private var dismissViewportEpoch = 0L
@@ -74,7 +76,7 @@ class UberAccessibilityService : AccessibilityService() {
     @Volatile private var nextScanAfter = 0L
     private data class RegionWindow(val id: Int, val packageName: String, val bounds: android.graphics.Rect)
     private data class CaptureOptions(val token: CaptureCycle.Token, val window: RegionWindow?,
-        val includePhotos: Boolean, val diagnosticTrial: Boolean, val viewportEpoch: Long)
+        val includePhotos: Boolean, val diagnosticTrial: Boolean, val viewportEpoch: Long, val photoRateFloor: Double?)
     private fun timing(capture: CaptureOptions, phase: String, phaseStarted: Long, count: Int? = null) {
         Log.d("AnalyzerTiming", "gen=${capture.token.generation} phase=$phase elapsed_ms=${android.os.SystemClock.elapsedRealtime() - phaseStarted}" +
             (count?.let { " offers=$it" } ?: ""))
@@ -194,6 +196,8 @@ class UberAccessibilityService : AccessibilityService() {
                 event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
                 event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED)) {
             selectionInvalidatedAt = android.os.SystemClock.elapsedRealtime()
+            recentFareActionable = false
+            recentFareProofKeys = null
             if (isExactInDrivePackage(pkg)) {
                 regionScreenRevision++
                 if (!recentActionable && recentVisualPositions) {
@@ -263,7 +267,8 @@ class UberAccessibilityService : AccessibilityService() {
                             timing(capture, "ocr_ready", capture.token.startedAt)
                             val rideLines = lines.filter { it.boundingBox?.let(targetBounds::contains) == true }
                             val spatial = RideParser.parseInDriverSpatialLines(rideLines, fullImage,
-                                includeAddresslessCards = true, includePassengerPhotos = capture.includePhotos)
+                                includeAddresslessCards = true, includePassengerPhotos = capture.includePhotos,
+                                photoRateFloor = capture.photoRateFloor)
                             // Normal installed debug-signed APKs do not pay for the comparative parser.
                             if (capture.diagnosticTrial && fullImage != null) runCatching {
                                 val trialLines = rideLines.map { line ->
@@ -305,6 +310,8 @@ class UberAccessibilityService : AccessibilityService() {
         // Same physical application window, not merely the same screen bounds.
         if (capture.window != findRideWindow(inDriveOnly = true)) {
             consecutiveStaleCaptures = (consecutiveStaleCaptures + 1).coerceAtMost(2)
+            recentFareActionable = false
+            recentFareProofKeys = null
             timing(capture, "stale_window", capture.token.startedAt)
             captureCycle.requestAnother(android.os.SystemClock.elapsedRealtime())
             finishScan(capture)
@@ -322,7 +329,7 @@ class UberAccessibilityService : AccessibilityService() {
             val parsing = android.os.SystemClock.elapsedRealtime()
             try {
                 val fallback = RideParser.parseInDriverSpatialLines(lines, includeAddresslessCards = true,
-                    includePassengerPhotos = capture.includePhotos)
+                    includePassengerPhotos = capture.includePhotos, photoRateFloor = capture.photoRateFloor)
                 val rides = RideCaptureRecovery.resolve(spatial, fallback) {
                     RideParser.parseInDriverList(ocrText.replace("\n", " | ")).map {
                         if (capture.includePhotos) it else it.copy(passengerPhoto = "")
@@ -348,6 +355,8 @@ class UberAccessibilityService : AccessibilityService() {
             consecutiveStaleCaptures = (consecutiveStaleCaptures + 1).coerceAtMost(2)
             timing(capture, "stale_revision", capture.token.startedAt)
             recentActionable = false
+            recentFareActionable = false
+            recentFareProofKeys = null
             captureCycle.requestAnother(selectionInvalidatedAt)
             recoverCurrentEvidence(capture, rides, isOcrSource)
             return
@@ -391,6 +400,10 @@ class UberAccessibilityService : AccessibilityService() {
                         publishScan(capture, positioned, false, false, observedAt, observedEpoch, true, true)
                     } else if (observedEpoch == dismissViewportEpoch &&
                         RideSelection.isFresh(observedAt, now, selectionInvalidatedAt) &&
+                        tryFreshFareOnly(capture, staleRides, positioned, observedAt, observedEpoch)) {
+                        // Current node evidence may discard a fare without waiting for unrelated cards/map/photos.
+                    } else if (observedEpoch == dismissViewportEpoch &&
+                        RideSelection.isFresh(observedAt, now, selectionInvalidatedAt) &&
                         publishFreshVisualPrefix(capture, staleRides, positioned, observedAt, observedEpoch)) {
                         // Fresh geometry corroborates a visible prefix, but not the entire gesture list.
                     } else {
@@ -399,6 +412,75 @@ class UberAccessibilityService : AccessibilityService() {
                 } finally { finishScan(capture) }
             }
         }
+    }
+
+    /** Fast value-only action from current nodes, with independent OCR identity/rate corroboration.
+     * A provisional visual snapshot never enters this path. No older pixel coordinate is used. */
+    private fun tryFreshFareOnly(capture: CaptureOptions, staleRides: List<InDriverRide>,
+        positioned: List<InDriverRide>, observedAt: Long, observedEpoch: Long): Boolean {
+        val settings = com.uberanalyzer.settings.SettingsManager(this)
+        val window = capture.window ?: return false
+        if (!settings.getAutoHideEnabled() || !canPublishProvisional(settings) ||
+            pendingSelection != null || gesturePending || capture.viewportEpoch != observedEpoch ||
+            observedEpoch != dismissViewportEpoch || selectionInvalidatedAt > observedAt ||
+            findRideWindow(inDriveOnly = true) != window) return false
+        val original = FareDismissEvidence.verifiedRows(staleRides)
+        val fresh = FareDismissEvidence.verifiedRows(positioned)
+        val originalByKey = fresh.mapNotNull { row ->
+            val matched = RideSelection.findUnique(FareDismissEvidence.identity(row), original.map(FareDismissEvidence::identity))
+                ?.let { original.getOrNull(it) } ?: return@mapNotNull null
+            if (!matched.fareDismissRateKnown || !row.fareDismissRateKnown ||
+                matched.earningsPerKm != row.earningsPerKm || matched.explicitRatePerKm != row.explicitRatePerKm ||
+                (matched.corroboratingRatePerKm != null && row.corroboratingRatePerKm != null &&
+                    matched.corroboratingRatePerKm != row.corroboratingRatePerKm)) null
+            else regionKey(FareDismissEvidence.identity(row))?.let { it to matched }
+        }.toMap()
+        val keys = originalByKey.keys
+        if (keys.isEmpty()) return false
+        // Store only current positions. The key allowlist is independent of screen order.
+        recentRides = positioned
+        recentWindow = Rect(window.bounds)
+        recentPhysicalWindow = window
+        recentViewportEpoch = observedEpoch
+        capturedAt = observedAt
+        recentActionable = false
+        recentFareActionable = true
+        recentFareProofKeys = keys
+        recentVisualPositions = false
+        observeDismissEvidence(window, positioned)
+        fun belowCurrentRule(row: InDriverRide) = FareDismissEvidence.canDismiss(row, settings.getMinKmValue().toDouble(),
+            settings.getProtectHighProfitEnabled(), settings.getProtectHighProfitRate().toDouble())
+        val candidate = fresh.firstOrNull { row -> isFareKeyAdmitted(row) && canAttemptDismiss(row) &&
+            belowCurrentRule(row) &&
+            regionKey(FareDismissEvidence.identity(row))?.let { originalByKey[it]?.let(::belowCurrentRule) } == true
+        }
+        val index = candidate?.screenListIndex
+        val attempted = index != null && performSwipeHideItem(index, automatic = true)
+        if (attempted || !captureCycle.isCurrent(capture.token)) {
+            timing(capture, "fresh_node_fare_action", observedAt, 1)
+            return true
+        }
+        recentFareActionable = false
+        recentFareProofKeys = null
+        return false
+    }
+
+    private fun isFareKeyAdmitted(ride: InDriverRide): Boolean =
+        recentFareActionable && (recentFareProofKeys?.let { keys -> regionKey(FareDismissEvidence.identity(ride))?.let(keys::contains) == true } ?: true)
+
+    private fun observeDismissEvidence(window: RegionWindow, rides: List<InDriverRide>) {
+        fun ledgerRows(items: List<InDriverRide>): List<OfferDismissProgress.Row<RegionKey>>? =
+            items.mapNotNull { ride -> regionKey(FareDismissEvidence.identity(ride))
+                ?.let { OfferDismissProgress.Row(it, ride.screenRowY!!) } }
+                .takeIf { it.size == items.size }?.sortedBy { it.y }
+        val completeRows = if (recentActionable)
+            rides.takeIf { it.isNotEmpty() && it.all(::isGestureReady) }?.let(::ledgerRows)
+            else null
+        val individuallyVerified = if (recentFareActionable) FareDismissEvidence.verifiedRows(rides).filter(::isFareKeyAdmitted) else emptyList()
+        val partialRows = individuallyVerified.takeIf { it.isNotEmpty() }?.let(::ledgerRows)
+        offerDismissProgress.observe(window, completeRows ?: partialRows, capturedAt, recentViewportEpoch,
+            completeList = completeRows != null,
+            absenceProofComplete = FareDismissEvidence.completePrefix(individuallyVerified) == individuallyVerified)
     }
 
     private fun visualCompletePrefix(rides: List<InDriverRide>, valueEnabled: Boolean): List<InDriverRide> =
@@ -427,7 +509,7 @@ class UberAccessibilityService : AccessibilityService() {
         if (current.isEmpty() || original.size < current.size ||
             visualKeys(original.take(current.size)) != visualKeys(current)) return false
         timing(capture, "fresh_node_visual_prefix", observedAt, current.size)
-        // Fresh node prices may be highlighted; incomplete list can never trigger any gesture.
+        // A provisional map/list never grants any gesture capability.
         publishScan(capture, current, false, false, observedAt, observedEpoch, false, true)
         return true
     }
@@ -462,6 +544,8 @@ class UberAccessibilityService : AccessibilityService() {
             visualAdmission.clear()
         }
         recentActionable = actionable
+        recentFareActionable = actionable
+        recentFareProofKeys = null
         recentVisualPositions = positions
         scanStartedAt = observedAt
         lastCommittedGeneration = capture.token.generation
@@ -587,14 +671,10 @@ class UberAccessibilityService : AccessibilityService() {
             regionCapture = regionScan?.takeIf { recentActionable && it.captureAt == capturedAt && it.window.bounds == capturedWindow &&
                 it.session === RegionDismissSession.active && it.screenRevision == regionScreenRevision && rides.isNotEmpty() &&
                 it.window == findRegionWindow() }?.let { RegionCapture(it, rides) }
-            if (recentActionable && captureWindowIdentity != null && captureViewportEpoch == dismissViewportEpoch && RideSelection.isFresh(capturedAt, android.os.SystemClock.elapsedRealtime(), selectionInvalidatedAt)) {
-                val completeRows = rides.takeIf { it.isNotEmpty() && it.all(::isGestureReady) }
-                    ?.mapNotNull { ride -> regionKey(RideSelection.Identity(ride.pickupAddress, ride.dropoffAddress, ride.price))
-                        ?.let { OfferDismissProgress.Row(it, ride.screenRowY!!) } }
-                    ?.takeIf { it.size == rides.size }
-                    ?.sortedBy { it.y }
-                offerDismissProgress.observe(captureWindowIdentity, completeRows, capturedAt, recentViewportEpoch)
-            }
+            if ((recentActionable || recentFareActionable) && captureWindowIdentity != null &&
+                captureViewportEpoch == dismissViewportEpoch &&
+                RideSelection.isFresh(capturedAt, android.os.SystemClock.elapsedRealtime(), selectionInvalidatedAt))
+                observeDismissEvidence(captureWindowIdentity, rides)
             tryOpenRequestedRide(rides, capturedWindow)
             if (gesturePending || recentRides !== rides) return false
         }
@@ -621,38 +701,48 @@ class UberAccessibilityService : AccessibilityService() {
         val autoHide = settings.getAutoHideEnabled()
         val maxRoutes = settings.getMaxRoutes()
         // Fare decision needs no geocoder: classify every original visible position first.
-        val values = (0..2).map { position ->
+        val fareLimit = if (FareDismissEvidence.verifiedRows(rides).any { it.screenListIndex == 3 && it.fareDismissRateKnown }) 4 else 3
+        val values = (0 until fareLimit).map { position ->
             val ride = rides.singleOrNull { it.screenListIndex == position }
             ride?.earningsPerKm?.takeIf { it.isFinite() && it > 0.0 } ?: Double.POSITIVE_INFINITY
         }
         fun protectedValues(current: com.uberanalyzer.settings.SettingsManager) = values.map { rate ->
-            if (current.getProtectHighProfitEnabled() && rate.isFinite() && rate >= current.getProtectHighProfitRate())
+            if (current.getProtectHighProfitEnabled() && rate.isFinite() && rate > 0.0 &&
+                !AutoHidePolicy.isBelowThreshold(rate, current.getProtectHighProfitRate().toDouble()))
                 Double.POSITIVE_INFINITY else rate
         }
-        val rejected = if (autoHide) AutoHidePolicy.rejectedPositions(protectedValues(settings), minKm, rides.size) else emptyList()
+        val rejected = if (autoHide) AutoHidePolicy.rejectedPositions(protectedValues(settings), minKm, rides.size, fareLimit) else emptyList()
         val valueEligible = rides.filter { ride -> ride.screenListIndex?.let { it !in rejected } != false }
-        fun availableValueDismiss(current: com.uberanalyzer.settings.SettingsManager, snapshot: List<InDriverRide>): Int? =
-            AutoHidePolicy.rejectedPositions(protectedValues(current), current.getMinKmValue().toDouble(), snapshot.size)
-                .firstOrNull { index -> snapshot.singleOrNull { it.screenListIndex == index }?.let(::canAttemptDismiss) == true }
+        fun availableValueDismiss(current: com.uberanalyzer.settings.SettingsManager, snapshot: List<InDriverRide>): InDriverRide? =
+            FareDismissEvidence.verifiedRows(snapshot).firstOrNull { ride ->
+                isFareKeyAdmitted(ride) && FareDismissEvidence.canDismiss(ride, current.getMinKmValue().toDouble(),
+                    current.getProtectHighProfitEnabled(), current.getProtectHighProfitRate().toDouble()) &&
+                    canAttemptDismiss(ride)
+            }
         fun scheduleValueDismiss() {
-            if (!recentActionable || !autoHide || pendingSelection != null || gesturePending || android.os.SystemClock.elapsedRealtime() < nextScanAfter) return
-            val index = availableValueDismiss(settings, rides) ?: return
+            if (!recentFareActionable || !autoHide || pendingSelection != null || gesturePending || android.os.SystemClock.elapsedRealtime() < nextScanAfter) return
+            val candidate = availableValueDismiss(settings, rides) ?: return
             if (capturedWindow == null) return
-            val snapshot = recentRides
+            val intended = FareDismissEvidence.identity(candidate)
             val intendedDirectionTarget = settings.getSelectedDestinationFilterAddress()
             scanHandler.post {
                 val currentSettings = com.uberanalyzer.settings.SettingsManager(this)
-                if (!destroyed && pendingSelection == null && recentRides === snapshot && currentSettings.getAutoHideEnabled() &&
+                if (!destroyed && recentFareActionable && pendingSelection == null && currentSettings.getAutoHideEnabled() &&
                     currentSettings.getDestinationDirectionFilterEnabled() == directionFilterEnabled &&
-                    (!directionFilterEnabled || currentSettings.getSelectedDestinationFilterAddress() == intendedDirectionTarget) &&
-                    availableValueDismiss(currentSettings, snapshot) == index) {
-                    performSwipeHideItem(index, automatic = true)
+                    (!directionFilterEnabled || currentSettings.getSelectedDestinationFilterAddress() == intendedDirectionTarget)) {
+                    // Identity, not a saved index, follows the offer through a fresh reorder.
+                    val target = FareDismissEvidence.findRejected(intended, recentRides,
+                        currentSettings.getMinKmValue().toDouble(), currentSettings.getProtectHighProfitEnabled(),
+                        currentSettings.getProtectHighProfitRate().toDouble())
+                    if (target != null && isFareKeyAdmitted(target) && canAttemptDismiss(target))
+                        target.screenListIndex?.let { performSwipeHideItem(it, automatic = true) }
                 }
             }
         }
         if (valueEligible.isEmpty()) {
             if (!recentActionable) {
                 sendVisualEmptyProjection()
+                scheduleValueDismiss()
                 return true
             }
             destinationMemory.update(emptyList(), now)
@@ -1109,10 +1199,13 @@ class UberAccessibilityService : AccessibilityService() {
 
     @Synchronized
     fun performSwipeHideItem(itemIndex: Int = 0, automatic: Boolean = false, addressFilter: Boolean = false): Boolean {
-        if (!recentActionable) return false
+        val fareFilter = automatic && !addressFilter
+        if (fareFilter) {
+            if (!recentFareActionable) return false
+        } else if (!recentActionable) return false
         // Every automatic filter shares one verified gesture ledger.
         if (automatic && offerDismissProgress.awaitingProgress) return false
-        if (destroyed || pendingSelection != null || itemIndex < 0 || (automatic && itemIndex > 2) || gesturePending || android.os.SystemClock.elapsedRealtime() < nextScanAfter) return false
+        if (destroyed || pendingSelection != null || itemIndex < 0 || (automatic && itemIndex > (if (fareFilter) 3 else 2)) || gesturePending || android.os.SystemClock.elapsedRealtime() < nextScanAfter) return false
         val settings = com.uberanalyzer.settings.SettingsManager(this)
         if (addressFilter && !settings.getDestinationDirectionFilterEnabled()) return false
         val physicalWindow = findRideWindow(inDriveOnly = true, exactInDrive = addressFilter) ?: return false
@@ -1121,7 +1214,13 @@ class UberAccessibilityService : AccessibilityService() {
         if (!RideSelection.isFresh(capturedAt, android.os.SystemClock.elapsedRealtime(), selectionInvalidatedAt)) return false
         val ride = if (automatic) recentRides.singleOrNull { it.screenListIndex == itemIndex }
                    else recentRides.getOrNull(itemIndex)
-        if (ride == null || !isGestureReady(ride) || recentRides.any { !isGestureReady(it) }) return false
+        if (ride == null) return false
+        if (fareFilter) {
+            if (!recentActionable && !canPublishProvisional(settings)) return false
+            if (!settings.getAutoHideEnabled() || !isFareKeyAdmitted(ride) || FareDismissEvidence.verifiedRows(recentRides).none { it === ride } ||
+                !FareDismissEvidence.canDismiss(ride, settings.getMinKmValue().toDouble(),
+                    settings.getProtectHighProfitEnabled(), settings.getProtectHighProfitRate().toDouble())) return false
+        } else if (!isGestureReady(ride) || recentRides.any { !isGestureReady(it) }) return false
         val identities = recentRides.map { RideSelection.Identity(it.pickupAddress, it.dropoffAddress, it.price) }
         val index = RideSelection.findUnique(
             RideSelection.Identity(ride.pickupAddress, ride.dropoffAddress, ride.price), identities
@@ -1137,7 +1236,8 @@ class UberAccessibilityService : AccessibilityService() {
             val key = regionKey(RideSelection.Identity(ride.pickupAddress, ride.dropoffAddress, ride.price)) ?: return false
             val y = ride.screenRowY ?: return false
             val height = (ride.screenPriceBottom ?: y) - (ride.screenPriceTop ?: y)
-            offerDismissProgress.record(key, physicalWindow, y, (height / 2).coerceIn(6,24), capturedAt, recentViewportEpoch)
+            offerDismissProgress.record(key, physicalWindow, y, (height / 2).coerceIn(6,24), capturedAt,
+                recentViewportEpoch, allowPartialPrefix = fareFilter)
         }
         return dispatchHideGesture(itemIndex, target)
     }
@@ -1172,6 +1272,8 @@ class UberAccessibilityService : AccessibilityService() {
         check(android.os.Looper.myLooper() == scanHandler.looper)
         gesturePending = true
         recentActionable = false
+        recentFareActionable = false
+        recentFareProofKeys = null
         visualAdmission.clear()
         captureCycle.invalidate()
         isTaskPending = false
@@ -1286,7 +1388,9 @@ class UberAccessibilityService : AccessibilityService() {
         val settings = com.uberanalyzer.settings.SettingsManager(this)
         val options = CaptureOptions(token, findRideWindow(inDriveOnly = true), settings.getShowPassengerPhoto(),
             settings.getSpatialParserDiagnosticEnabled() &&
-                applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0, dismissViewportEpoch)
+                applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0, dismissViewportEpoch,
+            if (settings.getAutoHideEnabled()) minOf(settings.getMinKmValue().toDouble(),
+                if (settings.getProtectHighProfitEnabled()) settings.getProtectHighProfitRate().toDouble() else Double.POSITIVE_INFINITY) else null)
         regionScan = RegionDismissSession.active?.let { active ->
             findRegionWindow()?.let { RegionScan(scanStartedAt, regionScreenRevision, active, it) }
         }
@@ -1320,6 +1424,8 @@ class UberAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         destroyed = true
+        recentFareActionable = false
+        recentFareProofKeys = null
         captureCycle.invalidate()
         isTaskPending = false
         regionCapture = null

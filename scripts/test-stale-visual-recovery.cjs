@@ -18,7 +18,8 @@ assert.match(main,/allowCached = verifiedTarget == null && !confirmedEmpty && !v
 const dismiss=svc.slice(svc.indexOf('fun performSwipeHideItem('),svc.indexOf('internal fun showRegionProjection'));
 assert.match(dismiss,/if \(!RideSelection\.isFresh\(capturedAt/);
 assert.doesNotMatch(dismiss,/if \(automatic && !RideSelection\.isFresh/);
-assert.match(dismiss,/if \(ride == null \|\| !isGestureReady\(ride\)/);
+assert.match(dismiss,/else if \(!isGestureReady\(ride\) \|\| recentRides\.any \{ !isGestureReady\(it\) \}\) return false/);
+assert.match(dismiss,/if \(fareFilter\) \{[\s\S]*?if \(!recentFareActionable\) return false/);
 const visualEmpty=svc.slice(svc.indexOf('private fun sendVisualEmptyProjection('),svc.indexOf('private fun sendEmptyProjection('));
 assert.match(visualEmpty,/capture_visual_only/);
 assert.doesNotMatch(visualEmpty,/capture_empty_confirmed/);
@@ -31,3 +32,11 @@ console.log('No stale gestures, stale overlays, false empties or async provision
 
 assert.match(svc,/if \(!recentActionable && recentVisualPositions\) \{[\s\S]*?RideBorderOverlay\.clear\(\)/);
 assert.match(main,/renderCardsUi\(limited, notifyProfit = !latestCaptureVisualOnly/);
+
+const fare = svc.slice(svc.indexOf('private fun tryFreshFareOnly('), svc.indexOf('private fun visualCompletePrefix('));
+assert.match(fare,/selectionInvalidatedAt > observedAt/);
+assert.match(fare,/findRideWindow\(inDriveOnly = true\) != window/);
+assert.match(fare,/recentFareProofKeys = keys/);
+assert.match(fare,/recentActionable = false/);
+assert.match(fare,/matched\.corroboratingRatePerKm != row\.corroboratingRatePerKm/);
+assert.match(svc,/recentFareActionable = actionable/);
