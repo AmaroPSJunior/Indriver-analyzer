@@ -69,11 +69,11 @@ internal class OfferDismissProgress<K, W> {
             return false
         }
         if (window == attempt.window && viewportEpoch == attempt.viewportEpoch && rows.any { kotlin.math.abs(it.y - attempt.y) <= attempt.tolerance }) {
-            clearConfirmedAttempt(attempt.key, completeList && viewportEpoch == attempt.viewportEpoch)
+            retirePending(attempt.key, completeList && viewportEpoch == attempt.viewportEpoch)
             return true
         }
         if (stable(prior)) {
-            if (window == attempt.window) clearConfirmedAttempt(attempt.key, viewportEpoch == attempt.viewportEpoch)
+            if (window == attempt.window) retirePending(attempt.key, completeList && viewportEpoch == attempt.viewportEpoch)
             else {
                 // A newly opened/rotated window is not evidence that the old offer was removed.
                 // Retire only the pending action; retain its attempt count.
@@ -86,8 +86,8 @@ internal class OfferDismissProgress<K, W> {
         return false
     }
 
-    private fun clearConfirmedAttempt(key: K, sameViewport: Boolean) {
-        if (sameViewport) attempts.remove(key)
+    private fun retirePending(key: K, confirmedRemoved: Boolean) {
+        if (confirmedRemoved) attempts.remove(key)
         pending = null
         observation = null
     }
