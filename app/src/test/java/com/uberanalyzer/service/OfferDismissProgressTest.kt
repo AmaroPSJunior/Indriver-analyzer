@@ -73,4 +73,31 @@ class OfferDismissProgressTest {
         assertFalse(ledger.observe("window", listOf(row("first", 100)), 600))
         assertTrue(ledger.observe("window", listOf(row("first", 100)), 700))
     }
+    @Test fun exhaustedKeyBecomesEligibleOnlyAfterStableAbsence() {
+        val ledger = OfferDismissProgress<String, String>()
+        val rows = listOf(row("first", 100), row("second", 200))
+        ledger.record("first", "window", 100, 10, 100)
+        ledger.observe("window", rows, 200)
+        ledger.observe("window", rows, 300)
+        ledger.record("first", "window", 100, 10, 300)
+        ledger.observe("window", rows, 400)
+        ledger.observe("window", rows, 500)
+        assertFalse(ledger.canAttempt("first"))
+        ledger.observe("window", listOf(row("second", 100)), 600)
+        assertFalse(ledger.canAttempt("first"))
+        ledger.observe("window", null, 700)
+        ledger.observe("window", listOf(row("second", 100)), 800)
+        assertFalse(ledger.canAttempt("first"))
+        ledger.observe("window", listOf(row("second", 100)), 900)
+        assertTrue(ledger.canAttempt("first"))
+    }
+
+    @Test fun differentWindowEmptyIsNotProofOfPendingRemoval() {
+        val ledger = OfferDismissProgress<String, String>()
+        ledger.record("first", "originalWindow", 100, 10, 100)
+        ledger.confirmEmptyForWindow("differentWindow")
+        assertTrue(ledger.awaitingProgress)
+        ledger.confirmEmptyForWindow("originalWindow")
+        assertFalse(ledger.awaitingProgress)
+    }
 }
