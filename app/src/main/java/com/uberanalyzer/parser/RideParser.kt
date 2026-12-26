@@ -260,8 +260,8 @@ object RideParser {
                     explicitRatePerKm = uniqueExplicitPerKm,
                     corroboratingRatePerKm = corroboratingRate,
                     farePositionVerified = farePrices.size == 1 && priceBox != null,
-                    fareDismissRateKnown = corroboratingRate != null &&
-                        (uniqueExplicitPerKm != null || perKmMatches.isEmpty()) && (!hasStops || explicitlyTotalTrip)
+                    fareDismissRateKnown = com.uberanalyzer.service.FareDistanceProof.rate(price, parsedDistances,
+                        hasStops, explicitlyTotalTrip) != null && (uniqueExplicitPerKm != null || perKmMatches.isEmpty())
                 )
             )
             index++
