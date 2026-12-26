@@ -138,7 +138,8 @@ object RideParser {
             val passengerPhoto = if (!includePassengerPhotos) "" else if (croppedAvatarBase64.isNotBlank()) croppedAvatarBase64 else extractPassengerPhotoUrl(clusterTexts)
 
             // BLUE REGION: Main price (R$ XX)
-            val price = extractRidePrices(fullBlockText).firstOrNull() ?: continue
+            val farePrices = extractRidePrices(fullBlockText)
+            val price = farePrices.firstOrNull() ?: continue
 
             // GREEN REGION: Rate per Km badge (R$ X,X/km)
             val perKmMatches = perKmPriceRegex.findAll(fullBlockText).toList()
@@ -215,6 +216,10 @@ object RideParser {
             if (isTemporaryUiBlock || !looksLikeRide) continue
             if (!includeAddresslessCards && pickupAddr.isBlank() && dropoffAddr.isBlank()) continue
 
+            val corroboratingRate = (price / totalKm).takeIf {
+                parsedDistances.size == 2 && parsedDistances.all { km -> km.isFinite() && km > 0.0 } &&
+                    it.isFinite() && it > 0.0
+            }
             val perKm = explicitPerKm ?: (if (totalKm > 0) price / totalKm else 0.0)
             val perHour = if (timeMin > 0) price / (timeMin / 60.0) else 0.0
             val score = calculateScore(price, totalKm, timeMin)
@@ -245,10 +250,9 @@ object RideParser {
                     rawText = fullBlockText,
                     regionOriginalRowIndex = originalRow,
                     explicitRatePerKm = uniqueExplicitPerKm,
-                    corroboratingRatePerKm = (price / totalKm).takeIf {
-                        parsedDistances.size == 2 && parsedDistances.all { km -> km.isFinite() && km > 0.0 } &&
-                            it.isFinite() && it > 0.0
-                    }
+                    corroboratingRatePerKm = corroboratingRate,
+                    farePositionVerified = farePrices.size == 1 && priceBox != null,
+                    fareDismissRateKnown = uniqueExplicitPerKm != null || (perKmMatches.isEmpty() && corroboratingRate != null)
                 )
             )
             index++
