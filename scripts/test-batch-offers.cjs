@@ -62,4 +62,18 @@ check('fallback evidence and both native public geocoders respect the same throt
   assert.match(service,/synchronized\(PublicGeocoderThrottle.lock\)/);
   assert.match(main,/synchronized\(PublicGeocoderThrottle.lock\)/);
 });
+check('all automatic filters recheck their own current rule; manual is not denied by automatic retry ledger', () => {
+  const value = service.slice(service.indexOf('fun scheduleValueDismiss()'), service.indexOf('if (valueEligible.isEmpty())'));
+  assert.match(value,/currentSettings\.getAutoHideEnabled\(\)/);
+  assert.match(value,/availableValueDismiss\(currentSettings, snapshot\) == index/);
+  assert.match(service,/currentSettings\.getSelectedDestinationFilterAddress\(\) != targetAddress/);
+  assert.match(service,/currentSettings\.getDestinationDirectionFilterEnabled\(\)/);
+  assert.match(service,/geometryMatches\(\).*findRegionWindow\(\)/);
+  assert.match(service,/snapshot\.scan\.window == recentPhysicalWindow/);
+  assert.match(service,/physicalWindow != recentPhysicalWindow/);
+  assert.match(service,/recentViewportEpoch != dismissViewportEpoch/);
+  const manual = service.slice(service.indexOf('fun performSwipeHideItem('), service.indexOf('internal fun showRegionProjection('));
+  assert.match(manual,/if \(automatic && offerDismissProgress\.awaitingProgress\) return false/);
+  assert.match(manual,/if \(automatic && ride != null\) \{[\s\S]*canAttemptDismiss\(ride\)/);
+});
 assert.equal(errors.length,0,errors.join(', '));
