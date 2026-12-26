@@ -40,7 +40,8 @@ console.log('Capture start retires obsolete queued timer: PASS');
 
 assert.match(service,/CaptureCadence\.fast\([\s\S]*?asyncProofEnabled = captureCadenceSettings\.getDestinationDirectionFilterEnabled\(\)[\s\S]*?RegionDismissSession[\s\S]*?staleCount = consecutiveStaleCaptures/);
 assert.match(service,/capture\.viewportEpoch != dismissViewportEpoch/);
-assert.match(service,/captureViewportEpoch = capture\.viewportEpoch/);
+assert.match(service,/captureViewportEpoch = observedEpoch/);
+assert.match(service,/publishScan\(capture, rides, isOcrSource, confirmedEmpty, capture\.token\.startedAt, capture\.viewportEpoch, true, true\)/);
 assert.match(service,/CaptureCadence\.afterCommit\(consecutiveStaleCaptures, rides\.isNotEmpty\(\), confirmedEmpty\)/);
 assert.match(ocr,/if \(isProcessing \|\|/);
 console.log('Async-safe cadence, stale failure and viewport snapshot: PASS');
