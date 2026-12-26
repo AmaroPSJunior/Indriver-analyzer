@@ -70,7 +70,8 @@ object RideParser {
         lines: List<com.uberanalyzer.ocr.MlKitScreenOcrEngine.OcrLine>,
         fullBitmap: android.graphics.Bitmap? = null,
         includeAddresslessCards: Boolean = false,
-        includePassengerPhotos: Boolean = true
+        includePassengerPhotos: Boolean = true,
+        photoRateFloor: Double? = null
     ): List<InDriverRide> {
         if (lines.isEmpty()) return emptyList()
 
@@ -123,19 +124,6 @@ object RideParser {
             val cardBottom = if (bottoms.isNotEmpty()) bottoms.maxOrNull()!! else (cardTop + 200)
 
             val cardBox = android.graphics.Rect(cardLeft, cardTop, cardRight, cardBottom)
-
-            // RED REGION: Dynamic Crop of Passenger Avatar Photo
-            val nameLine = cluster.firstOrNull { extractPassengerNameClean(listOf(it.text)) != null }
-            val nameBox = nameLine?.boundingBox
-            val croppedAvatarBase64 = if (includePassengerPhotos && nameBox != null && nameBox.right < cardLeft + cardBox.width() * 0.25) {
-                val size = (nameBox.height() * 4).coerceAtMost((cardBox.width() * 0.12).toInt())
-                val left = nameBox.centerX() - size / 2
-                val top = nameBox.top - size
-                if (size > 10 && top >= cardTop && left >= 0)
-                    cropAvatarBase64(fullBitmap, android.graphics.Rect(left, top, left + size, top + size))
-                else ""
-            } else ""
-            val passengerPhoto = if (!includePassengerPhotos) "" else if (croppedAvatarBase64.isNotBlank()) croppedAvatarBase64 else extractPassengerPhotoUrl(clusterTexts)
 
             // BLUE REGION: Main price (R$ XX)
             val farePrices = extractRidePrices(fullBlockText)
@@ -224,6 +212,26 @@ object RideParser {
             val perHour = if (timeMin > 0) price / (timeMin / 60.0) else 0.0
             val score = calculateScore(price, totalKm, timeMin)
 
+            // Cards advertising stops need an explicit full trip distance label;
+            // otherwise the displayed segments do not prove all legs were counted.
+            val hasStops = Regex("(?i)\\b(?:paradas?|stops?)\\b").containsMatchIn(fullBlockText)
+            val explicitlyTotalTrip = Regex("(?i)dist[aâ]ncia total da (?:viagem|corrida)").containsMatchIn(fullBlockText)
+            // Only enrich known visible fare candidates; rejected fares need no avatar encoding.
+            val wantsPhoto = includePassengerPhotos && !(originalRow in 0..2 && photoRateFloor != null &&
+                com.uberanalyzer.service.AutoHidePolicy.isBelowThreshold(perKm, photoRateFloor))
+            // RED REGION: Dynamic Crop of Passenger Avatar Photo
+            val nameLine = cluster.firstOrNull { extractPassengerNameClean(listOf(it.text)) != null }
+            val nameBox = nameLine?.boundingBox
+            val croppedAvatarBase64 = if (wantsPhoto && nameBox != null && nameBox.right < cardLeft + cardBox.width() * 0.25) {
+                val size = (nameBox.height() * 4).coerceAtMost((cardBox.width() * 0.12).toInt())
+                val left = nameBox.centerX() - size / 2
+                val top = nameBox.top - size
+                if (size > 10 && top >= cardTop && left >= 0)
+                    cropAvatarBase64(fullBitmap, android.graphics.Rect(left, top, left + size, top + size))
+                else ""
+            } else ""
+            val passengerPhoto = if (!wantsPhoto) "" else if (croppedAvatarBase64.isNotBlank()) croppedAvatarBase64 else extractPassengerPhotoUrl(clusterTexts)
+
             rides.add(
                 InDriverRide(
                     id = "IND-${System.currentTimeMillis() % 100000}-$index",
@@ -252,7 +260,8 @@ object RideParser {
                     explicitRatePerKm = uniqueExplicitPerKm,
                     corroboratingRatePerKm = corroboratingRate,
                     farePositionVerified = farePrices.size == 1 && priceBox != null,
-                    fareDismissRateKnown = uniqueExplicitPerKm != null || (perKmMatches.isEmpty() && corroboratingRate != null)
+                    fareDismissRateKnown = corroboratingRate != null &&
+                        (uniqueExplicitPerKm != null || perKmMatches.isEmpty()) && (!hasStops || explicitlyTotalTrip)
                 )
             )
             index++
