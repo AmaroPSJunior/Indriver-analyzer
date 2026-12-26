@@ -53,7 +53,7 @@ internal object FareDismissEvidence {
         if (!ride.fareDismissRateKnown || !ride.farePositionVerified || !minimum.isFinite() || minimum <= 0.0 ||
             (protect && (!protectRate.isFinite() || protectRate <= 0.0))) return false
         val limit = if (protect) minOf(minimum, protectRate) else minimum
-        fun rejected(rate: Double): Boolean = rate.isFinite() && rate > 0.0 && rate < limit
+        fun rejected(rate: Double): Boolean = AutoHidePolicy.isBelowThreshold(rate, limit)
         val primary = ride.explicitRatePerKm ?: ride.corroboratingRatePerKm ?: return false
         if (!rejected(primary) || !rejected(ride.earningsPerKm)) return false
         // If independent evidence suggests this could be eligible, err on the side of retention.
