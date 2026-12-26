@@ -1,0 +1,14 @@
+package com.uberanalyzer.service
+
+/** Bound the read cadence while an exclusion filter is active. Timing alone never authorizes a gesture. */
+internal object CaptureCadence {
+    const val ACTIVE_INTERVAL_MS = 850L
+    const val BACKGROUND_INTERVAL_MS = 1500L
+    const val POST_GESTURE_SETTLE_MS = 650L
+
+    fun interval(activeFilter: Boolean): Long =
+        if (activeFilter) ACTIVE_INTERVAL_MS else BACKGROUND_INTERVAL_MS
+
+    fun nextDelay(now: Long, lastScan: Long, settleUntil: Long, activeFilter: Boolean): Long =
+        (maxOf(lastScan + interval(activeFilter), settleUntil) - now).coerceAtLeast(0L)
+}

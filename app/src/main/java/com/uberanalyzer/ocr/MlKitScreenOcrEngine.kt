@@ -1,6 +1,7 @@
 package com.uberanalyzer.ocr
 
 import android.accessibilityservice.AccessibilityService
+import com.uberanalyzer.service.CaptureCadence
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Build
@@ -28,7 +29,7 @@ object MlKitScreenOcrEngine {
     @Volatile
     private var isProcessing = false
     private var lastCaptureTime = 0L
-    private const val CAPTURE_COOLDOWN_MS = 1500L
+    private const val CAPTURE_COOLDOWN_MS = CaptureCadence.ACTIVE_INTERVAL_MS
 
     interface OcrResultCallback {
         fun onOcrCompleted(

@@ -202,7 +202,7 @@ class UberAccessibilityService : AccessibilityService() {
                 captureCycle.requestAnother(now)
                 return
             }
-            if (!gesturePending && now - lastScanTime < 1500L) {
+            if (!gesturePending && CaptureCadence.nextDelay(now, lastScanTime, nextScanAfter, hasActiveExclusionFilter()) > 0L) {
                 queueLatestRead(now)
                 return
             }
@@ -1082,19 +1082,25 @@ class UberAccessibilityService : AccessibilityService() {
     @Synchronized
     private fun finishHideGesture() {
         // Wait for list animation, then capture the new order before another gesture.
-        nextScanAfter = android.os.SystemClock.elapsedRealtime() + 1200L
+        nextScanAfter = android.os.SystemClock.elapsedRealtime() + CaptureCadence.POST_GESTURE_SETTLE_MS
         gesturePending = false
         recentRides = emptyList()
         recentWindow = null
         regionCapture = null
-        scanHandler.postDelayed({ if (!destroyed) requestImmediateInDriverScan() }, 1300L)
+        queueLatestRead(android.os.SystemClock.elapsedRealtime())
     }
+    private fun hasActiveExclusionFilter(): Boolean {
+        val settings = com.uberanalyzer.settings.SettingsManager(this)
+        return settings.getAutoHideEnabled() || settings.getDestinationDirectionFilterEnabled() ||
+            RegionDismissSession.needsVisualScan || RegionDismissSession.active != null
+    }
+
     private fun queueLatestRead(requestedAt: Long) {
         check(android.os.Looper.myLooper() == scanHandler.looper)
         queuedRequestedAt = maxOf(queuedRequestedAt ?: requestedAt, requestedAt)
         scanHandler.removeCallbacks(queuedRead)
         val now = android.os.SystemClock.elapsedRealtime()
-        scanHandler.postDelayed(queuedRead, (maxOf(lastScanTime + 1500L, nextScanAfter) - now).coerceAtLeast(1L))
+        scanHandler.postDelayed(queuedRead, CaptureCadence.nextDelay(now, lastScanTime, nextScanAfter, hasActiveExclusionFilter()).coerceAtLeast(1L))
     }
 
     @Synchronized
@@ -1111,11 +1117,12 @@ class UberAccessibilityService : AccessibilityService() {
             captureCycle.requestAnother(requested)
             return
         }
-        if (now < nextScanAfter || now - lastScanTime < 1500L) {
+        if (CaptureCadence.nextDelay(now, lastScanTime, nextScanAfter, hasActiveExclusionFilter()) > 0L) {
             queueLatestRead(requested)
             return
         }
         val token = captureCycle.begin(now, requested) ?: return
+        scanHandler.removeCallbacks(queuedRead)
         lastScanTime = now
         isTaskPending = true
         scanStartedAt = now
