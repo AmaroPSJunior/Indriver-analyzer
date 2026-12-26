@@ -35,9 +35,11 @@ jobs:
           umask 077
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > debug.keystore
       - name: Android tests, assemble and lint
-        run: gradle testDebugUnitTest assembleDebug lintDebug
+        run: gradle testDebugUnitTest assembleDebug lintDebug -PbuildNumber=16101
       - name: Verify APK manifest
         run: |
           test -s app/build/outputs/apk/debug/app-debug.apk
           ANDROID_AAPT="$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name aapt | sort -V | tail -1)"
-          "$ANDROID_AAPT" dump badging app/build/outputs/apk/debug/app-debug.apk | head -10
+          "$ANDROID_AAPT" dump badging app/build/outputs/apk/debug/app-debug.apk > apk-info.txt
+          grep "package: name='com.uberanalyzer' versionCode='16101' versionName='1.0.16101'" apk-info.txt
+          head -10 apk-info.txt
