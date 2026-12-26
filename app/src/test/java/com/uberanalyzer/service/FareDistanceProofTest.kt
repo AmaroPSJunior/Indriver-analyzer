@@ -5,9 +5,8 @@ import org.junit.Test
 
 class FareDistanceProofTest {
     @Test fun sumsPickupAndTripExactly() {
-        val rate = FareDistanceProof.rate(32.0, listOf(2.4, 11.5), false, false)
-        assertNotNull(rate)
-        assertEquals(32.0 / 13.9, rate!!, 0.0000001)
+        val rate = requireNotNull(FareDistanceProof.rate(32.0, listOf(2.4, 11.5), false, false))
+        assertEquals(32.0 / 13.9, rate, 0.0000001)
         assertTrue(AutoHidePolicy.isBelowThreshold(rate, 2.5))
         assertFalse(AutoHidePolicy.isBelowThreshold(2.5, 2.5))
     }
