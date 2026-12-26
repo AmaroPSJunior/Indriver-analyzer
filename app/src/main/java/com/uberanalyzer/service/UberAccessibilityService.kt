@@ -897,6 +897,10 @@ class UberAccessibilityService : AccessibilityService() {
             prefs.getString("radius_km", null)?.toDoubleOrNull() == session.geometry.radiusKm
         if (!geometryMatches() || findRegionWindow() != snapshot.scan.window) return
         val rows = regionRows(snapshot)
+        if (!snapshot.rides.all { ride -> ride.regionCaptureComplete } || rows.size != snapshot.rides.size ||
+            rows.map { it.second }.distinct().size != rows.size ||
+            rows.map { it.third.first } != rows.indices.toList() ||
+            !rows.zipWithNext().all { (a, b) -> a.third.second < b.third.second }) return
         val identities = snapshot.rides.map { RideSelection.Identity(it.pickupAddress, it.dropoffAddress, it.price) }
         val candidates = evidence.groupBy { regionKey(it.identity) }
         val settings = com.uberanalyzer.settings.SettingsManager(this)
@@ -1136,7 +1140,7 @@ class UberAccessibilityService : AccessibilityService() {
         isTaskPending = false
         regionCapture = null
         regionScan = null
-        regionHold = null
+        offerDismissProgress.confirmEmpty()
         com.uberanalyzer.overlay.RideBorderOverlay.clear()
         pendingSelection = null
         scanHandler.removeCallbacksAndMessages(null)
