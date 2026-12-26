@@ -17,7 +17,7 @@ assert.match(check, /snapshot\.rides === recentRides/);
 assert.match(check, /pendingSelection == null/);
 assert.match(check, /snapshot\.rides\.singleOrNull \{ it\.regionOriginalRowIndex == index \} !== ride/);
 assert.match(check, /findRegionWindow\(\) != snapshot\.scan\.window/);
-assert.ok(check.indexOf('attempts.recordAttempt') < check.indexOf('dispatchHideGesture'));
+assert.ok(check.indexOf('offerDismissProgress.record') < check.indexOf('dispatchHideGesture'));
 assert.ok(check.indexOf('allowedByRate') < check.indexOf('dispatchHideGesture'));
 assert.doesNotMatch(check, /addressFilter|resolveCoordinates/);
 assert.match(service, /!ride\.regionIdentityUnique/);
@@ -27,7 +27,7 @@ assert.ok(parser.indexOf('val identityCounts = rides.groupingBy') < parser.index
 assert.match(parser, /for \(\(originalRow, cluster\) in cardClusters\.withIndex\(\)\)/);
 assert.match(parser, /regionOriginalRowIndex = originalRow/);
 assert.match(parser, /val complete = rides\.size == cardClusters\.size/);
-assert.match(service, /if \(automatic && awaitingRegionProgress\(\)\) return false/);
+assert.match(service, /if \(automatic && offerDismissProgress\.awaitingProgress\) return false/);
 assert.match(parser, /regionIdentityUnique = identityCounts\[regionIdentity\(ride\)\] == 1/);
 assert.doesNotMatch(model.slice(model.indexOf('fun toJsonObject(')), /explicitRatePerKm|corroboratingRatePerKm|regionOriginalRowIndex|regionIdentityUnique|regionCaptureComplete/);
 console.log('Region dismissal wiring passed: fresh original row, same split window, strict protection and no UI swipe.');

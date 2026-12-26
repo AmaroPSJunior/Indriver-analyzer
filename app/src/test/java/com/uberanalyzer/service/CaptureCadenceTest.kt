@@ -1,0 +1,43 @@
+package com.uberanalyzer.service
+
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class CaptureCadenceTest {
+    @Test fun activeFiltersDoNotWaitForIdleCadence() {
+        assertEquals(450L, CaptureCadence.nextDelay(1400L, 1000L, 0L, true))
+        assertEquals(1100L, CaptureCadence.nextDelay(1400L, 1000L, 0L, false))
+    }
+
+    @Test fun gestureMustStillSettleBeforeNewRead() {
+        assertEquals(650L, CaptureCadence.nextDelay(2000L, 1000L, 2650L, true))
+        assertEquals(0L, CaptureCadence.nextDelay(2650L, 1000L, 2650L, true))
+    }
+
+    @Test fun activeCadenceAndGestureSettlingBothApply() {
+        assertEquals(750L, CaptureCadence.nextDelay(1100L, 1000L, 1750L, true))
+        assertEquals(0L, CaptureCadence.nextDelay(1900L, 1000L, 1750L, true))
+    }
+    @Test fun asynchronousProofHasTimeToReturnBeforeNextNormalRead() {
+        val active = CaptureCadence.fast(valueEnabled = true, asyncProofEnabled = true,
+            awaitingProgress = false, staleCount = 0)
+        assertEquals(false, active)
+        assertEquals(500L, CaptureCadence.nextDelay(2000L, 1000L, 0L, active))
+        assertEquals(false, CaptureCadence.fast(false, true, false, 0))
+        assertEquals(true, CaptureCadence.fast(true, false, false, 0))
+        assertEquals(true, CaptureCadence.fast(false, true, true, 0))
+        assertEquals(false, CaptureCadence.fast(false, false, false, 0))
+    }
+
+    @Test fun twoStaleCapturesBackOffUntilValidCommitOrGesture() {
+        assertEquals(true, CaptureCadence.fast(true, false, false, 1))
+        assertEquals(false, CaptureCadence.fast(true, false, false, 2))
+        assertEquals(false, CaptureCadence.fast(true, false, true, 3))
+        assertEquals(true, CaptureCadence.fast(true, false, true, 0))
+    }
+    @Test fun failedOcrCannotResetStaleBackoff() {
+        assertEquals(2, CaptureCadence.afterCommit(2, false, false))
+        assertEquals(0, CaptureCadence.afterCommit(2, true, false))
+        assertEquals(0, CaptureCadence.afterCommit(2, false, true))
+    }
+}
