@@ -63,11 +63,13 @@ class OfferDismissProgressTest {
         assertTrue(ledger.canAttempt("first"))
     }
 
-    @Test fun movedOrIncompleteRowsNeverAuthorizeRetry() {
+    @Test fun movedRowsRequireStableObservationAndIncompleteRowsBreakProof() {
         val ledger = OfferDismissProgress<String, String>()
         ledger.record("first", "window", 100, 10, 100)
         assertFalse(ledger.observe("window", listOf(row("first", 200)), 200))
-        assertFalse(ledger.observe("window", listOf(row("first", 200)), 300))
+        assertTrue(ledger.observe("window", listOf(row("first", 200)), 300))
+        assertTrue(ledger.canAttempt("first"))
+        ledger.record("first", "window", 200, 10, 300)
         assertFalse(ledger.observe("window", listOf(row("first", 100)), 400))
         assertFalse(ledger.observe("window", null, 500))
         assertFalse(ledger.observe("window", listOf(row("first", 100)), 600))
@@ -99,5 +101,32 @@ class OfferDismissProgressTest {
         assertTrue(ledger.awaitingProgress)
         ledger.confirmEmptyForWindow("originalWindow")
         assertFalse(ledger.awaitingProgress)
+    }
+    @Test fun shiftedIdentityOrWindowCannotKeepOtherOffersBlocked() {
+        val ledger = OfferDismissProgress<String, String>()
+        ledger.record("first", "original", 100, 10, 100)
+        val moved = listOf(row("next", 100), row("first", 200))
+        assertFalse(ledger.observe("other", moved, 200))
+        assertFalse(ledger.canAttempt("next"))
+        assertTrue(ledger.observe("other", moved, 300))
+        assertTrue(ledger.canAttempt("next"))
+        assertFalse(ledger.canAttempt("first"))
+        ledger.confirmEmptyForWindow("other")
+        assertFalse(ledger.canAttempt("first"))
+    }
+
+    @Test fun scrollAbsenceDoesNotResetExhaustedKey() {
+        val ledger = OfferDismissProgress<String, String>()
+        val rows = listOf(row("first", 100), row("second", 200))
+        ledger.record("first", "window", 100, 10, 100, 1)
+        ledger.observe("window", rows, 200, 1)
+        ledger.observe("window", rows, 300, 1)
+        ledger.record("first", "window", 100, 10, 300, 1)
+        ledger.observe("window", rows, 400, 1)
+        ledger.observe("window", rows, 500, 1)
+        ledger.observe("window", listOf(row("second", 100)), 600, 2)
+        ledger.observe("window", listOf(row("second", 100)), 700, 2)
+        assertFalse(ledger.canAttempt("first"))
+        assertTrue(ledger.canAttempt("second"))
     }
 }
