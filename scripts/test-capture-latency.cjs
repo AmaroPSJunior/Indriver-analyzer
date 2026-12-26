@@ -37,3 +37,10 @@ console.log('baseline p50='+pct(baseline,.50)+' p95='+pct(baseline,.95));
 console.log('adjusted p50='+pct(adjusted,.50)+' p95='+pct(adjusted,.95));
 assert.match(service,/val token = captureCycle\.begin\(now, requested\) \?: return\s+scanHandler\.removeCallbacks\(queuedRead\)/);
 console.log('Capture start retires obsolete queued timer: PASS');
+
+assert.match(service,/CaptureCadence\.fast\([\s\S]*?asyncProofEnabled = captureCadenceSettings\.getDestinationDirectionFilterEnabled\(\)[\s\S]*?RegionDismissSession[\s\S]*?staleCount = consecutiveStaleCaptures/);
+assert.match(service,/capture\.viewportEpoch != dismissViewportEpoch/);
+assert.match(service,/captureViewportEpoch = capture\.viewportEpoch/);
+assert.match(service,/CaptureCadence\.afterCommit\(consecutiveStaleCaptures, rides\.isNotEmpty\(\), confirmedEmpty\)/);
+assert.match(ocr,/if \(isProcessing \|\|/);
+console.log('Async-safe cadence, stale failure and viewport snapshot: PASS');
