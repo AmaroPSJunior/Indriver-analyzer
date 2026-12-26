@@ -7,12 +7,14 @@ internal class OfferDismissProgress<K, W> {
     private data class Observation<K, W>(val window: W, val rows: List<K>, val capture: Long)
     private var pending: Attempt<K, W>? = null
     private var observation: Observation<K, W>? = null
+    private var idleObservation: Observation<K, W>? = null
     private var lastObservedAt = 0L
     private val attempts = mutableMapOf<K, Int>()
     @Synchronized fun canAttempt(key: K): Boolean = !awaitingProgress && (attempts[key] ?: 0) < 2
     val awaitingProgress: Boolean @Synchronized get() = pending != null
 
     @Synchronized fun record(key: K, window: W, y: Int, tolerance: Int, capture: Long) {
+        idleObservation = null
         attempts[key] = (attempts[key] ?: 0) + 1
         pending = Attempt(key, window, y, tolerance, capture)
         observation = null
@@ -21,16 +23,28 @@ internal class OfferDismissProgress<K, W> {
 
     /** Caller supplies rows only for a complete, uniquely identified fresh capture. */
     @Synchronized fun observe(window: W, rows: List<Row<K>>?, capture: Long): Boolean {
-        val attempt = pending ?: return true
-        if (capture <= attempt.capture || capture <= lastObservedAt) return false
+        val attempt = pending
+        if (capture <= (attempt?.capture ?: 0L) || capture <= lastObservedAt) return attempt == null
         lastObservedAt = capture
         if (rows.isNullOrEmpty() ||
             rows.map { it.key }.distinct().size != rows.size ||
             !rows.zipWithNext().all { (a,b) -> a.y < b.y }) {
             observation = null
-            return false
+            idleObservation = null
+            return attempt == null
         }
         val keys = rows.map { it.key }
+        if (attempt == null) {
+            // A previously failed key can become eligible again only after two
+            // complete stable lists corroborate its disappearance.
+            val priorIdle = idleObservation
+            if (priorIdle != null && window == priorIdle.window && keys == priorIdle.rows) {
+                attempts.keys.retainAll(keys.toSet())
+            }
+            idleObservation = Observation(window, keys, capture)
+            return true
+        }
+        idleObservation = null
         val prior = observation
         val same = rows.singleOrNull { it.key == attempt.key }
         if (same != null) {
@@ -66,8 +80,15 @@ internal class OfferDismissProgress<K, W> {
         observation = null
     }
 
+    @Synchronized fun confirmEmptyForWindow(window: W) {
+        // A different application window cannot prove that the attempted offer left.
+        if (pending != null && pending?.window != window) return
+        confirmEmpty()
+    }
+
     @Synchronized fun confirmEmpty() {
         attempts.clear()
+        idleObservation = null
         pending = null
         observation = null
     }
