@@ -3,8 +3,8 @@ package com.uberanalyzer.service
 /** A gesture attempt is never repeated on an old or ambiguous slot. */
 internal class OfferDismissProgress<K, W> {
     data class Row<K>(val key: K, val y: Int)
-    private data class Attempt<K, W>(val key: K, val window: W, val y: Int, val tolerance: Int, val capture: Long, val viewportEpoch: Long)
-    private data class Observation<K, W>(val window: W, val rows: List<Row<K>>, val capture: Long, val viewportEpoch: Long)
+    private data class Attempt<K, W>(val key: K, val window: W, val y: Int, val tolerance: Int, val capture: Long, val viewportEpoch: Long, val allowPartialPrefix: Boolean)
+    private data class Observation<K, W>(val window: W, val rows: List<Row<K>>, val capture: Long, val viewportEpoch: Long, val completeList: Boolean, val absenceProofComplete: Boolean)
     private var pending: Attempt<K, W>? = null
     private var observation: Observation<K, W>? = null
     private var idleObservation: Observation<K, W>? = null
@@ -14,20 +14,20 @@ internal class OfferDismissProgress<K, W> {
     @Synchronized fun canAttempt(key: K): Boolean = !awaitingProgress && (attempts[key]?.count ?: 0) < 2
     val awaitingProgress: Boolean @Synchronized get() = pending != null
 
-    @Synchronized fun record(key: K, window: W, y: Int, tolerance: Int, capture: Long, viewportEpoch: Long = 0L) {
+    @Synchronized fun record(key: K, window: W, y: Int, tolerance: Int, capture: Long, viewportEpoch: Long = 0L, allowPartialPrefix: Boolean = false) {
         idleObservation = null
         attempts[key] = AttemptCount(window, (attempts[key]?.count ?: 0) + 1, viewportEpoch)
-        pending = Attempt(key, window, y, tolerance, capture, viewportEpoch)
+        pending = Attempt(key, window, y, tolerance, capture, viewportEpoch, allowPartialPrefix)
         observation = null
         lastObservedAt = capture
     }
 
-    /** Caller supplies rows only for a complete, uniquely identified fresh capture. */
-    @Synchronized fun observe(window: W, rows: List<Row<K>>?, capture: Long, viewportEpoch: Long = 0L): Boolean {
+    /** Partial input must be a freshly proven, contiguous fare prefix; it never proves disappearance. */
+    @Synchronized fun observe(window: W, rows: List<Row<K>>?, capture: Long, viewportEpoch: Long = 0L, completeList: Boolean = true, absenceProofComplete: Boolean = true): Boolean {
         val attempt = pending
         if (capture <= (attempt?.capture ?: 0L) || capture <= lastObservedAt) return attempt == null
         lastObservedAt = capture
-        if (rows.isNullOrEmpty() ||
+        if ((!completeList && attempt?.allowPartialPrefix != true) || rows.isNullOrEmpty() ||
             rows.map { it.key }.distinct().size != rows.size ||
             !rows.zipWithNext().all { (a,b) -> a.y < b.y }) {
             observation = null
@@ -36,7 +36,7 @@ internal class OfferDismissProgress<K, W> {
         }
         val keys = rows.map { it.key }
         fun stable(previous: Observation<K, W>?): Boolean = previous != null &&
-            window == previous.window && viewportEpoch == previous.viewportEpoch && capture > previous.capture &&
+            window == previous.window && viewportEpoch == previous.viewportEpoch && completeList == previous.completeList && absenceProofComplete == previous.absenceProofComplete && capture > previous.capture &&
             previous.rows.map { it.key } == keys && previous.rows.zip(rows).all { (a, b) ->
                 kotlin.math.abs(a.y - b.y) <= (attempt?.tolerance ?: 8)
             }
@@ -47,7 +47,7 @@ internal class OfferDismissProgress<K, W> {
             if (stable(priorIdle)) {
                 attempts.entries.removeAll { it.value.window == window && it.value.viewportEpoch == viewportEpoch && it.key !in keys }
             }
-            idleObservation = Observation(window, rows, capture, viewportEpoch)
+            idleObservation = Observation(window, rows, capture, viewportEpoch, completeList, absenceProofComplete)
             return true
         }
         idleObservation = null
@@ -65,15 +65,15 @@ internal class OfferDismissProgress<K, W> {
                 observation = null
                 return true
             }
-            observation = Observation(window, rows, capture, viewportEpoch)
+            observation = Observation(window, rows, capture, viewportEpoch, completeList, absenceProofComplete)
             return false
         }
         if (window == attempt.window && viewportEpoch == attempt.viewportEpoch && rows.any { kotlin.math.abs(it.y - attempt.y) <= attempt.tolerance }) {
-            clearConfirmedAttempt(attempt.key, viewportEpoch == attempt.viewportEpoch)
+            retirePending(attempt.key, completeList && viewportEpoch == attempt.viewportEpoch)
             return true
         }
-        if (stable(prior)) {
-            if (window == attempt.window) clearConfirmedAttempt(attempt.key, viewportEpoch == attempt.viewportEpoch)
+        if ((completeList || absenceProofComplete) && stable(prior)) {
+            if (window == attempt.window) retirePending(attempt.key, completeList && viewportEpoch == attempt.viewportEpoch)
             else {
                 // A newly opened/rotated window is not evidence that the old offer was removed.
                 // Retire only the pending action; retain its attempt count.
@@ -82,12 +82,12 @@ internal class OfferDismissProgress<K, W> {
             }
             return true
         }
-        observation = Observation(window, rows, capture, viewportEpoch)
+        observation = Observation(window, rows, capture, viewportEpoch, completeList, absenceProofComplete)
         return false
     }
 
-    private fun clearConfirmedAttempt(key: K, sameViewport: Boolean) {
-        if (sameViewport) attempts.remove(key)
+    private fun retirePending(key: K, confirmedRemoved: Boolean) {
+        if (confirmedRemoved) attempts.remove(key)
         pending = null
         observation = null
     }

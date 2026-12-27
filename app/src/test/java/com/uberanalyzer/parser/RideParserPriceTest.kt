@@ -30,4 +30,12 @@ class RideParserPriceTest {
 
         assertEquals(listOf(1234.56), prices)
     }
+    @Test fun displayedFareAndRateAreDistinctInRealisticCard() {
+        assertEquals(listOf(32.0), RideParser.extractRidePrices(
+            "R$ 32 | R$ 2,3/km | Rua das Flores, 100 | 2,4 km | Rua do Lago, 200 | 11,5 km"
+        ))
+        assertEquals(listOf(32.0), RideParser.extractRidePrices("R$ 32 R$ 2,3 / km"))
+        // Ambiguous OCR split cannot be mistaken for a single fare marker.
+        assertEquals(listOf(32.0, 2.3), RideParser.extractRidePrices("R$ 32 | R$ 2,3 | /km"))
+    }
 }
