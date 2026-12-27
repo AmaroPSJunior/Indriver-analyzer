@@ -5,7 +5,8 @@ internal object AutoHidePolicy {
     /** The app serializes/displays R$/km to two decimal places; a displayed equality is eligible. */
     fun isBelowThreshold(rate: Double, minimum: Double): Boolean =
         rate.isFinite() && rate > 0.0 && minimum.isFinite() && minimum > 0.0 &&
-            rate < minimum && String.format(java.util.Locale.US, "%.2f", rate).toDouble() < minimum
+            String.format(java.util.Locale.US, "%.2f", rate).toDouble() <
+                String.format(java.util.Locale.US, "%.2f", minimum).toDouble()
 
     fun rejectedPositions(earningsPerKm: List<Double>, minimum: Double, visibleRideCount: Int = earningsPerKm.size,
         maxPositions: Int = 3): List<Int> {

@@ -429,10 +429,7 @@ class UberAccessibilityService : AccessibilityService() {
         val originalByKey = fresh.mapNotNull { row ->
             val matched = RideSelection.findUnique(FareDismissEvidence.identity(row), original.map(FareDismissEvidence::identity))
                 ?.let { original.getOrNull(it) } ?: return@mapNotNull null
-            if (!matched.fareDismissRateKnown || !row.fareDismissRateKnown ||
-                matched.earningsPerKm != row.earningsPerKm || matched.explicitRatePerKm != row.explicitRatePerKm ||
-                (matched.corroboratingRatePerKm != null && row.corroboratingRatePerKm != null &&
-                    matched.corroboratingRatePerKm != row.corroboratingRatePerKm)) null
+            if (!FareDismissEvidence.sameRateEvidence(matched, row)) null
             else regionKey(FareDismissEvidence.identity(row))?.let { it to matched }
         }.toMap()
         val keys = originalByKey.keys
@@ -704,7 +701,7 @@ class UberAccessibilityService : AccessibilityService() {
         val fareLimit = if (FareDismissEvidence.verifiedRows(rides).any { it.screenListIndex == 3 && it.fareDismissRateKnown }) 4 else 3
         val values = (0 until fareLimit).map { position ->
             val ride = rides.singleOrNull { it.screenListIndex == position }
-            ride?.earningsPerKm?.takeIf { it.isFinite() && it > 0.0 } ?: Double.POSITIVE_INFINITY
+            ride?.let(FareDismissEvidence::knownRate) ?: Double.POSITIVE_INFINITY
         }
         fun protectedValues(current: com.uberanalyzer.settings.SettingsManager) = values.map { rate ->
             if (current.getProtectHighProfitEnabled() && rate.isFinite() && rate > 0.0 &&

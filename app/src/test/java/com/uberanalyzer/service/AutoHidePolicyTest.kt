@@ -48,6 +48,12 @@ class AutoHidePolicyTest {
         assertNull(AutoHidePolicy.firstBelowMinimum(listOf(0.0, Double.NaN, Double.POSITIVE_INFINITY), 2.0))
         assertNull(AutoHidePolicy.firstBelowMinimum(emptyList(), 2.0))
     }
+    @Test fun displayedEqualityIsPreservedWithFloatSettings() {
+        org.junit.Assert.assertFalse(AutoHidePolicy.isBelowThreshold(2.4, 2.4f.toDouble()))
+        org.junit.Assert.assertFalse(AutoHidePolicy.isBelowThreshold(3.6, 3.6f.toDouble()))
+        org.junit.Assert.assertTrue(AutoHidePolicy.isBelowThreshold(2.39, 2.4f.toDouble()))
+        org.junit.Assert.assertFalse(AutoHidePolicy.isBelowThreshold(2.41, 2.4f.toDouble()))
+    }
     @Test fun fourthOnlyWithExplicitProofAndDisplayedEquality() {
         assertEquals(listOf(1, 2), AutoHidePolicy.rejectedPositions(listOf(2.5, 2.4, 2.3, 2.2), 2.5))
         assertEquals(listOf(1, 2, 3), AutoHidePolicy.rejectedPositions(listOf(2.499999, 2.4, 2.3, 2.2), 2.5, 4, 4))

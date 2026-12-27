@@ -216,9 +216,11 @@ object RideParser {
             // otherwise the displayed segments do not prove all legs were counted.
             val hasStops = Regex("(?i)\\b(?:paradas?|stops?)\\b").containsMatchIn(fullBlockText)
             val explicitlyTotalTrip = Regex("(?i)dist[aâ]ncia total da (?:viagem|corrida)").containsMatchIn(fullBlockText)
-            // Only enrich known visible fare candidates; rejected fares need no avatar encoding.
+            val knownFareRate = uniqueExplicitPerKm ?: if (perKmMatches.isEmpty())
+                com.uberanalyzer.service.FareDistanceProof.rate(price, parsedDistances, hasStops, explicitlyTotalTrip) else null
+            // Only skip enrichment for proven rejected fares; uncertain rates remain visible.
             val wantsPhoto = includePassengerPhotos && !(originalRow in 0..2 && photoRateFloor != null &&
-                com.uberanalyzer.service.AutoHidePolicy.isBelowThreshold(perKm, photoRateFloor))
+                knownFareRate != null && com.uberanalyzer.service.AutoHidePolicy.isBelowThreshold(knownFareRate, photoRateFloor))
             // RED REGION: Dynamic Crop of Passenger Avatar Photo
             val nameLine = cluster.firstOrNull { extractPassengerNameClean(listOf(it.text)) != null }
             val nameBox = nameLine?.boundingBox
@@ -260,8 +262,7 @@ object RideParser {
                     explicitRatePerKm = uniqueExplicitPerKm,
                     corroboratingRatePerKm = corroboratingRate,
                     farePositionVerified = farePrices.size == 1 && priceBox != null,
-                    fareDismissRateKnown = uniqueExplicitPerKm != null || (perKmMatches.isEmpty() &&
-                        com.uberanalyzer.service.FareDistanceProof.rate(price, parsedDistances, hasStops, explicitlyTotalTrip) != null)
+                    fareDismissRateKnown = knownFareRate != null
                 )
             )
             index++

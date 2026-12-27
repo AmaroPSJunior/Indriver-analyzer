@@ -33,19 +33,46 @@ class FareDismissEvidenceTest {
         assertEquals(listOf(first), FareDismissEvidence.verifiedRows(listOf(first, row(1, 3.2).copy(screenPriceTop = 96, screenPriceBottom = 126, screenRowY = 110))))
     }
 
-    @Test fun rateNeedsUniqueEvidenceAndEveryKnownRateMustBeBelowCurrentThresholds() {
+    @Test fun authoritativeBadgeOrProvenFallbackMustBeBelowCurrentThresholds() {
         val cheap = row(0, 3.1)
         assertTrue(FareDismissEvidence.canDismiss(cheap, 4.0, false, 0.0))
         assertFalse(FareDismissEvidence.canDismiss(cheap, 3.0, false, 0.0))
         assertFalse(FareDismissEvidence.canDismiss(cheap, 4.0, true, 3.0))
-        assertFalse(FareDismissEvidence.canDismiss(cheap.copy(corroboratingRatePerKm = 4.5), 4.0, false, 0.0))
+        assertTrue(FareDismissEvidence.canDismiss(cheap.copy(corroboratingRatePerKm = 4.5), 4.0, false, 0.0))
         assertFalse(FareDismissEvidence.canDismiss(cheap.copy(fareDismissRateKnown = false), 4.0, false, 0.0))
         assertTrue(FareDismissEvidence.canDismiss(cheap.copy(corroboratingRatePerKm = null), 4.0, false, 0.0))
         assertFalse(FareDismissEvidence.canDismiss(cheap.copy(explicitRatePerKm = null, corroboratingRatePerKm = null), 4.0, false, 0.0))
-        assertFalse(FareDismissEvidence.canDismiss(cheap.copy(corroboratingRatePerKm = 3.6), 4.0, false, 0.0))
+        assertTrue(FareDismissEvidence.canDismiss(cheap.copy(corroboratingRatePerKm = 3.6), 4.0, false, 0.0))
+        assertFalse(FareDismissEvidence.canDismiss(row(1, 4.2).copy(corroboratingRatePerKm = 2.7), 4.0, false, 0.0))
         assertFalse(FareDismissEvidence.canDismiss(row(1, 4.2), 4.0, true, 4.0))
         assertTrue(FareDismissEvidence.canDismiss(cheap.copy(explicitRatePerKm = null), 4.0, false, 0.0))
     }
+
+    @Test fun visualRateClassificationRetainsUncertainRatesButDoesNotRequireGestureGeometry() {
+        val reliable = row(0, 3.1).copy(farePositionVerified = false, screenRowY = null)
+        val uncertain = row(1, 2.0).copy(fareDismissRateKnown = false)
+        val protected = row(2, 4.2).copy(corroboratingRatePerKm = 2.0)
+        val rates = listOf(reliable, uncertain, protected).map {
+            FareDismissEvidence.knownRate(it) ?: Double.POSITIVE_INFINITY
+        }
+        assertEquals(listOf(0), AutoHidePolicy.rejectedPositions(rates, 4.0))
+        assertFalse(FareDismissEvidence.canDismiss(reliable, 4.0, false, 0.0))
+        assertNull(FareDismissEvidence.knownRate(uncertain))
+        assertFalse(FareDismissEvidence.canDismiss(uncertain, 4.0, false, 0.0))
+        assertEquals(4.2, FareDismissEvidence.knownRate(protected)!!, 0.0)
+    }
+
+    @Test fun corroborationPrefersIndependentBadgeReadsAndFailsClosedOnAmbiguity() {
+        val badge = row(0, 3.1)
+        assertTrue(FareDismissEvidence.sameRateEvidence(badge, badge.copy(corroboratingRatePerKm = 4.5)))
+        assertFalse(FareDismissEvidence.sameRateEvidence(badge, badge.copy(explicitRatePerKm = 3.2)))
+        assertFalse(FareDismissEvidence.sameRateEvidence(badge, badge.copy(fareDismissRateKnown = false)))
+        val fallback = badge.copy(explicitRatePerKm = null)
+        assertFalse(FareDismissEvidence.sameRateEvidence(badge, fallback))
+        assertTrue(FareDismissEvidence.sameRateEvidence(fallback, fallback))
+        assertFalse(FareDismissEvidence.sameRateEvidence(fallback, fallback.copy(corroboratingRatePerKm = 3.2)))
+    }
+
     @Test fun independentCandidateDoesNotWaitForUnrelatedAddressOrRate() {
         val partial = row(0, 3.0).copy(dropoffAddress = "")
         val cheap = row(1, 2.1)

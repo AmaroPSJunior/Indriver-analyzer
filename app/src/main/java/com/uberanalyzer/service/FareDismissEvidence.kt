@@ -48,23 +48,27 @@ internal object FareDismissEvidence {
     fun completePrefix(rows: List<InDriverRide>): List<InDriverRide> =
         rows.withIndex().takeWhile { (index, row) -> row.regionOriginalRowIndex == index }.map { it.value }
 
-    /** Explicit displayed rate, or the two-distance fallback, with conservative disagreement handling. */
+    /** The card's uniquely recognized badge is authoritative; only a missing badge
+     * can use the proven complete-distance fallback. No gesture geometry is required
+     * to classify the visual projection, but a gesture still needs verified position. */
+    fun knownRate(ride: InDriverRide): Double? =
+        if (!ride.fareDismissRateKnown) null else
+            (ride.explicitRatePerKm ?: ride.corroboratingRatePerKm)?.takeIf { it.isFinite() && it > 0.0 }
+
+    /** Independent current read must corroborate the same reliable source, not a
+     * second distance calculation when an explicit badge is already present. */
+    fun sameRateEvidence(first: InDriverRide, second: InDriverRide): Boolean {
+        val firstRate = knownRate(first) ?: return false
+        return (first.explicitRatePerKm != null) == (second.explicitRatePerKm != null) &&
+            firstRate == knownRate(second)
+    }
+
     fun canDismiss(ride: InDriverRide, minimum: Double, protect: Boolean, protectRate: Double): Boolean {
-        if (!ride.fareDismissRateKnown || !ride.farePositionVerified || !minimum.isFinite() || minimum <= 0.0 ||
+        if (!ride.farePositionVerified || !minimum.isFinite() || minimum <= 0.0 ||
             (protect && (!protectRate.isFinite() || protectRate <= 0.0))) return false
+        val rate = knownRate(ride) ?: return false
         val limit = if (protect) minOf(minimum, protectRate) else minimum
-        fun rejected(rate: Double): Boolean = AutoHidePolicy.isBelowThreshold(rate, limit)
-        val displayed = ride.explicitRatePerKm
-        val calculated = ride.corroboratingRatePerKm
-        val primary = displayed ?: calculated ?: return false
-        if (!rejected(primary) || !rejected(ride.earningsPerKm)) return false
-        // When the independent two-distance calculation is available, a discrepant
-        // badge is uncertain even if one or both readings happen to be low.
-        if (displayed != null && calculated != null) {
-            if (!rejected(calculated) || abs(displayed - calculated) > maxOf(0.05, displayed * 0.03) + 1e-6)
-                return false
-        }
-        return true
+        return AutoHidePolicy.isBelowThreshold(rate, limit)
     }
 
     /** Match the original queued identity again; the previous screen index is never retained. */

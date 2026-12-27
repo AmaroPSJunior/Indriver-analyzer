@@ -38,5 +38,5 @@ assert.match(fare,/selectionInvalidatedAt > observedAt/);
 assert.match(fare,/findRideWindow\(inDriveOnly = true\) != window/);
 assert.match(fare,/recentFareProofKeys = keys/);
 assert.match(fare,/recentActionable = false/);
-assert.match(fare,/matched\.corroboratingRatePerKm != row\.corroboratingRatePerKm/);
+assert.match(fare,/FareDismissEvidence\.sameRateEvidence\(matched, row\)/);
 assert.match(svc,/recentFareActionable = actionable/);
