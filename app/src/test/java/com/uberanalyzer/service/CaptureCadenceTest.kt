@@ -5,13 +5,16 @@ import org.junit.Test
 
 class CaptureCadenceTest {
     @Test fun activeFiltersDoNotWaitForIdleCadence() {
-        assertEquals(450L, CaptureCadence.nextDelay(1400L, 1000L, 0L, true))
+        assertEquals(50L, CaptureCadence.nextDelay(1400L, 1000L, 0L, true))
+        assertEquals(0L, CaptureCadence.nextDelay(1450L, 1000L, 0L, true))
         assertEquals(1100L, CaptureCadence.nextDelay(1400L, 1000L, 0L, false))
     }
 
     @Test fun gestureMustStillSettleBeforeNewRead() {
-        assertEquals(650L, CaptureCadence.nextDelay(2000L, 1000L, 2650L, true))
-        assertEquals(0L, CaptureCadence.nextDelay(2650L, 1000L, 2650L, true))
+        val settleUntil = 2000L + CaptureCadence.POST_GESTURE_SETTLE_MS
+        assertEquals(400L, CaptureCadence.nextDelay(2000L, 1000L, settleUntil, true))
+        assertEquals(1L, CaptureCadence.nextDelay(settleUntil - 1, 1000L, settleUntil, true))
+        assertEquals(0L, CaptureCadence.nextDelay(settleUntil, 1000L, settleUntil, true))
     }
 
     @Test fun activeCadenceAndGestureSettlingBothApply() {

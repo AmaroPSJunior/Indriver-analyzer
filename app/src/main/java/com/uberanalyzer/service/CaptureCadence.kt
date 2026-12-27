@@ -4,7 +4,7 @@ package com.uberanalyzer.service
 internal object CaptureCadence {
     const val ACTIVE_INTERVAL_MS = 450L
     const val BACKGROUND_INTERVAL_MS = 1500L
-    const val POST_GESTURE_SETTLE_MS = 350L
+    const val POST_GESTURE_SETTLE_MS = 400L
 
     /** Async address/region proof needs a longer stable capture interval. */
     fun fast(valueEnabled: Boolean, asyncProofEnabled: Boolean, awaitingProgress: Boolean, staleCount: Int): Boolean =
