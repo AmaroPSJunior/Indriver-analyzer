@@ -220,6 +220,12 @@ class UberAccessibilityService : AccessibilityService() {
                 queueLatestRead(now)
                 return
             }
+            // Active, fresh inDrive events use the cadence above, not the legacy
+            // 800 ms debounce for unrelated events. The scan still rechecks its guards.
+            if (!gesturePending && hasActiveExclusionFilter()) {
+                requestImmediateInDriverScan()
+                return
+            }
         }
         // Debounce other events to prevent CPU & memory overload
         if (isTaskPending || (now - lastScanTime < 800)) return

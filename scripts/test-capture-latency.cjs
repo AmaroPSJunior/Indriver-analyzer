@@ -9,6 +9,9 @@ assert(n('POST_GESTURE_SETTLE_MS') >= 400);
 assert(n('POST_GESTURE_SETTLE_MS') < 1200);
 assert.match(service,/CaptureCadence\.nextDelay\(/);
 assert.match(service,/CaptureCadence\.POST_GESTURE_SETTLE_MS/);
+// A qualified inDrive event must reach the cadence scheduler before the legacy 800 ms debounce.
+const exactEventPath = service.slice(service.indexOf('// Coalesce exact inDrive content events'), service.indexOf('// Debounce other events'));
+assert.match(exactEventPath,/if \(!gesturePending && hasActiveExclusionFilter\(\)\) \{\s*requestImmediateInDriverScan\(\)\s*return\s*\}/);
 assert.match(service,/getAutoHideEnabled\(\)[\s\S]*getDestinationDirectionFilterEnabled\(\)[\s\S]*RegionDismissSession/);
 assert.match(ocr,/CAPTURE_COOLDOWN_MS = CaptureCadence\.ACTIVE_INTERVAL_MS/);
 assert.match(service,/selectionInvalidatedAt > capture\.token\.startedAt \+ 750L/);

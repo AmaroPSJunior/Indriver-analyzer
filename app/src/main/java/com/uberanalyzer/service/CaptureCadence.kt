@@ -2,9 +2,9 @@ package com.uberanalyzer.service
 
 /** Bound the read cadence while an exclusion filter is active. Timing alone never authorizes a gesture. */
 internal object CaptureCadence {
-    const val ACTIVE_INTERVAL_MS = 850L
+    const val ACTIVE_INTERVAL_MS = 450L
     const val BACKGROUND_INTERVAL_MS = 1500L
-    const val POST_GESTURE_SETTLE_MS = 650L
+    const val POST_GESTURE_SETTLE_MS = 400L
 
     /** Async address/region proof needs a longer stable capture interval. */
     fun fast(valueEnabled: Boolean, asyncProofEnabled: Boolean, awaitingProgress: Boolean, staleCount: Int): Boolean =
