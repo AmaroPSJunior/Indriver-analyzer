@@ -447,13 +447,16 @@ class UberAccessibilityService : AccessibilityService() {
         observeDismissEvidence(window, positioned)
         fun belowCurrentRule(row: InDriverRide) = FareDismissEvidence.canDismiss(row, settings.getMinKmValue().toDouble(),
             settings.getProtectHighProfitEnabled(), settings.getProtectHighProfitRate().toDouble())
-        val candidate = fresh.firstOrNull { row -> isFareKeyAdmitted(row) && canAttemptDismiss(row) &&
-            belowCurrentRule(row) &&
+        val rejected = fresh.filter { row -> isFareKeyAdmitted(row) && belowCurrentRule(row) &&
             regionKey(FareDismissEvidence.identity(row))?.let { originalByKey[it]?.let(::belowCurrentRule) } == true
         }
+        val candidate = rejected.firstOrNull(::canAttemptDismiss)
         val index = candidate?.screenListIndex
         val attempted = index != null && performSwipeHideItem(index, automatic = true)
         if (attempted || !captureCycle.isCurrent(capture.token)) {
+            // The fast action path skips publishScan. Prune only proven rejected identities
+            // from the old visual projection now; a partial read never replaces that list.
+            sendFarePruneProjection(capture.token.generation, observedAt, rejected)
             timing(capture, "fresh_node_fare_action", observedAt, 1)
             return true
         }
@@ -926,6 +929,27 @@ class UberAccessibilityService : AccessibilityService() {
             return true
         }
         return false
+    }
+
+    private fun sendFarePruneProjection(generation: Long, observedAt: Long, rejected: List<InDriverRide>) {
+        val payload = org.json.JSONArray()
+        rejected.forEach { ride ->
+            val rate = FareDismissEvidence.knownRate(ride) ?: return@forEach
+            payload.put(org.json.JSONObject().apply {
+                put("pickup", ride.pickupAddress)
+                put("dropoff", ride.dropoffAddress)
+                put("price", ride.price)
+                put("rate", rate)
+            })
+        }
+        if (payload.length() == 0) return
+        sendBroadcast(Intent("com.uberanalyzer.ACTION_INDRIVE_ROUTE_DETECTED").apply {
+            setPackage(packageName)
+            putExtra("fare_prune_only", true)
+            putExtra("fare_rejected_json", payload.toString())
+            putExtra("capture_at", observedAt)
+            putExtra("capture_generation", generation)
+        })
     }
 
     private fun sendPendingDirectionProjection(rides: List<InDriverRide>, targetKey: String) {
