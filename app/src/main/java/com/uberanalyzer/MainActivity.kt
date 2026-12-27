@@ -51,6 +51,7 @@ import com.uberanalyzer.parser.RideAddressParser
 import com.uberanalyzer.service.DirectionFilterPolicy
 import com.uberanalyzer.service.DirectionLocation
 import com.uberanalyzer.service.DirectionPoint
+import com.uberanalyzer.service.FareProjectionPrune
 import com.uberanalyzer.service.HistoryDiagnostics
 import com.uberanalyzer.service.PublicGeocoderThrottle
 import com.uberanalyzer.service.RegionPoint
@@ -110,6 +111,7 @@ class MainActivity : ThemedActivity() {
         java.util.concurrent.TimeUnit.MILLISECONDS, java.util.concurrent.ArrayBlockingQueue<Runnable>(8))
     private val avatarCache = android.util.LruCache<String, android.graphics.Bitmap>(8)
     private var directionProjectionPending = false
+    private var fareProjectionPending = false
     private var lastRegionProjectionInputs: Pair<List<RouteData>, Int>? = null
     private var regionLastOfferAt = 0L
     private val regionProjectionHandler = android.os.Handler(android.os.Looper.getMainLooper())
@@ -170,11 +172,41 @@ class MainActivity : ThemedActivity() {
             val capture = intent?.getLongExtra("capture_at", 0L) ?: 0L
             val captureGen = intent?.getLongExtra("capture_generation", 0L) ?: 0L
             val visualOnly = intent?.getBooleanExtra("capture_visual_only", false) == true
+            if (intent?.getBooleanExtra("fare_prune_only", false) == true) {
+                // This is a removal-only delta, not a new or an empty capture. Recheck
+                // current settings and generation before touching the previous projection.
+                if (!settingsManager.getAutoHideEnabled() || settingsManager.getDestinationDirectionFilterEnabled() ||
+                    regionCommitted != null || regionPreferences.getBoolean("enabled", false) ||
+                    latestCaptureVisualOnly || !FareProjectionPrune.isCurrent(capture, captureGen,
+                        latestCaptureAt, latestCaptureGeneration, android.os.SystemClock.elapsedRealtime())) return
+                val proofs = runCatching {
+                    val array = JSONArray(intent.getStringExtra("fare_rejected_json") ?: "[]")
+                    (0 until array.length()).map { index ->
+                        val item = array.getJSONObject(index)
+                        FareProjectionPrune.Proof(RideSelection.Identity(item.getString("pickup"),
+                            item.getString("dropoff"), item.getDouble("price")), item.getDouble("rate"))
+                    }
+                }.getOrNull() ?: return
+                val retained = FareProjectionPrune.retain(latestCapturedRoutes, proofs,
+                    settingsManager.getMinKmValue().toDouble(), settingsManager.getProtectHighProfitEnabled(),
+                    settingsManager.getProtectHighProfitRate().toDouble()) {
+                    RideSelection.Identity(it.pickup, it.dropoff, it.price)
+                }
+                if (retained.size == latestCapturedRoutes.size) return
+                latestCaptureAt = capture
+                latestCaptureGeneration = captureGen
+                fareProjectionPending = true
+                regionGestureCaptureAt = 0L
+                regionLastOfferAt = 0L
+                displayRoutesOnMap(retained, allowCached = false)
+                return
+            }
             if (visualOnly && (settingsManager.getDestinationDirectionFilterEnabled() || regionCommitted != null ||
                     regionPreferences.getBoolean("enabled", false))) return
             val directionPending = intent?.getBooleanExtra("direction_pending", false) == true
             val pendingTarget = if (directionPending) intent?.getStringExtra("direction_filter_address") else null
-            if (capture > 0L && capture < latestCaptureAt) return
+            if (capture > 0L && (capture < latestCaptureAt ||
+                (capture == latestCaptureAt && captureGen < latestCaptureGeneration))) return
             if (directionPending && (!settingsManager.getDestinationDirectionFilterEnabled() ||
                     pendingTarget.isNullOrBlank() || pendingTarget != settingsManager.getSelectedDestinationFilterAddress())) return
             val directionFilterVerified = intent?.getBooleanExtra("direction_filter_verified", false) == true
@@ -281,6 +313,7 @@ class MainActivity : ThemedActivity() {
                 if (capture > 0L) { latestCaptureAt = capture; latestCaptureGeneration = captureGen }
                 latestCaptureVisualOnly = false
                 directionProjectionPending = true
+                fareProjectionPending = false
                 regionGestureCaptureAt = 0L
                 regionLastOfferAt = if (retained.isEmpty()) 0L else android.os.SystemClock.elapsedRealtime()
                 displayRoutesOnMap(retained, allowCached = false)
@@ -289,6 +322,7 @@ class MainActivity : ThemedActivity() {
             // A verified empty result clears stale routes; transient, unverified reads do not.
             if (routesList.isEmpty() && verifiedTarget == null && !confirmedEmpty && !visualOnly) return
             directionProjectionPending = false
+            fareProjectionPending = false
             latestCaptureVisualOnly = visualOnly
             if (capture > 0L) { latestCaptureAt = capture; latestCaptureGeneration = captureGen }
             latestRoutesDirectionFilterAddress = verifiedTarget
@@ -1983,7 +2017,7 @@ class MainActivity : ThemedActivity() {
             regionVisibleProofIds = emptySet()
             currentActiveRoutes = limited.toMutableList()
             unverifiedRegionRoutes = emptySet()
-            renderCardsUi(limited, notifyProfit = !latestCaptureVisualOnly, skipIfUnchanged = true)
+            renderCardsUi(limited, notifyProfit = !latestCaptureVisualOnly && !fareProjectionPending, skipIfUnchanged = true)
         }
         // Evidence uses the capture list before visual Region filtering, never a rendered index.
         if (region != null) emitRegionEvidence(limited.take(maxVisibleRoutes))
@@ -2158,7 +2192,13 @@ class MainActivity : ThemedActivity() {
         unverifiedRegionRoutes = emptySet()
         if (regionCommitted != null) showRegionProjection(emptyList())
         routesCardsContainer.removeAllViews()
-        if (showingAddressFilterResults) {
+        if (fareProjectionPending && !showingAddressFilterResults && settingsManager.getAutoHideEnabled() && regionCommitted == null) {
+            routesCardsContainer.addView(TextView(this).apply {
+                text = "Atualizando lista de corridas…"
+                setTextColor(UiDesign.palette(this@MainActivity).secondary)
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+            })
+        } else if (showingAddressFilterResults) {
             val hasFix = DirectionLocation.current(this, android.os.SystemClock.elapsedRealtime()) != null
             routesCardsContainer.addView(TextView(this).apply {
                 text = if (directionProjectionPending) "Verificando direção das corridas…"
