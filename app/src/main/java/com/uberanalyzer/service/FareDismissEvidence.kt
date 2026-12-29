@@ -48,20 +48,26 @@ internal object FareDismissEvidence {
     fun completePrefix(rows: List<InDriverRide>): List<InDriverRide> =
         rows.withIndex().takeWhile { (index, row) -> row.regionOriginalRowIndex == index }.map { it.value }
 
-    /** The card's uniquely recognized badge is authoritative; only a missing badge
-     * can use the proven complete-distance fallback. No gesture geometry is required
-     * to classify the visual projection, but a gesture still needs verified position. */
+    /** Only the original card's uniquely recognized R$/km badge is authoritative.
+     * Calculated display values and missing or ambiguous badges never authorize this filter. */
     fun knownRate(ride: InDriverRide): Double? =
         if (!ride.fareDismissRateKnown) null else
-            (ride.explicitRatePerKm ?: ride.corroboratingRatePerKm)?.takeIf { it.isFinite() && it > 0.0 }
+            ride.explicitRatePerKm?.takeIf { it.isFinite() && it > 0.0 }
 
-    /** Independent current read must corroborate the same reliable source, not a
-     * second distance calculation when an explicit badge is already present. */
+    /** Re-read the same badge, never a calculated distance rate. */
     fun sameRateEvidence(first: InDriverRide, second: InDriverRide): Boolean {
         val firstRate = knownRate(first) ?: return false
-        return (first.explicitRatePerKm != null) == (second.explicitRatePerKm != null) &&
-            firstRate == knownRate(second)
+        return firstRate == knownRate(second)
     }
+
+    fun rejectedRows(rides: List<InDriverRide>, minimum: Double, protect: Boolean, protectRate: Double): List<InDriverRide> =
+        verifiedRows(rides).filter { canDismiss(it, minimum, protect, protectRate) }
+
+    /** Direct actions require an unchanged current screen, not the ordinary OCR grace period. */
+    fun freshForDirectAction(observedAt: Long, now: Long, invalidatedAt: Long,
+        observedEpoch: Long, currentEpoch: Long, observedRevision: Long, currentRevision: Long): Boolean =
+        observedAt > 0L && now >= observedAt && now - observedAt <= 750L &&
+            invalidatedAt <= observedAt && observedEpoch == currentEpoch && observedRevision == currentRevision
 
     fun canDismiss(ride: InDriverRide, minimum: Double, protect: Boolean, protectRate: Double): Boolean {
         if (!ride.farePositionVerified || !minimum.isFinite() || minimum <= 0.0 ||
