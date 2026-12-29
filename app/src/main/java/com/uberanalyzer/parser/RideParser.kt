@@ -62,6 +62,14 @@ object RideParser {
         "bairro", "chácara", "chacara", "sítio", "sitio", "loteamento"
     )
 
+    /** Cheap hint: if no visible R$/km badge could fail, do not launch a second parser pass.
+     * This is not gesture evidence; spatial verification and uniqueness still decide. */
+    fun hasPotentialRejectedBadge(lines: List<com.uberanalyzer.ocr.MlKitScreenOcrEngine.OcrLine>, floor: Double): Boolean =
+        lines.any { line -> perKmPriceRegex.findAll(line.text).any { match ->
+            val rate = match.groupValues[1].replace(",", ".").toDoubleOrNull()
+            rate != null && com.uberanalyzer.service.AutoHidePolicy.isBelowThreshold(rate, floor)
+        } }
+
     /**
      * Parse multiple rides visible on the inDriver list screen using spatial bounding boxes
      * extracted from Google ML Kit OCR and regional color bounds.
@@ -212,12 +220,9 @@ object RideParser {
             val perHour = if (timeMin > 0) price / (timeMin / 60.0) else 0.0
             val score = calculateScore(price, totalKm, timeMin)
 
-            // Cards advertising stops need an explicit full trip distance label;
-            // otherwise the displayed segments do not prove all legs were counted.
-            val hasStops = Regex("(?i)\\b(?:paradas?|stops?)\\b").containsMatchIn(fullBlockText)
-            val explicitlyTotalTrip = Regex("(?i)dist[aâ]ncia total da (?:viagem|corrida)").containsMatchIn(fullBlockText)
-            val knownFareRate = uniqueExplicitPerKm ?: if (perKmMatches.isEmpty())
-                com.uberanalyzer.service.FareDistanceProof.rate(price, parsedDistances, hasStops, explicitlyTotalTrip) else null
+            // Only an explicit original badge can authorize the R$/km filter;
+            // estimated rates remain available to the display and other filters.
+            val knownFareRate = uniqueExplicitPerKm
             // Only skip enrichment for proven rejected fares; uncertain rates remain visible.
             val wantsPhoto = includePassengerPhotos && !(originalRow in 0..2 && photoRateFloor != null &&
                 knownFareRate != null && com.uberanalyzer.service.AutoHidePolicy.isBelowThreshold(knownFareRate, photoRateFloor))

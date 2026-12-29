@@ -33,7 +33,7 @@ class FareDismissEvidenceTest {
         assertEquals(listOf(first), FareDismissEvidence.verifiedRows(listOf(first, row(1, 3.2).copy(screenPriceTop = 96, screenPriceBottom = 126, screenRowY = 110))))
     }
 
-    @Test fun authoritativeBadgeOrProvenFallbackMustBeBelowCurrentThresholds() {
+    @Test fun onlyAuthoritativeBadgeMayRejectBelowCurrentThresholds() {
         val cheap = row(0, 3.1)
         assertTrue(FareDismissEvidence.canDismiss(cheap, 4.0, false, 0.0))
         assertFalse(FareDismissEvidence.canDismiss(cheap, 3.0, false, 0.0))
@@ -45,7 +45,7 @@ class FareDismissEvidenceTest {
         assertTrue(FareDismissEvidence.canDismiss(cheap.copy(corroboratingRatePerKm = 3.6), 4.0, false, 0.0))
         assertFalse(FareDismissEvidence.canDismiss(row(1, 4.2).copy(corroboratingRatePerKm = 2.7), 4.0, false, 0.0))
         assertFalse(FareDismissEvidence.canDismiss(row(1, 4.2), 4.0, true, 4.0))
-        assertTrue(FareDismissEvidence.canDismiss(cheap.copy(explicitRatePerKm = null), 4.0, false, 0.0))
+        assertFalse(FareDismissEvidence.canDismiss(cheap.copy(explicitRatePerKm = null), 4.0, false, 0.0))
     }
 
     @Test fun visualRateClassificationRetainsUncertainRatesButDoesNotRequireGestureGeometry() {
@@ -69,7 +69,7 @@ class FareDismissEvidenceTest {
         assertFalse(FareDismissEvidence.sameRateEvidence(badge, badge.copy(fareDismissRateKnown = false)))
         val fallback = badge.copy(explicitRatePerKm = null)
         assertFalse(FareDismissEvidence.sameRateEvidence(badge, fallback))
-        assertTrue(FareDismissEvidence.sameRateEvidence(fallback, fallback))
+        assertFalse(FareDismissEvidence.sameRateEvidence(fallback, fallback))
         assertFalse(FareDismissEvidence.sameRateEvidence(fallback, fallback.copy(corroboratingRatePerKm = 3.2)))
     }
 
@@ -111,5 +111,24 @@ class FareDismissEvidenceTest {
         }
         assertTrue(FareDismissEvidence.canDismiss(row(0, 2.49), 2.5, false, 0.0))
         assertFalse(FareDismissEvidence.canDismiss(row(0, 4.0), 4.0, false, 0.0))
+    }
+
+    @Test fun directCandidatesUseOnlyExplicitBadgeAndIndependentCurrentRow() {
+        val unknown = row(0, 2.0).copy(explicitRatePerKm = null)
+        val cheap = row(1, 2.49).copy(corroboratingRatePerKm = 9.0)
+        val equal = row(2, 2.5)
+        val clipped = row(3, 1.0).copy(dropoffAddress = "", farePositionVerified = false)
+        val rows = listOf(unknown, cheap, equal, clipped)
+        assertEquals(listOf(cheap), FareDismissEvidence.rejectedRows(rows, 2.5, false, 0.0))
+        assertTrue(FareDismissEvidence.rejectedRows(rows, 2.49, false, 0.0).isEmpty())
+        assertTrue(FareDismissEvidence.rejectedRows(rows, 2.5, true, 2.0).isEmpty())
+    }
+
+    @Test fun directEvidenceMustBeUnchangedAndTimely() {
+        assertTrue(FareDismissEvidence.freshForDirectAction(1000, 1100, 1000, 7, 7, 12, 12))
+        assertFalse(FareDismissEvidence.freshForDirectAction(1000, 1751, 1000, 7, 7, 12, 12))
+        assertFalse(FareDismissEvidence.freshForDirectAction(1000, 1100, 1001, 7, 7, 12, 12))
+        assertFalse(FareDismissEvidence.freshForDirectAction(1000, 1100, 1000, 7, 8, 12, 12))
+        assertFalse(FareDismissEvidence.freshForDirectAction(1000, 1100, 1000, 7, 7, 12, 13))
     }
 }
