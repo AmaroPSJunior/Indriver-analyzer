@@ -662,7 +662,10 @@ class UberAccessibilityService : AccessibilityService() {
         val started = android.os.SystemClock.elapsedRealtime()
         val projected = processInDriverRides(rides, isOcrSource, capturedWindow = capture.window?.bounds,
             confirmedEmpty = confirmedEmpty, captureWindowIdentity = capture.window, captureViewportEpoch = observedEpoch)
-        directFareCycle.onProjection(actionable && (projected || confirmedEmpty))
+        val settings = com.uberanalyzer.settings.SettingsManager(this)
+        // A pending direction or region payload is not a definitive projection
+        // of eligible offers. Normal value rejection continues while it is pending.
+        directFareCycle.onProjection(actionable && (confirmedEmpty || projected && canPublishProvisional(settings)))
         timing(capture, "commit", started, rides.size)
         if (!actionable) {
             val expiresIn = (observedAt + 5000L - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L)
@@ -859,6 +862,9 @@ class UberAccessibilityService : AccessibilityService() {
             destinationMemory.update(emptyList(), now)
             lastProcessedTime = now
             sendEmptyProjection()
+            // All captured positions failed value filtering: there are no
+            // survivors waiting on a direction/region projection in this batch.
+            directFareCycle.onProjection(true)
             scheduleValueDismiss()
             return true
         }
@@ -933,11 +939,13 @@ class UberAccessibilityService : AccessibilityService() {
                                 sendDebugLog("📍 Gesto de dispensa enviado para oferta que afasta do alvo.")
                             }
                         }
-                        processInDriverRides(
+                        val projected = processInDriverRides(
                             latest, isOcrSource, latestWindow, directionFilterAlreadyChecked = true,
                             directionFilterVerified = true, directionEligibleIds = visibleIds,
                             directionTargetKey = targetAddress, directionTarget = check.target
                         )
+                        directFareCycle.onProjection(projected && recentActionable && !RegionDismissSession.needsVisualScan &&
+                            RegionDismissSession.active == null)
                     }
                 }
             }
