@@ -18,3 +18,17 @@ const knownRate = evidence.slice(evidence.indexOf('fun knownRate('), evidence.in
 assert.doesNotMatch(knownRate, /corroboratingRatePerKm/);
 assert.match(knownRate, /explicitRatePerKm/);
 console.log('Direct original badge action and safe fallback wiring: PASS');
+assert.match(scan, /directFareCycle\.mayReadNodes\(/);
+assert.match(scan, /lines\.toSet\(\) == readPositionedAccessibilityLines\(target\)\.toSet\(\)/);
+assert.match(direct, /directFareCycle\.mayAttemptDirect\(\)/);
+assert.match(direct, /directFareCycle\.requireProjection\(\)/);
+assert.match(direct, /FareDismissEvidence\.completePrefix\(verified\)/);
+const publish = service.slice(service.indexOf('private fun publishScan('), service.indexOf('private fun finishScan('));
+assert.match(publish, /directFareCycle\.onProjection\(actionable && \(projected \|\| confirmedEmpty\)\)/);
+console.log('Direct fare alternates with full projection; absent node badges back off: PASS');
+assert.match(direct, /FareBadgeGeometry\.proves\(/);
+assert.match(direct, /FareBadgeGeometry\.compactPrice\(/);
+console.log('Direct action requires compact original price and spatially associated badge: PASS');
+const stale = service.slice(service.indexOf('private fun tryFreshFareOnly('), service.indexOf('private fun isFareKeyAdmitted('));
+assert.match(stale, /directFareCycle\.mayAttemptDirect\(\)/);
+assert.match(stale, /directFareCycle\.requireProjection\(\)/);

@@ -62,6 +62,25 @@ object RideParser {
         "bairro", "chácara", "chacara", "sítio", "sitio", "loteamento"
     )
 
+    internal data class DirectFareLabel(val price: Double?, val rate: Double?)
+
+    /** Reject text aggregated from a card/container; only a fare, a badge or
+     * both together may identify compact original swipe geometry. */
+    internal fun directFareLabel(text: String): DirectFareLabel? {
+        val badges = perKmPriceRegex.findAll(text).toList()
+        if (badges.size > 1) return null
+        val remainder = perKmPriceRegex.replace(text, "").trim()
+        if (remainder.isNotEmpty() && !priceRegex.matches(remainder)) return null
+        val price = extractRidePrices(remainder).singleOrNull()
+        val rate = badges.singleOrNull()?.groupValues?.get(1)?.replace(",", ".")?.toDoubleOrNull()
+            ?.takeIf { it.isFinite() && it > 0.0 }
+        if (price == null && rate == null) return null
+        return DirectFareLabel(price, rate)
+    }
+
+    fun hasVisibleRateBadge(lines: List<com.uberanalyzer.ocr.MlKitScreenOcrEngine.OcrLine>): Boolean =
+        lines.any { perKmPriceRegex.containsMatchIn(it.text) }
+
     /** Cheap hint: if no visible R$/km badge could fail, do not launch a second parser pass.
      * This is not gesture evidence; spatial verification and uniqueness still decide. */
     fun hasPotentialRejectedBadge(lines: List<com.uberanalyzer.ocr.MlKitScreenOcrEngine.OcrLine>, floor: Double): Boolean =

@@ -22,6 +22,7 @@ class UberAccessibilityService : AccessibilityService() {
     private val destinationMemory = com.uberanalyzer.parser.RideDestinationMemory()
     private val executor = Executors.newSingleThreadExecutor()
     private val captureCycle = CaptureCycle()
+    private val directFareCycle = DirectFareCycle()
     private var lastCommittedGeneration = 0L
     private var queuedRequestedAt: Long? = null
     private val queuedRead = Runnable { requestImmediateInDriverScan() }
@@ -262,11 +263,13 @@ class UberAccessibilityService : AccessibilityService() {
         // badge is the decision; the other text is used only to prove the exact offer.
         val floor = capture.photoRateFloor
         if (floor != null && floor.isFinite() && floor > 0.0 && target != null &&
-            isExactInDrivePackage(target.packageName) && pendingSelection == null) {
+            isExactInDrivePackage(target.packageName) && pendingSelection == null &&
+            directFareCycle.mayReadNodes(android.os.SystemClock.elapsedRealtime())) {
             val observedAt = android.os.SystemClock.elapsedRealtime()
             val observedEpoch = dismissViewportEpoch
             val observedRevision = regionScreenRevision
             val lines = readPositionedAccessibilityLines(target)
+            directFareCycle.onNodeRead(observedAt, RideParser.hasVisibleRateBadge(lines))
             if (RideParser.hasPotentialRejectedBadge(lines, floor)) {
                 timing(capture, "direct_nodes_ready", observedAt, lines.size)
                 executor.execute {
@@ -279,7 +282,7 @@ class UberAccessibilityService : AccessibilityService() {
                             // The exact visible nodes must still match immediately before
                             // dispatch; a changed or incomplete accessibility tree goes to OCR.
                             if (positioned.isNotEmpty() && lines.toSet() == readPositionedAccessibilityLines(target).toSet() &&
-                                tryImmediateFareOnly(capture, positioned, observedAt, observedEpoch, observedRevision)) return@post
+                                tryImmediateFareOnly(capture, positioned, lines, observedAt, observedEpoch, observedRevision)) return@post
                             performOcrScan(capture, targetBounds)
                         } catch (_: Exception) {
                             if (captureCycle.isCurrent(capture.token)) finishScan(capture)
@@ -331,7 +334,7 @@ class UberAccessibilityService : AccessibilityService() {
                                 if (!validateScanWindow(capture)) return@post
                                 // A complete original offer can be rejected even if another
                                 // card needs address recovery, map enrichment or another filter.
-                                if (tryImmediateFareOnly(capture, spatial, capture.token.startedAt,
+                                if (tryImmediateFareOnly(capture, spatial, rideLines, capture.token.startedAt,
                                         capture.viewportEpoch, capture.screenRevision)) return@post
                                 if (needsRecovery) recoverScan(capture, spatial, visibleText)
                                 else commitScan(capture, spatial, isOcrSource = true,
@@ -352,26 +355,36 @@ class UberAccessibilityService : AccessibilityService() {
     /** Immediate, fare-only action on a current positioned snapshot. No address
      * lookup, photo, route, or independent filter result can delay this decision. */
     private fun tryImmediateFareOnly(capture: CaptureOptions, positioned: List<InDriverRide>,
-        observedAt: Long, observedEpoch: Long, observedRevision: Long): Boolean {
+        lines: List<MlKitScreenOcrEngine.OcrLine>, observedAt: Long, observedEpoch: Long, observedRevision: Long): Boolean {
         val settings = com.uberanalyzer.settings.SettingsManager(this)
         val window = capture.window ?: return false
-        if (capture.photoRateFloor == null || !settings.getAutoHideEnabled() ||
+        if (!directFareCycle.mayAttemptDirect() || capture.photoRateFloor == null || !settings.getAutoHideEnabled() ||
             pendingSelection != null || gesturePending || !captureCycle.isCurrent(capture.token) ||
             !FareDismissEvidence.freshForDirectAction(observedAt, android.os.SystemClock.elapsedRealtime(),
                 selectionInvalidatedAt, observedEpoch, dismissViewportEpoch, observedRevision, regionScreenRevision) ||
             findRideWindow(inDriveOnly = true, exactInDrive = true) != window) return false
-        val verified = FareDismissEvidence.verifiedRows(positioned)
+        val geometry = lines.mapNotNull { line -> line.boundingBox?.let { box ->
+            com.uberanalyzer.parser.RideCardLayout.Line(line.text, box.left, box.top, box.right, box.bottom)
+        } }
+        val verified = FareDismissEvidence.verifiedRows(positioned).filter {
+            FareBadgeGeometry.compactPrice(it, geometry, window.bounds.height()) != null
+        }
         val rejected = FareDismissEvidence.rejectedRows(positioned, settings.getMinKmValue().toDouble(),
-            settings.getProtectHighProfitEnabled(), settings.getProtectHighProfitRate().toDouble())
+            settings.getProtectHighProfitEnabled(), settings.getProtectHighProfitRate().toDouble()).filter {
+            FareBadgeGeometry.proves(it, geometry, window.bounds.height())
+        }
         if (rejected.isEmpty()) return false
 
         // Advance the shared post-gesture ledger only with fresh current identities;
         // partial evidence never establishes absence without a contiguous proof.
         val keys = verified.mapNotNull { regionKey(FareDismissEvidence.identity(it)) }.toSet()
-        val rows = verified.mapNotNull { ride -> regionKey(FareDismissEvidence.identity(ride))
-            ?.let { OfferDismissProgress.Row(it, ride.screenRowY!!) } }
-        if (keys.size != verified.size || rows.size != verified.size) return false
         val complete = verified.size == positioned.size && positioned.all(::isGestureReady)
+        val progressRows = if (complete) verified else FareDismissEvidence.completePrefix(verified)
+        val rows = progressRows.mapNotNull { ride -> regionKey(FareDismissEvidence.identity(ride))
+            ?.let { OfferDismissProgress.Row(it, ride.screenRowY!!) } }
+        if (keys.size != verified.size || rows.size != progressRows.size) return false
+        // Later independently verified cards may be candidates, but a gap can
+        // never stand in for a contiguous ledger observation.
         offerDismissProgress.observe(window, rows, observedAt, observedEpoch, completeList = complete,
             absenceProofComplete = complete)
         val candidate = rejected.firstOrNull(::canAttemptDismiss) ?: return false
@@ -390,6 +403,7 @@ class UberAccessibilityService : AccessibilityService() {
         recentVisualPositions = false
         val attempted = performSwipeHideItem(index, automatic = true, directFreshFare = true)
         if (attempted || !captureCycle.isCurrent(capture.token)) {
+            directFareCycle.requireProjection()
             sendFarePruneProjection(capture.token.generation, observedAt, rejected)
             timing(capture, "direct_fare_action", observedAt, rejected.size)
             return true
@@ -515,7 +529,7 @@ class UberAccessibilityService : AccessibilityService() {
         positioned: List<InDriverRide>, observedAt: Long, observedEpoch: Long): Boolean {
         val settings = com.uberanalyzer.settings.SettingsManager(this)
         val window = capture.window ?: return false
-        if (!settings.getAutoHideEnabled() || !canPublishProvisional(settings) ||
+        if (!directFareCycle.mayAttemptDirect() || !settings.getAutoHideEnabled() || !canPublishProvisional(settings) ||
             pendingSelection != null || gesturePending || capture.viewportEpoch != observedEpoch ||
             observedEpoch != dismissViewportEpoch || selectionInvalidatedAt > observedAt ||
             findRideWindow(inDriveOnly = true) != window) return false
@@ -549,6 +563,7 @@ class UberAccessibilityService : AccessibilityService() {
         val index = candidate?.screenListIndex
         val attempted = index != null && performSwipeHideItem(index, automatic = true)
         if (attempted || !captureCycle.isCurrent(capture.token)) {
+            directFareCycle.requireProjection()
             // The fast action path skips publishScan. Prune only proven rejected identities
             // from the old visual projection now; a partial read never replaces that list.
             sendFarePruneProjection(capture.token.generation, observedAt, rejected)
@@ -645,8 +660,9 @@ class UberAccessibilityService : AccessibilityService() {
         scanStartedAt = observedAt
         lastCommittedGeneration = capture.token.generation
         val started = android.os.SystemClock.elapsedRealtime()
-        processInDriverRides(rides, isOcrSource, capturedWindow = capture.window?.bounds,
+        val projected = processInDriverRides(rides, isOcrSource, capturedWindow = capture.window?.bounds,
             confirmedEmpty = confirmedEmpty, captureWindowIdentity = capture.window, captureViewportEpoch = observedEpoch)
+        directFareCycle.onProjection(actionable && (projected || confirmedEmpty))
         timing(capture, "commit", started, rides.size)
         if (!actionable) {
             val expiresIn = (observedAt + 5000L - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L)
