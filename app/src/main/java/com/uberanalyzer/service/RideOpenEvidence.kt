@@ -32,7 +32,7 @@ internal object RideOpenEvidence {
     fun listContext(lines: List<RideCardLayout.Line>, rides: List<InDriverRide>): Boolean {
         val firstPriceTop = rides.mapNotNull { it.screenPriceTop }.minOrNull() ?: return false
         val labels = lines.map { it to RideSelection.normalize(it.text) }
-        if (labels.any { (_, label) -> detailLabels.any { label == it || label.startsWith("$it ") } }) return false
+        if (labels.any { (_, label) -> detailLabels.any { " $label ".contains(" $it ") } }) return false
         if (labels.any { (line, label) ->
                 listHeaders.any { header ->
                     label == header || (label.startsWith("$header ") && label.substringAfter("$header ").all(Char::isDigit))

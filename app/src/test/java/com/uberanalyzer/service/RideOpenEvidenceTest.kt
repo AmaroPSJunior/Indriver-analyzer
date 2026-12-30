@@ -64,6 +64,8 @@ class RideOpenEvidenceTest {
         assertTrue(RideOpenEvidence.listContext(emptyList(), listOf(target, row(1))))
         assertFalse(RideOpenEvidence.listContext(listOf(details), listOf(target)))
         assertFalse(RideOpenEvidence.listContext(listOf(header, proposal), listOf(target,row(1))))
+        assertFalse(RideOpenEvidence.listContext(listOf(header.copy(text="Minhas corridas Detalhes da corrida")), listOf(target,row(1))))
+        assertFalse(RideOpenEvidence.listContext(listOf(header, proposal.copy(text="Valor confirmar oferta")), listOf(target,row(1))))
         assertFalse(RideOpenEvidence.listContext(emptyList(), listOf(target, row(1).copy(dropoffAddress=""))))
     }
 
