@@ -5,10 +5,12 @@ const service=read('service/UberAccessibilityService.kt'), main=read('MainActivi
 const request=service.slice(service.indexOf('fun requestOpenRide('),service.indexOf('private fun tryOpenRequestedRide('));
 assert.doesNotMatch(request,/if \(destroyed \|\| gesturePending\)/);
 assert.match(request,/pendingSelection = request[\s\S]*?if \(!gesturePending\) requestImmediateInDriverScan\(\)/);
-assert.match(request,/!gesturePending && findRegionWindow\(\) == null/);
+assert.doesNotMatch(request,/findRegionWindow\(/);
+assert.match(request,/analyzerPane\(\)/);
 const open=service.slice(service.indexOf('private fun tryOpenRequestedRide('),service.indexOf('private val autoHideMonitor'));
 assert.match(open,/RideOpenEvidence\.fresh\(request.requestedAt, observedAt, selectionInvalidatedAt,[\s\S]*?regionScreenRevision\)/);
-assert.match(open,/findRegionWindow\(\) == window/);
+assert.match(open,/findSelectionWindow\(\) == window/);
+assert.match(open,/RideOpenEvidence\.tapOutsideAnalyzer\(tap, pane\)/);
 assert.match(open,/RideOpenEvidence\.plan\(request.identity, rides,/);
 assert.match(open,/RideOpenEvidence\.listContext\(geometry, rides\)/);
 assert.match(open,/RideBorderOverlay\.ownsNonTouchableWindow\(above\)/);
@@ -22,6 +24,8 @@ assert.match(service,/pendingSelection != null && lines.toSet\(\) == readPositio
 assert.match(parser,/selectionPriceLabelVerified = priceLine\?\.let \{ directFareLabel\(it.text\)\?\.price == price \}/);
 const bridge=main.slice(main.indexOf('fun openRide(payload:'),main.indexOf('fun hideTopTrip()'));
 assert.match(bridge,/webView.url != MAP_PAGE_URL/);
+assert.match(bridge,/::currentSelectionPane/);
+assert.match(main,/!isInMultiWindowMode \|\| isInPictureInPictureMode/);
 assert.match(bridge,/matches.size != 1 \|\| !com.uberanalyzer.service.RideOpenEvidence.validIdentity/);
 const select=main.slice(main.indexOf('function selectOriginalRide('),main.indexOf('var pickupArrow'));
 assert.match(select,/generation !== mapGeneration \|\| r.regionUnverified \|\| pickingDirectionPin \|\| regionEditing/);

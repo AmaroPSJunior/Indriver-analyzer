@@ -97,11 +97,14 @@ class UberAccessibilityService : AccessibilityService() {
     private data class SelectionRequest(
         val identity: RideSelection.Identity,
         val requestedAt: Long,
+        val analyzerPane: () -> RideOpenEvidence.Window?,
+        val initialPane: RideOpenEvidence.Window,
         val result: (String) -> Unit
     )
     @Volatile private var pendingSelection: SelectionRequest? = null
 
-    fun requestOpenRide(pickup: String, dropoff: String, price: Double, result: (String) -> Unit) {
+    internal fun requestOpenRide(pickup: String, dropoff: String, price: Double,
+        analyzerPane: () -> RideOpenEvidence.Window?, result: (String) -> Unit) {
         if (destroyed) {
             result("Serviço de acessibilidade indisponível.")
             return
@@ -111,16 +114,23 @@ class UberAccessibilityService : AccessibilityService() {
             result("Não foi possível identificar esta corrida. Atualize o mapa.")
             return
         }
-        if (!gesturePending && findRegionWindow() == null) {
+        val pane = analyzerPane()
+        if (pane == null) {
+            Log.d("AnalyzerSelection", "request_rejected reason=analyzer_not_in_visible_split")
             result("Mantenha a lista do inDrive visível em tela dividida para selecionar a corrida.")
             return
         }
-        val request = SelectionRequest(identity, android.os.SystemClock.elapsedRealtime(), result)
+        val request = SelectionRequest(identity, android.os.SystemClock.elapsedRealtime(), analyzerPane, pane, result)
+        // Do not reject a real split-screen due to a transient accessibility window
+        // snapshot at click time. Require fresh unique original window before touch.
+        if (!gesturePending && findSelectionWindow(request, diagnose = true) == null)
+            Log.d("AnalyzerSelection", "request_waiting reason=original_window_not_yet_proven")
         pendingSelection = request
         // A manual selection wins over automatic gestures. If one is already
         // in flight, its completion schedules the fresh read; never reuse its row.
         scanHandler.postDelayed({
             if (pendingSelection === request) {
+                findSelectionWindow(request, diagnose = true)
                 pendingSelection = null
                 result("Não foi possível identificar uma única corrida na lista atual. Atualize o mapa e tente novamente.")
             }
@@ -132,10 +142,11 @@ class UberAccessibilityService : AccessibilityService() {
         lines: List<MlKitScreenOcrEngine.OcrLine>, observedAt: Long, observedEpoch: Long, observedRevision: Long): Boolean {
         val request = pendingSelection ?: return false
         val bounds = window?.bounds ?: return false
+        val pane = request.initialPane
         fun current(): Boolean = !destroyed && !gesturePending && pendingSelection === request &&
             RideOpenEvidence.fresh(request.requestedAt, observedAt, selectionInvalidatedAt,
                 android.os.SystemClock.elapsedRealtime(), observedEpoch, dismissViewportEpoch,
-                observedRevision, regionScreenRevision) && findRegionWindow() == window
+                observedRevision, regionScreenRevision) && findSelectionWindow() == window
         if (!current()) return false
         val geometry = lines.mapNotNull { line -> line.boundingBox?.let { box ->
             com.uberanalyzer.parser.RideCardLayout.Line(line.text, box.left, box.top, box.right, box.bottom)
@@ -143,6 +154,10 @@ class UberAccessibilityService : AccessibilityService() {
         if (!RideOpenEvidence.listContext(geometry, rides)) return false
         val tap = RideOpenEvidence.plan(request.identity, rides,
             RideOpenEvidence.Window(bounds.left, bounds.top, bounds.right, bounds.bottom)) ?: return false
+        if (!RideOpenEvidence.tapOutsideAnalyzer(tap, pane)) {
+            Log.d("AnalyzerSelection", "tap_rejected reason=analyzer_pane")
+            return false
+        }
         val gesture = runCatching {
             val path = android.graphics.Path().apply { moveTo(tap.x, tap.y) }
             android.accessibilityservice.GestureDescription.Builder()
@@ -285,7 +300,7 @@ class UberAccessibilityService : AccessibilityService() {
             commitScan(capture, emptyList(), isOcrSource = false, confirmedEmpty = false)
             return
         }
-        if (pendingSelection != null && target != null && findRegionWindow() == target) {
+        if (pendingSelection != null && target != null && findSelectionWindow() == target) {
             val observedAt = android.os.SystemClock.elapsedRealtime()
             val observedEpoch = dismissViewportEpoch
             val observedRevision = regionScreenRevision
@@ -787,6 +802,48 @@ class UberAccessibilityService : AccessibilityService() {
             }
         } catch (_: Exception) { null }
     }
+
+    /** Manual selection does not depend on Analyzer accessibility root visibility
+     * or strictly disjoint window decor bounds. The Activity supplies its current
+     * pane. Original app package, window ID, geometry and unobstructed point
+     * are still independently proven before a gesture. */
+    private fun findSelectionWindow(request: SelectionRequest? = pendingSelection,
+        diagnose: Boolean = false): RegionWindow? = runCatching {
+        val active = request ?: return null
+        val pane = active.analyzerPane()
+        if (pane == null || pane != active.initialPane) {
+            if (diagnose) Log.d("AnalyzerSelection", "window_rejected reason=analyzer_pane_changed")
+            return null
+        }
+        val visible = windows.orEmpty()
+        var missingRoots = 0
+        var ownRoots = 0
+        val originals = visible.mapNotNull { window ->
+            if (window.type != android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION) return@mapNotNull null
+            val root = window.root
+            if (root == null) { missingRoots++; return@mapNotNull null }
+            try {
+                val name = root.packageName?.toString() ?: return@mapNotNull null
+                if (name == packageName) ownRoots++
+                if (!isExactInDrivePackage(name)) return@mapNotNull null
+                val bounds = Rect().also(window::getBoundsInScreen)
+                RegionWindow(window.id, name, bounds).takeUnless { bounds.isEmpty }
+            } finally { root.recycle() }
+        }
+        val selected = RideOpenEvidence.selectPane(pane, originals.map {
+            RideOpenEvidence.Pane(it.id, RideOpenEvidence.Window(it.bounds.left, it.bounds.top,
+                it.bounds.right, it.bounds.bottom))
+        })
+        if (diagnose) Log.d("AnalyzerSelection",
+            "windows=${visible.size} missingAppRoots=$missingRoots analyzerRoots=$ownRoots originalCandidates=${originals.size} " +
+                "analyzerBounds=$pane originalBounds=${originals.map { it.bounds }} reason=" + when {
+                    originals.isEmpty() -> "no_exact_original_root"
+                    originals.size != 1 -> "ambiguous_original_windows"
+                    selected == null -> "invalid_split_geometry"
+                    else -> "accepted"
+                })
+        originals.singleOrNull { it.id == selected?.id }
+    }.getOrNull()
 
     /** Require both application panes and one exact inDrive window ID, not just its bounds. */
     private fun findRegionWindow(): RegionWindow? = runCatching {

@@ -406,6 +406,19 @@ class MainActivity : ThemedActivity() {
         if (hasFocus && startupSplitPending) scheduleStartupSplit()
     }
 
+    /** Native Activity geometry, not JS bounds or a second accessibility root.
+     * Re-read before dispatch; an activity leaving split-screen invalidates selection. */
+    private fun currentSelectionPane(): com.uberanalyzer.service.RideOpenEvidence.Window? {
+        if (isDestroyed || isFinishing || !isInMultiWindowMode || isInPictureInPictureMode) return null
+        val decor = window.decorView
+        if (!decor.isAttachedToWindow || !decor.isShown || decor.windowVisibility != android.view.View.VISIBLE ||
+            decor.width <= 0 || decor.height <= 0) return null
+        val location = IntArray(2)
+        decor.getLocationOnScreen(location)
+        return com.uberanalyzer.service.RideOpenEvidence.Window(location[0], location[1],
+            location[0] + decor.width, location[1] + decor.height)
+    }
+
     private fun getInDriveLaunchIntent(): Intent? {
         return listOf(
             "sinet.startup.inDriver",
@@ -852,7 +865,7 @@ class MainActivity : ThemedActivity() {
                         if (service == null) {
                             android.widget.Toast.makeText(this@MainActivity, "Ative a acessibilidade para selecionar a corrida.", android.widget.Toast.LENGTH_LONG).show()
                         } else {
-                            service.requestOpenRide(pickup, dropoff, price) { message ->
+                            service.requestOpenRide(pickup, dropoff, price, this@MainActivity::currentSelectionPane) { message ->
                                 android.widget.Toast.makeText(applicationContext, message, android.widget.Toast.LENGTH_LONG).show()
                             }
                         }

@@ -10,6 +10,26 @@ import kotlin.math.abs
 internal object RideOpenEvidence {
     data class Window(val left: Int, val top: Int, val right: Int, val bottom: Int)
     data class Tap(val x: Float, val y: Float)
+    data class Pane(val id: Int, val bounds: Window)
+
+    /** The Activity proves that it is in split-screen, independently of whether
+     * Samsung exposes its accessibility root. Permit narrow decor/divider overlap;
+     * never select a full-screen/mostly overlapping window or an ambiguous target. */
+    fun selectPane(analyzer: Window, candidates: List<Pane>): Pane? {
+        val target = candidates.singleOrNull() ?: return null
+        val b = target.bounds
+        fun valid(w: Window) = w.left < w.right && w.top < w.bottom
+        if (!valid(analyzer) || !valid(b)) return null
+        val xOverlap = (minOf(analyzer.right, b.right) - maxOf(analyzer.left, b.left)).coerceAtLeast(0)
+        val yOverlap = (minOf(analyzer.bottom, b.bottom) - maxOf(analyzer.top, b.top)).coerceAtLeast(0)
+        val width = minOf(analyzer.right-analyzer.left, b.right-b.left)
+        val height = minOf(analyzer.bottom-analyzer.top, b.bottom-b.top)
+        return target.takeIf { (xOverlap <= width/8 && yOverlap >= height/2) ||
+            (yOverlap <= height/8 && xOverlap >= width/2) }
+    }
+
+    fun tapOutsideAnalyzer(tap: Tap, analyzer: Window): Boolean =
+        tap.x < analyzer.left || tap.x >= analyzer.right || tap.y < analyzer.top || tap.y >= analyzer.bottom
 
     private fun validLabel(value: String): Boolean =
         (RideAddressParser.isAddress(value) || RideAddressParser.isArea(value)) &&

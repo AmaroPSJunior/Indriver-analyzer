@@ -15,6 +15,40 @@ class RideOpenEvidenceTest {
     )
     private fun identity(ride: InDriverRide) = RideSelection.Identity(ride.pickupAddress, ride.dropoffAddress, ride.price)
 
+    @Test fun samsungOriginalListDoesNotRequireAnalyzerAccessibilityRootOrExactDecorBoundary() {
+        // Native Analyzer pane is usable even when Samsung's accessibility root is absent.
+        // A small divider/decor overlap is not evidence of a blocking window.
+        val analyzer = RideOpenEvidence.Window(495,0,1000,1000)
+        val original = RideOpenEvidence.Pane(12, window)
+        assertEquals(original, RideOpenEvidence.selectPane(analyzer,listOf(original)))
+        val rows = listOf(row(0),row(1),row(2),row(3).copy(dropoffAddress="",screenRowY=null))
+        val labels = listOf(
+            com.uberanalyzer.parser.RideCardLayout.Line("Online",40,4,100,28),
+            com.uberanalyzer.parser.RideCardLayout.Line("Pedidos de viagem",20,920,165,945),
+            com.uberanalyzer.parser.RideCardLayout.Line("Demanda",180,920,260,945),
+            com.uberanalyzer.parser.RideCardLayout.Line("Desempenho",275,920,360,945)
+        )
+        assertTrue(RideOpenEvidence.listContext(labels,rows))
+        val tap = RideOpenEvidence.plan(identity(rows[2]),rows,window)!!
+        assertEquals(RideOpenEvidence.Tap(70f,350f),tap)
+        assertTrue(RideOpenEvidence.tapOutsideAnalyzer(tap,analyzer))
+        assertFalse(RideOpenEvidence.tapOutsideAnalyzer(RideOpenEvidence.Tap(497f,350f),analyzer))
+        assertFalse(RideOpenEvidence.listContext(labels+labels[0].copy(text="Detalhes da corrida"),rows))
+    }
+
+    @Test fun paneMustBeUniqueAndSeparateEvenWhenBoundsOverlapSlightly() {
+        val a = RideOpenEvidence.Window(500,0,1000,1000)
+        val original = RideOpenEvidence.Pane(12,window)
+        assertNull(RideOpenEvidence.selectPane(a,emptyList()))
+        assertNull(RideOpenEvidence.selectPane(a,listOf(original,original.copy(id=13))))
+        assertNull(RideOpenEvidence.selectPane(a,listOf(original.copy(bounds=RideOpenEvidence.Window(0,0,1000,1000)))))
+        assertNull(RideOpenEvidence.selectPane(a,listOf(original.copy(bounds=RideOpenEvidence.Window(700,0,1000,1000)))))
+        val reversed = RideOpenEvidence.Pane(13,a)
+        assertEquals(reversed,RideOpenEvidence.selectPane(window,listOf(reversed)))
+        val below = RideOpenEvidence.Pane(14,RideOpenEvidence.Window(0,495,1000,1000))
+        assertEquals(below,RideOpenEvidence.selectPane(RideOpenEvidence.Window(0,0,1000,500),listOf(below)))
+    }
+
     @Test fun selectedOfferIsIndependentOfAnUnrelatedClippedFourthCard() {
         val target = row(2)
         val rows = listOf(row(0),row(1),target,row(3).copy(dropoffAddress="",screenRowY=null))
