@@ -129,7 +129,7 @@ class UberAccessibilityService : AccessibilityService() {
     }
 
     private fun tryOpenRequestedRide(rides: List<InDriverRide>, window: RegionWindow?,
-        observedAt: Long, observedEpoch: Long, observedRevision: Long): Boolean {
+        lines: List<MlKitScreenOcrEngine.OcrLine>, observedAt: Long, observedEpoch: Long, observedRevision: Long): Boolean {
         val request = pendingSelection ?: return false
         val bounds = window?.bounds ?: return false
         fun current(): Boolean = !destroyed && !gesturePending && pendingSelection === request &&
@@ -137,6 +137,10 @@ class UberAccessibilityService : AccessibilityService() {
                 android.os.SystemClock.elapsedRealtime(), observedEpoch, dismissViewportEpoch,
                 observedRevision, regionScreenRevision) && findRegionWindow() == window
         if (!current()) return false
+        val geometry = lines.mapNotNull { line -> line.boundingBox?.let { box ->
+            com.uberanalyzer.parser.RideCardLayout.Line(line.text, box.left, box.top, box.right, box.bottom)
+        } }
+        if (!RideOpenEvidence.listContext(geometry, rides)) return false
         val tap = RideOpenEvidence.plan(request.identity, rides,
             RideOpenEvidence.Window(bounds.left, bounds.top, bounds.right, bounds.bottom)) ?: return false
         val gesture = runCatching {
@@ -144,7 +148,12 @@ class UberAccessibilityService : AccessibilityService() {
             android.accessibilityservice.GestureDescription.Builder()
                 .addStroke(android.accessibilityservice.GestureDescription.StrokeDescription(path, 0, 65)).build()
         }.getOrNull() ?: return false
-        if (!current() || !originalTapWindowClear(window, tap)) return false
+        if (!current()) return false
+        if (!originalTapWindowClear(window, tap)) {
+            com.uberanalyzer.overlay.RideBorderOverlay.clearForManualTap()
+            if (!current() || !originalTapWindowClear(window, tap)) return false
+        }
+        if (!current()) return false
 
         pendingSelection = null
         invalidateCaptureForGesture()
@@ -180,11 +189,12 @@ class UberAccessibilityService : AccessibilityService() {
     private fun originalTapWindowClear(window: RegionWindow, tap: RideOpenEvidence.Tap): Boolean = runCatching {
         val visible = windows.orEmpty()
         val target = visible.singleOrNull { it.id == window.id } ?: return false
-        visible.none { above ->
-            above.id != target.id && above.layer > target.layer &&
-                above.type != android.view.accessibility.AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY &&
-                Rect().also(above::getBoundsInScreen).contains(tap.x.toInt(), tap.y.toInt())
-        }
+        RideOpenEvidence.clearWindow(visible.map { above ->
+            val isAbove = above.id != target.id && above.layer > target.layer
+            val contains = Rect().also(above::getBoundsInScreen).contains(tap.x.toInt(), tap.y.toInt())
+            RideOpenEvidence.Obstruction(isAbove, contains, isAbove && contains &&
+                com.uberanalyzer.overlay.RideBorderOverlay.ownsNonTouchableWindow(above))
+        })
     }.getOrDefault(false)
 
     private val autoHideMonitor = object : Runnable {
@@ -289,7 +299,7 @@ class UberAccessibilityService : AccessibilityService() {
                         if (!validateScanWindow(capture)) return@post
                         try {
                             if (pendingSelection != null && lines.toSet() == readPositionedAccessibilityLines(target).toSet() &&
-                                tryOpenRequestedRide(positioned, target, observedAt, observedEpoch, observedRevision)) return@post
+                                tryOpenRequestedRide(positioned, target, lines, observedAt, observedEpoch, observedRevision)) return@post
                             performOcrScan(capture, targetBounds)
                         } catch (_: Exception) {
                             if (captureCycle.isCurrent(capture.token)) finishScan(capture)
@@ -373,6 +383,10 @@ class UberAccessibilityService : AccessibilityService() {
                             val needsRecovery = spatial.isEmpty() || spatial.any { !RideCaptureRecovery.hasBothAddresses(it) }
                             scanHandler.post {
                                 if (!validateScanWindow(capture)) return@post
+                                // Prove the list context from current OCR, before recovering
+                                // unrelated rows. The manual request takes priority.
+                                if (tryOpenRequestedRide(spatial, capture.window, rideLines, capture.token.startedAt,
+                                        capture.viewportEpoch, capture.screenRevision)) return@post
                                 // A complete original offer can be rejected even if another
                                 // card needs address recovery, map enrichment or another filter.
                                 if (tryImmediateFareOnly(capture, spatial, rideLines, capture.token.startedAt,
@@ -473,6 +487,8 @@ class UberAccessibilityService : AccessibilityService() {
     private fun recoverScan(capture: CaptureOptions, spatial: List<InDriverRide>, ocrText: String) {
         check(android.os.Looper.myLooper() == scanHandler.looper)
         val started = android.os.SystemClock.elapsedRealtime()
+        val observedEpoch = dismissViewportEpoch
+        val observedRevision = regionScreenRevision
         val lines = capture.window?.let(::readPositionedAccessibilityLines).orEmpty()
         timing(capture, "read_nodes", started, lines.size)
         executor.execute {
@@ -489,6 +505,11 @@ class UberAccessibilityService : AccessibilityService() {
                     lines.joinToString("\n") { it.text } + "\n" + ocrText, rides.size)
                 timing(capture, "recovery_parse", parsing, rides.size)
                 scanHandler.post {
+                    if (!validateScanWindow(capture)) return@post
+                    val window = capture.window
+                    if (pendingSelection != null && window != null &&
+                        lines.toSet() == readPositionedAccessibilityLines(window).toSet() &&
+                        tryOpenRequestedRide(fallback, window, lines, started, observedEpoch, observedRevision)) return@post
                     commitScan(capture, rides, isOcrSource = spatial.isNotEmpty(),
                         confirmedEmpty = confirmedEmpty)
                 }
@@ -538,7 +559,7 @@ class UberAccessibilityService : AccessibilityService() {
                     val window = capture.window
                     if (pendingSelection != null && window != null &&
                         lines.toSet() == readPositionedAccessibilityLines(window).toSet() &&
-                        tryOpenRequestedRide(positioned, window, observedAt, observedEpoch, observedRevision)) return@post
+                        tryOpenRequestedRide(positioned, window, lines, observedAt, observedEpoch, observedRevision)) return@post
                     val complete = positioned.isNotEmpty() && positioned.size >= staleRides.size &&
                         positioned.all { isGestureReady(it) } &&
                         positioned.map { it.screenListIndex } == positioned.indices.toList() &&
@@ -694,10 +715,6 @@ class UberAccessibilityService : AccessibilityService() {
 
     private fun publishScan(capture: CaptureOptions, rides: List<InDriverRide>, isOcrSource: Boolean,
         confirmedEmpty: Boolean, observedAt: Long, observedEpoch: Long, actionable: Boolean, positions: Boolean) {
-        // Fresh OCR can verify a tap even if the accessibility tree omits text.
-        // Node-only evidence uses the independently re-read paths above.
-        if (actionable && isOcrSource && tryOpenRequestedRide(rides, capture.window,
-                observedAt, observedEpoch, capture.screenRevision)) return
         if (actionable) {
             consecutiveStaleCaptures = CaptureCadence.afterCommit(consecutiveStaleCaptures, rides.isNotEmpty(), confirmedEmpty)
             visualAdmission.clear()

@@ -10,8 +10,11 @@ const open=service.slice(service.indexOf('private fun tryOpenRequestedRide('),se
 assert.match(open,/RideOpenEvidence\.fresh\(request.requestedAt, observedAt, selectionInvalidatedAt,[\s\S]*?regionScreenRevision\)/);
 assert.match(open,/findRegionWindow\(\) == window/);
 assert.match(open,/RideOpenEvidence\.plan\(request.identity, rides,/);
+assert.match(open,/RideOpenEvidence\.listContext\(geometry, rides\)/);
+assert.match(open,/RideBorderOverlay\.ownsNonTouchableWindow\(above\)/);
 assert.doesNotMatch(open,/rides\.any|exactCenterX|lineTo|ACTION_CLICK/);
-assert.match(open,/if \(!current\(\) \|\| !originalTapWindowClear\(window, tap\)\) return false\s+pendingSelection = null\s+invalidateCaptureForGesture\(\)/);
+assert.match(open,/if \(!current\(\) \|\| !originalTapWindowClear\(window, tap\)\) return false/);
+assert.match(open,/if \(!current\(\)\) return false\s+pendingSelection = null\s+invalidateCaptureForGesture\(\)/);
 assert.match(open,/moveTo\(tap.x, tap.y\)/);
 assert.match(open,/StrokeDescription\(path, 0, 65\)/);
 assert.match(service,/pending != null \|\| pendingSelection != null\)\)\s+queueLatestRead/);

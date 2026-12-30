@@ -19,8 +19,8 @@ check('every physical gesture invalidates in-flight captures before dispatch',()
   assert.match(service,/fun invalidateCaptureForGesture[\s\S]*?captureCycle\.invalidate\(\)[\s\S]*?recentRides = emptyList\(\)[\s\S]*?recentWindow = null/);
   assert.match(service,/if \(gesturePending \|\| !RegionDismissSession.needsVisualScan/);
   assert.match(service,/destroyed \|\| gesturePending \|\| !captureCycle\.isCurrent\(capture.token\)/);
-  const publish=service.slice(service.indexOf('private fun publishScan('),service.indexOf('private fun finishScan('));
-  assert.match(publish,/tryOpenRequestedRide\(rides, capture.window,[\s\S]*?capture.screenRevision\)\) return[\s\S]*?processInDriverRides\(/);
+  const scan=service.slice(service.indexOf('private fun performOcrScan('),service.indexOf('private fun tryImmediateFareOnly('));
+  assert.match(scan,/tryOpenRequestedRide\(spatial, capture.window, rideLines,[\s\S]*?capture.screenRevision\)\) return@post[\s\S]*?tryImmediateFareOnly\(/);
 });
 check('photo saturation retries bounded with live binding',()=>{assert.match(main,/PhotoRetryPolicy.nextDelay/); assert.match(main,/fun stillBound\(\)[\s\S]*?view.tag === binding/);});
 assert.equal(failures.length,0,failures.join(', '));

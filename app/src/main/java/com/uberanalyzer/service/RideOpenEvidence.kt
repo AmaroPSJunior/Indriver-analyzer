@@ -2,6 +2,7 @@ package com.uberanalyzer.service
 
 import com.uberanalyzer.model.InDriverRide
 import com.uberanalyzer.parser.RideAddressParser
+import com.uberanalyzer.parser.RideCardLayout
 import kotlin.math.abs
 
 /** Manual map selection uses original address text and the current price label,
@@ -17,6 +18,37 @@ internal object RideOpenEvidence {
     fun validIdentity(identity: RideSelection.Identity): Boolean =
         validLabel(identity.pickup) && validLabel(identity.dropoff) &&
             identity.price.isFinite() && identity.price > 0.0
+
+    private val listHeaders = setOf("minhas corridas", "corridas disponiveis", "corridas", "solicitacoes",
+        "solicitacoes de viagem", "solicitacoes de corrida", "solicitacoes de corridas",
+        "pedidos de viagem", "pedidos de corrida", "lista de espera")
+    private val detailLabels = setOf("detalhes da corrida", "detalhes da viagem", "detalhes da solicitacao",
+        "confirmar oferta", "enviar oferta", "faca sua oferta", "digite sua oferta",
+        "proposta enviada", "aguardando resposta do passageiro", "corrida em andamento", "cancelar corrida")
+
+    /** A price on a detail/proposal screen is not a list-card gesture target.
+     * Require a recognized list header before the first fare, or two separate
+     * complete textual offers in a consistent list layout. */
+    fun listContext(lines: List<RideCardLayout.Line>, rides: List<InDriverRide>): Boolean {
+        val firstPriceTop = rides.mapNotNull { it.screenPriceTop }.minOrNull() ?: return false
+        val labels = lines.map { it to RideSelection.normalize(it.text) }
+        if (labels.any { (_, label) -> detailLabels.any { label == it || label.startsWith("$it ") } }) return false
+        if (labels.any { (line, label) ->
+                listHeaders.any { header ->
+                    label == header || (label.startsWith("$header ") && label.substringAfter("$header ").all(Char::isDigit))
+                } && line.bottom <= firstPriceTop
+            }) return true
+        val rows = rides.filter { row -> row.regionIdentityUnique && row.farePositionVerified &&
+            row.selectionPriceLabelVerified && row.screenPriceTop != null && row.screenPriceBottom != null &&
+            row.screenRowY != null && validIdentity(RideSelection.Identity(row.pickupAddress, row.dropoffAddress, row.price))
+        }
+        return rows.size >= 2 && rows.zipWithNext().all { (a, b) -> a.screenPriceBottom!! < b.screenPriceTop!! } &&
+            rows.map { Triple(RideSelection.normalize(it.pickupAddress), RideSelection.normalize(it.dropoffAddress), it.price) }.distinct().size == rows.size
+    }
+
+    data class Obstruction(val aboveTarget: Boolean, val containsTap: Boolean, val ownNonTouchableBorder: Boolean)
+    fun clearWindow(obstructions: List<Obstruction>): Boolean =
+        obstructions.none { it.aboveTarget && it.containsTap && !it.ownNonTouchableBorder }
 
     private fun sameFare(price: Double, target: Double): Boolean =
         price.isFinite() && price > 0.0 && abs(price - target) < 0.005

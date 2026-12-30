@@ -53,4 +53,25 @@ class RideOpenEvidenceTest {
         assertFalse(RideOpenEvidence.fresh(1000,1100,1000,1200,4,5,9,9))
         assertFalse(RideOpenEvidence.fresh(1000,1100,1000,1200,4,4,9,10))
     }
+
+    @Test fun listContextNeedsHeaderOrDistinctCompleteRowsAndRejectsDetails() {
+        val target = row(0)
+        val header = com.uberanalyzer.parser.RideCardLayout.Line("Minhas corridas", 10, 5, 200, 30)
+        val details = com.uberanalyzer.parser.RideCardLayout.Line("Detalhes da corrida", 10, 5, 240, 30)
+        val proposal = com.uberanalyzer.parser.RideCardLayout.Line("Confirmar oferta", 10, 150, 210, 190)
+        assertTrue(RideOpenEvidence.listContext(listOf(header), listOf(target)))
+        assertFalse(RideOpenEvidence.listContext(emptyList(), listOf(target)))
+        assertTrue(RideOpenEvidence.listContext(emptyList(), listOf(target, row(1))))
+        assertFalse(RideOpenEvidence.listContext(listOf(details), listOf(target)))
+        assertFalse(RideOpenEvidence.listContext(listOf(header, proposal), listOf(target,row(1))))
+        assertFalse(RideOpenEvidence.listContext(emptyList(), listOf(target, row(1).copy(dropoffAddress=""))))
+    }
+
+    @Test fun onlyProvenOwnNontouchableBorderMayBeIgnoredAboveTap() {
+        fun layer(above: Boolean = true, contains: Boolean = true, own: Boolean = false) =
+            RideOpenEvidence.Obstruction(above,contains,own)
+        assertTrue(RideOpenEvidence.clearWindow(listOf(layer(own=true),layer(above=false),layer(contains=false))))
+        assertFalse(RideOpenEvidence.clearWindow(listOf(layer())))
+        assertFalse(RideOpenEvidence.clearWindow(listOf(layer(own=true),layer())))
+    }
 }
