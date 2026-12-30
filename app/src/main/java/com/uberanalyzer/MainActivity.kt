@@ -834,16 +834,20 @@ class MainActivity : ThemedActivity() {
             @android.webkit.JavascriptInterface
             fun openRide(payload: String) {
                 runOnUiThread {
-                    if (isDestroyed || isFinishing) return@runOnUiThread
+                    if (isDestroyed || isFinishing || webView.url != MAP_PAGE_URL || payload.length > 16_384) return@runOnUiThread
                     try {
                         val data = JSONObject(payload)
                         val pickup = data.getString("pickup")
                         val dropoff = data.getString("dropoff")
                         val price = data.getDouble("price")
                         val matches = currentActiveRoutes.filter { it.pickup == pickup && it.dropoff == dropoff && it.price == price }
-                        if (matches.isEmpty()) return@runOnUiThread
-                        if (regionCommitted != null &&
-                            (regionDraft != null || matches.size != 1 || matches.single() in unverifiedRegionRoutes)) return@runOnUiThread
+                        if (matches.size != 1 || !com.uberanalyzer.service.RideOpenEvidence.validIdentity(
+                                RideSelection.Identity(pickup, dropoff, price))) {
+                            android.widget.Toast.makeText(this@MainActivity, "Corrida indisponível ou ambígua. Atualize o mapa.", android.widget.Toast.LENGTH_SHORT).show()
+                            return@runOnUiThread
+                        }
+                        if (pickingDirectionPoint || regionDraft != null ||
+                            (regionCommitted != null && matches.single() in unverifiedRegionRoutes)) return@runOnUiThread
                         val service = com.uberanalyzer.service.UberAccessibilityService.instance
                         if (service == null) {
                             android.widget.Toast.makeText(this@MainActivity, "Ative a acessibilidade para selecionar a corrida.", android.widget.Toast.LENGTH_LONG).show()
@@ -1327,10 +1331,10 @@ class MainActivity : ThemedActivity() {
                                     if (event && event.originalEvent && event.originalEvent.preventDefault) {
                                         event.originalEvent.preventDefault();
                                     }
-                                    if (generation !== mapGeneration || r.regionUnverified) return;
-                                    // Send the native open request first. Focusing the map is secondary and
-                                    // must never delay opening the original inDrive ride.
-                                    if (!r.pApprox && !r.dApprox && r.pLat && r.pLng && r.dLat && r.dLng && window.AndroidBridge && AndroidBridge.openRide) {
+                                    if (generation !== mapGeneration || r.regionUnverified || pickingDirectionPin || regionEditing) return;
+                                    // Native validation uses ORIGINAL text identity and current list geometry.
+                                    // Map coordinates (including approximation or a missing endpoint) cannot identify the offer.
+                                    if (window.AndroidBridge && AndroidBridge.openRide) {
                                         AndroidBridge.openRide(JSON.stringify({pickup: r.pickup, dropoff: r.dropoff, price: r.price}));
                                     }
                                     window.focusRouteByIdx(idx);

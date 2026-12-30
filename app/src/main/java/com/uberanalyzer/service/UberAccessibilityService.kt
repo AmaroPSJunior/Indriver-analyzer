@@ -102,74 +102,90 @@ class UberAccessibilityService : AccessibilityService() {
     @Volatile private var pendingSelection: SelectionRequest? = null
 
     fun requestOpenRide(pickup: String, dropoff: String, price: Double, result: (String) -> Unit) {
-        if (destroyed || gesturePending) {
-            result("Aguarde o gesto atual e tente novamente.")
+        if (destroyed) {
+            result("Serviço de acessibilidade indisponível.")
             return
         }
-        if (findRideWindowBounds(inDriveOnly = true) == null) {
+        val identity = RideSelection.Identity(pickup, dropoff, price)
+        if (!RideOpenEvidence.validIdentity(identity)) {
+            result("Não foi possível identificar esta corrida. Atualize o mapa.")
+            return
+        }
+        if (!gesturePending && findRegionWindow() == null) {
             result("Mantenha a lista do inDrive visível em tela dividida para selecionar a corrida.")
             return
         }
-        val request = SelectionRequest(RideSelection.Identity(pickup, dropoff, price), android.os.SystemClock.elapsedRealtime(), result)
+        val request = SelectionRequest(identity, android.os.SystemClock.elapsedRealtime(), result)
         pendingSelection = request
-        // Reuse a current, uniquely matched capture before scheduling any new OCR.
-        tryOpenRequestedRide(recentRides, recentWindow)
-        if (pendingSelection !== request) return
+        // A manual selection wins over automatic gestures. If one is already
+        // in flight, its completion schedules the fresh read; never reuse its row.
         scanHandler.postDelayed({
             if (pendingSelection === request) {
                 pendingSelection = null
                 result("Não foi possível identificar uma única corrida na lista atual. Atualize o mapa e tente novamente.")
             }
         }, 8000L)
-        requestImmediateInDriverScan()
+        if (!gesturePending) requestImmediateInDriverScan()
     }
 
-    private fun tryOpenRequestedRide(rides: List<com.uberanalyzer.model.InDriverRide>, bounds: android.graphics.Rect?) {
-        val request = pendingSelection ?: return
-        val scanTime = capturedAt
-        if (bounds == null || !recentActionable || recentViewportEpoch != dismissViewportEpoch || !RideSelection.isFresh(scanTime, android.os.SystemClock.elapsedRealtime(), selectionInvalidatedAt)) return
-        val index = RideSelection.findUnique(request.identity, rides.map {
-            RideSelection.Identity(it.pickupAddress, it.dropoffAddress, it.price)
-        }) ?: return
-        if (rides.any { !isGestureReady(it) }) return
-        val y = rides[index].screenRowY ?: return
-        val open = Runnable {
-            val now = android.os.SystemClock.elapsedRealtime()
-            if (destroyed || !recentActionable || recentViewportEpoch != dismissViewportEpoch || pendingSelection !== request || gesturePending || recentRides !== rides ||
-                now - request.requestedAt >= 8000L || !RideSelection.isFresh(scanTime, now, selectionInvalidatedAt) ||
-                bounds != findRideWindowBounds(inDriveOnly = true) || findRideWindow(inDriveOnly = true) != recentPhysicalWindow || y <= bounds.top || y >= bounds.bottom) return@Runnable
-            pendingSelection = null
-            invalidateCaptureForGesture()
-            val path = android.graphics.Path().apply { moveTo(bounds.exactCenterX(), y.toFloat()) }
-            val gesture = android.accessibilityservice.GestureDescription.Builder()
-                .addStroke(android.accessibilityservice.GestureDescription.StrokeDescription(path, 0, 1)).build()
-            fun finish(message: String) {
-                nextScanAfter = android.os.SystemClock.elapsedRealtime() + 2000L
-                gesturePending = false
-                recentRides = emptyList()
-                recentWindow = null
-                recentPhysicalWindow = null
-                regionCapture = null
-                scanHandler.postDelayed({ if (!destroyed) requestImmediateInDriverScan() }, 2100L)
-                request.result(message)
-            }
-            try {
-                val sent = dispatchGesture(gesture, object : GestureResultCallback() {
-                    override fun onCompleted(gestureDescription: android.accessibilityservice.GestureDescription?) {
-                        finish("Toque enviado à corrida correspondente no inDrive.")
-                    }
-                    override fun onCancelled(gestureDescription: android.accessibilityservice.GestureDescription?) {
-                        finish("O toque foi cancelado. Tente novamente.")
-                    }
-                }, scanHandler)
-                if (!sent) finish("Não foi possível enviar o toque ao inDrive.")
-            } catch (_: Exception) {
-                finish("Não foi possível enviar o toque ao inDrive.")
-            }
+    private fun tryOpenRequestedRide(rides: List<InDriverRide>, window: RegionWindow?,
+        observedAt: Long, observedEpoch: Long, observedRevision: Long): Boolean {
+        val request = pendingSelection ?: return false
+        val bounds = window?.bounds ?: return false
+        fun current(): Boolean = !destroyed && !gesturePending && pendingSelection === request &&
+            RideOpenEvidence.fresh(request.requestedAt, observedAt, selectionInvalidatedAt,
+                android.os.SystemClock.elapsedRealtime(), observedEpoch, dismissViewportEpoch,
+                observedRevision, regionScreenRevision) && findRegionWindow() == window
+        if (!current()) return false
+        val tap = RideOpenEvidence.plan(request.identity, rides,
+            RideOpenEvidence.Window(bounds.left, bounds.top, bounds.right, bounds.bottom)) ?: return false
+        val gesture = runCatching {
+            val path = android.graphics.Path().apply { moveTo(tap.x, tap.y) }
+            android.accessibilityservice.GestureDescription.Builder()
+                .addStroke(android.accessibilityservice.GestureDescription.StrokeDescription(path, 0, 65)).build()
+        }.getOrNull() ?: return false
+        if (!current() || !originalTapWindowClear(window, tap)) return false
+
+        pendingSelection = null
+        invalidateCaptureForGesture()
+        var finished = false
+        fun finish(message: String) {
+            if (finished) return
+            finished = true
+            nextScanAfter = android.os.SystemClock.elapsedRealtime() + 2000L
+            gesturePending = false
+            recentRides = emptyList()
+            recentWindow = null
+            recentPhysicalWindow = null
+            regionCapture = null
+            scanHandler.postDelayed({ if (!destroyed) requestImmediateInDriverScan() }, 2100L)
+            request.result(message)
         }
-        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) open.run()
-        else scanHandler.post(open)
+        try {
+            val sent = dispatchGesture(gesture, object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: android.accessibilityservice.GestureDescription?) {
+                    finish("Toque enviado à corrida correspondente no inDrive.")
+                }
+                override fun onCancelled(gestureDescription: android.accessibilityservice.GestureDescription?) {
+                    finish("O toque foi cancelado. Tente novamente.")
+                }
+            }, scanHandler)
+            if (!sent) finish("Não foi possível enviar o toque ao inDrive.")
+        } catch (_: Exception) {
+            finish("Não foi possível enviar o toque ao inDrive.")
+        }
+        return true
     }
+
+    private fun originalTapWindowClear(window: RegionWindow, tap: RideOpenEvidence.Tap): Boolean = runCatching {
+        val visible = windows.orEmpty()
+        val target = visible.singleOrNull { it.id == window.id } ?: return false
+        visible.none { above ->
+            above.id != target.id && above.layer > target.layer &&
+                above.type != android.view.accessibility.AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY &&
+                Rect().also(above::getBoundsInScreen).contains(tap.x.toInt(), tap.y.toInt())
+        }
+    }.getOrDefault(false)
 
     private val autoHideMonitor = object : Runnable {
         override fun run() {
@@ -259,6 +275,31 @@ class UberAccessibilityService : AccessibilityService() {
             commitScan(capture, emptyList(), isOcrSource = false, confirmedEmpty = false)
             return
         }
+        if (pendingSelection != null && target != null && findRegionWindow() == target) {
+            val observedAt = android.os.SystemClock.elapsedRealtime()
+            val observedEpoch = dismissViewportEpoch
+            val observedRevision = regionScreenRevision
+            val lines = readPositionedAccessibilityLines(target)
+            if (lines.any { RideParser.directFareLabel(it.text)?.price != null }) {
+                executor.execute {
+                    val positioned = runCatching {
+                        RideParser.parseInDriverSpatialLines(lines, includeAddresslessCards = true, includePassengerPhotos = false)
+                    }.getOrDefault(emptyList())
+                    scanHandler.post {
+                        if (!validateScanWindow(capture)) return@post
+                        try {
+                            if (pendingSelection != null && lines.toSet() == readPositionedAccessibilityLines(target).toSet() &&
+                                tryOpenRequestedRide(positioned, target, observedAt, observedEpoch, observedRevision)) return@post
+                            performOcrScan(capture, targetBounds)
+                        } catch (_: Exception) {
+                            if (captureCycle.isCurrent(capture.token)) finishScan(capture)
+                        }
+                    }
+                }
+                return
+            }
+        }
+
         // Read the original app's visible text before starting a bitmap capture. The
         // badge is the decision; the other text is used only to prove the exact offer.
         val floor = capture.photoRateFloor
@@ -494,6 +535,10 @@ class UberAccessibilityService : AccessibilityService() {
                 if (!validateScanWindow(capture)) return@post
                 try {
                     val now = android.os.SystemClock.elapsedRealtime()
+                    val window = capture.window
+                    if (pendingSelection != null && window != null &&
+                        lines.toSet() == readPositionedAccessibilityLines(window).toSet() &&
+                        tryOpenRequestedRide(positioned, window, observedAt, observedEpoch, observedRevision)) return@post
                     val complete = positioned.isNotEmpty() && positioned.size >= staleRides.size &&
                         positioned.all { isGestureReady(it) } &&
                         positioned.map { it.screenListIndex } == positioned.indices.toList() &&
@@ -649,6 +694,10 @@ class UberAccessibilityService : AccessibilityService() {
 
     private fun publishScan(capture: CaptureOptions, rides: List<InDriverRide>, isOcrSource: Boolean,
         confirmedEmpty: Boolean, observedAt: Long, observedEpoch: Long, actionable: Boolean, positions: Boolean) {
+        // Fresh OCR can verify a tap even if the accessibility tree omits text.
+        // Node-only evidence uses the independently re-read paths above.
+        if (actionable && isOcrSource && tryOpenRequestedRide(rides, capture.window,
+                observedAt, observedEpoch, capture.screenRevision)) return
         if (actionable) {
             consecutiveStaleCaptures = CaptureCadence.afterCommit(consecutiveStaleCaptures, rides.isNotEmpty(), confirmedEmpty)
             visualAdmission.clear()
@@ -681,7 +730,8 @@ class UberAccessibilityService : AccessibilityService() {
         if (!captureCycle.isCurrent(capture.token)) return
         val pending = captureCycle.finish(capture.token)
         isTaskPending = false
-        if (!destroyed && pending != null) queueLatestRead(pending)
+        if (!destroyed && (pending != null || pendingSelection != null))
+            queueLatestRead(pending ?: android.os.SystemClock.elapsedRealtime())
     }
 
     private fun isRidePackage(pkg: String): Boolean =
@@ -789,7 +839,6 @@ class UberAccessibilityService : AccessibilityService() {
                 captureViewportEpoch == dismissViewportEpoch &&
                 RideSelection.isFresh(capturedAt, android.os.SystemClock.elapsedRealtime(), selectionInvalidatedAt))
                 observeDismissEvidence(captureWindowIdentity, rides)
-            tryOpenRequestedRide(rides, capturedWindow)
             if (gesturePending || recentRides !== rides) return false
         }
         if (rides.isEmpty()) {
@@ -1487,6 +1536,7 @@ class UberAccessibilityService : AccessibilityService() {
     }
     private val captureCadenceSettings by lazy { com.uberanalyzer.settings.SettingsManager(this) }
     private fun hasActiveExclusionFilter(): Boolean {
+        if (pendingSelection != null) return true
         return CaptureCadence.fast(
             valueEnabled = captureCadenceSettings.getAutoHideEnabled(),
             asyncProofEnabled = captureCadenceSettings.getDestinationDirectionFilterEnabled() ||
