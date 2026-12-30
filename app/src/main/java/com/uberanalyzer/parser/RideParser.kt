@@ -196,7 +196,8 @@ object RideParser {
             val passengerName = recognizedPassenger ?: "Passageiro inDrive"
 
             // ORANGE REGION: Addresses (Origem e Destino)
-            val priceBox = cluster.firstOrNull { extractRidePrices(it.text).isNotEmpty() }?.boundingBox
+            val priceLine = cluster.firstOrNull { extractRidePrices(it.text).isNotEmpty() }
+            val priceBox = priceLine?.boundingBox
             val addressLines = cluster.filter { line ->
                 val box = line.boundingBox
                 priceBox == null || box == null || box.left >= priceBox.left - priceBox.height() / 2
@@ -286,7 +287,8 @@ object RideParser {
                     explicitRatePerKm = uniqueExplicitPerKm,
                     corroboratingRatePerKm = corroboratingRate,
                     farePositionVerified = farePrices.size == 1 && priceBox != null,
-                    fareDismissRateKnown = knownFareRate != null
+                    fareDismissRateKnown = knownFareRate != null,
+                    selectionPriceLabelVerified = priceLine?.let { directFareLabel(it.text)?.price == price } == true
                 )
             )
             index++

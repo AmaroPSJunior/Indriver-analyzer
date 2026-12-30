@@ -180,14 +180,44 @@ async function selectionTests() {
     const sent = selections.length;
     estimated[0].events.click();
     estimated[1].events.click();
-    assert.equal(selections.length, sent, 'do not send a tap for an approximate ride');
+    assert.equal(selections.length, sent+2, 'approximate map geometry still sends the ORIGINAL text identity to native verification');
+    assert.deepEqual(selections.at(-1), {pickup:'Vila das Estrelas',dropoff:first.dropoff,price:first.price});
     overlays.length = 0;
     context.updateMultiRouteMap(JSON.stringify([{...first, pickup:'Rua Nuvem', pApprox:true, pScope:'rua'}]));
     const street = overlays.find(layer => layer.kind === 'marker');
     assert.match(street.tooltip, /rua.*aproximad/i);
     assert.doesNotMatch(street.tooltip, /bairro|Nuvem,? (10|50)/i);
     assert.equal(delayRoute.length, 0);
-    delayRoute = undefined;
+    // Even if geocoding failed for the other endpoint, a visible marker
+    // supplies the complete original text identity, never map coordinates.
+    overlays.length = 0;
+    context.updateMultiRouteMap(JSON.stringify([{...first,dLat:0,dLng:0}]));
+    const single = overlays.filter(l => l.kind === 'marker');
+    assert.equal(single.length,1);
+    single[0].events.click();
+    assert.deepEqual(selections.at(-1),{pickup:first.pickup,dropoff:first.dropoff,price:first.price});
+    // Different colors/positions all emit their own immutable identity.
+    delayRoute=undefined; overlays.length=0;
+    const colors = Array.from({length:5},(_,i)=>({...first,pickup:'Rua Origem '+(i+10),dropoff:'Rua Destino '+(i+20),price:40+i}));
+    context.updateMultiRouteMap(JSON.stringify(colors));
+    await flush();
+    assert.equal(overlays.length,15);
+    for (let i=0;i<colors.length;i++) {
+        const row=colors[i];
+        for (const layer of overlays.slice(i*3,i*3+3)) {
+            layer.events.click();
+            assert.deepEqual(selections.at(-1),{pickup:row.pickup,dropoff:row.dropoff,price:row.price});
+        }
+    }
+    const count=selections.length;
+    context.setDirectionPin(true,null);
+    overlays[2].events.click();
+    assert.equal(selections.length,count,'direction-pin picking never opens an original ride');
+    context.setDirectionPin(false,null);
+    const obsolete=overlays[6];
+    context.updateMultiRouteMap(JSON.stringify([colors[4],colors[0]]));
+    obsolete.events.click();
+    assert.equal(selections.length,count,'removed color cannot open a vanished ride');
     console.log('Map tests passed: readiness, providers, themes, fare labels, marker/route selection, reordered queue, stale events and offline routes.');
 }
 async function viewportTests() {

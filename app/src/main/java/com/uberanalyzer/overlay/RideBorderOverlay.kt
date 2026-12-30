@@ -21,6 +21,7 @@ import com.uberanalyzer.model.InDriverRide
  * Does not alter the inDrive UI or intercept touches.
  */
 object RideBorderOverlay {
+    private const val WINDOW_TITLE = "AnalyzerRideBorder"
     private val handler = Handler(Looper.getMainLooper())
     private var manager: WindowManager? = null
     private var view: BorderView? = null
@@ -59,7 +60,10 @@ object RideBorderOverlay {
                             WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                         PixelFormat.TRANSLUCENT
-                    ).apply { gravity = android.view.Gravity.TOP or android.view.Gravity.START })
+                    ).apply {
+                        gravity = android.view.Gravity.TOP or android.view.Gravity.START
+                        setTitle(WINDOW_TITLE)
+                    })
                     owner = service
                 }
                 view?.update(Rect(window), markers, captureGeneration, captureAt)
@@ -71,6 +75,27 @@ object RideBorderOverlay {
                 clearOnMain()
             }
         }
+    }
+
+    /** A foreign or unidentified accessibility overlay may intercept a tap.
+     * Only this active view's own window, explicitly titled and non-touchable,
+     * is eligible for the manual-selection exception. */
+    internal fun ownsNonTouchableWindow(window: android.view.accessibility.AccessibilityWindowInfo): Boolean {
+        val service = owner ?: return false
+        val title = window.title?.toString()
+        val params = view?.layoutParams as? WindowManager.LayoutParams ?: return false
+        if (window.type != android.view.accessibility.AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY ||
+            title != WINDOW_TITLE || params.title?.toString() != WINDOW_TITLE ||
+            params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE == 0) return false
+        val root = window.root ?: return false
+        return try { root.packageName?.toString() == service.packageName } finally { root.recycle() }
+    }
+
+    /** The manual tap can remove our highlight if the platform does not expose
+     * its identity. Never remove or ignore any other overlay. */
+    internal fun clearForManualTap() {
+        check(Looper.myLooper() == handler.looper)
+        clearOnMain()
     }
 
     fun clear() { handler.post { clearOnMain() } }
