@@ -16,7 +16,7 @@ assert.match(ui,/AppUpdateActivity\.open\(this@SettingsActivity\)/);
 assert.match(ui,/override fun onSaveInstanceState/);
 assert.match(ui,/pendingInputs|settingsDraft/);
 assert.match(ui,/labelFor = field\.id/);
-for (const key of ['MinKmValue','MinHourValue','HighProfitAlertKm','ProtectHighProfitEnabled','ProtectHighProfitRate','AutoHideEnabled','ConfirmHideBelowMinKm','RatingColor','CategoryColor']) assert.ok(ui.includes('settings.set'+key),key);
+for (const key of ['MinHourValue','HighProfitAlertKm','ProtectHighProfitEnabled','ProtectHighProfitRate','ConfirmHideBelowMinKm','RatingColor','CategoryColor']) assert.ok(ui.includes('settings.set'+key),key);
 assert.match(renderer,/minHeight = dp\(context, 48\)/);
 console.log('Settings hierarchy, theme pairs, controls, narrow layout and draft wiring verified');
 
@@ -29,11 +29,11 @@ assert.match(ui,/onBackPressedDispatcher\.addCallback/);
 assert.match(ui,/Layout atual:/);
 
 assert.match(ui,/SwitchCompat/);
-assert.match(ui,/Ocultar abaixo do piso[\s\S]*Pedir confirmação/);
+assert.match(ui,/Pedir confirmação/);
 
 assert.match(ui,/onMeasure\(widthMeasureSpec: Int, heightMeasureSpec: Int\)/);
 assert.match(ui,/orientation = if \(sideBySide\) HORIZONTAL else VERTICAL/);
-assert.match(ui,/automationCard\(autoHideCheck/);
+assert.doesNotMatch(ui,/automationCard\(autoHideCheck/);
 assert.match(ui,/automationCard\(confirmHideCheck/);
 assert.match(ui,/automationCard\(protectHighProfitCheck/);
 assert.match(ui,/preferências pendentes também serão salvas/);

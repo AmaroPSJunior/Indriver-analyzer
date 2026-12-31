@@ -8,7 +8,7 @@ assert.doesNotMatch(region, /\b(?:stationaryRegionFix|hasSpeed|speedAccuracyMete
 assert.doesNotMatch(source, /\bregionMotionGuard\b/);
 const activation = region.slice(region.indexOf('    private fun showRegionRadiusDialog('), region.indexOf('    private fun startRegionMapEdit('));
 assert.equal((activation.match(/regionCenterForActivation\(keepCenter\)/g) || []).length, 2);
-assert.ok(activation.lastIndexOf('regionCenterForActivation(keepCenter)') > activation.indexOf('BUTTON_POSITIVE'));
+assert.ok(activation.lastIndexOf('regionCenterForActivation(keepCenter)') > activation.indexOf('{ radius, picker ->'));
 assert.match(activation, /commitRegion\(RegionSelection\(center.point, radius\)\)/);
 assert.match(region, /RegionUiSafety.pickRegionCenter\(keepCenter, fresh, displayedRegionMarker, stored, fine, coarse\)/);
 const editing = region.slice(region.indexOf('    private fun startRegionMapEdit('), region.indexOf('    private fun syncRegionControls('));

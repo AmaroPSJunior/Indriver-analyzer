@@ -1,0 +1,11 @@
+const assert=require('node:assert/strict'),fs=require('node:fs');
+const read=n=>fs.readFileSync('app/src/main/java/com/uberanalyzer/'+n+'.kt','utf8');
+const main=read('MainActivity'),settings=read('settings/SettingsManager'),ui=read('SettingsActivity');
+assert.match(main,/showFareMinimumDialog\(/);
+assert.match(main,/setFareFilter\(/);
+assert.match(settings,/putFloat\(KEY_MIN_KM_VALUE, value\)\.putBoolean\(KEY_AUTO_HIDE_ENABLED, true\)\.apply\(\)/);
+assert.doesNotMatch(ui,/settings\.setMinKmValue|settings\.setAutoHideEnabled|autoHideCheck|kmInput/);
+const region=main.slice(main.indexOf('private fun showRegionRadiusDialog('),main.indexOf('private fun startRegionMapEdit('));
+assert.match(region,/FilterWheelDialog/);assert.match(region,/commitRegion\(RegionSelection\(center.point, radius\)\)/);
+assert.match(main,/syncFareSwitch\(/);
+console.log('Filter wheel entry points, atomic commit, settings ownership and region commit wiring PASS');

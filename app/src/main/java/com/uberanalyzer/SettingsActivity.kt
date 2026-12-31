@@ -116,7 +116,6 @@ class SettingsActivity : androidx.appcompat.app.AppCompatActivity() {
             background = UiDesign.rounded(this@SettingsActivity, visual.accent, visual.radiusDp)
             setAllCaps(false); minHeight = dp(50); setOnClickListener { showDesignChooser() }
         }
-        val kmInput = createEditText(settings.getMinKmValue().toString(), InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL)
         val hourInput = createEditText(settings.getMinHourValue().toString(), InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL)
         val highProfitInput = createEditText(settings.getHighProfitAlertKm().toString(), InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL)
         val protectRateInput = createEditText(settings.getProtectHighProfitRate().toString(), InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL)
@@ -130,16 +129,8 @@ class SettingsActivity : androidx.appcompat.app.AppCompatActivity() {
         }
         val decisionRules = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(createLabel("Piso de ganho · R$/km", kmInput)); addView(kmInput)
             addView(createLabel("Meta de produtividade · R$/hora", hourInput)); addView(hourInput)
             addView(createLabel("Avisar a partir de · R$/km", highProfitInput)); addView(highProfitInput)
-        }
-        val autoHideCheck = androidx.appcompat.widget.SwitchCompat(this).apply {
-            text = "Ocultar abaixo do piso"
-            setTextColor(visual.text); textSize = 14f; isChecked = settings.getAutoHideEnabled()
-            thumbTintList = android.content.res.ColorStateList(
-                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(visual.accent, visual.secondary))
-            minHeight = dp(52); setPadding(0, dp(5), 0, dp(5))
         }
         val confirmHideCheck = androidx.appcompat.widget.SwitchCompat(this).apply {
             text = "Pedir confirmação"
@@ -164,7 +155,6 @@ class SettingsActivity : androidx.appcompat.app.AppCompatActivity() {
         }
         val automation = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(automationCard(autoHideCheck, "Dispensa ofertas abaixo da meta por km."))
             addView(automationCard(confirmHideCheck, "Confirma antes de ocultar uma oferta abaixo da meta."))
             val rate = LinearLayout(this@SettingsActivity).apply {
                 orientation = LinearLayout.VERTICAL
@@ -187,24 +177,20 @@ class SettingsActivity : androidx.appcompat.app.AppCompatActivity() {
             addView(createColorPickerSection("Ruim", SettingsManager.KEY_COLOR_BAD, SettingsManager.DEFAULT_BAD_COLOR, dp))
         }
         settingsDraft?.let { draft ->
-            val fields = listOf(kmInput, hourInput, highProfitInput, protectRateInput)
-            draft.getStringArrayList("inputs")?.zip(fields)?.forEach { (value, input) -> input.setText(value) }
-            autoHideCheck.isChecked = draft.getBoolean("hide", autoHideCheck.isChecked)
+            val fields = listOf(hourInput, highProfitInput, protectRateInput)
+            draft.getStringArrayList("inputs")?.let { if (it.size == 4) it.drop(1) else it }?.zip(fields)?.forEach { (value, input) -> input.setText(value) }
             confirmHideCheck.isChecked = draft.getBoolean("confirm", confirmHideCheck.isChecked)
             protectHighProfitCheck.isChecked = draft.getBoolean("protect", protectHighProfitCheck.isChecked)
         }
         pendingInputs = {
             Bundle().apply {
-                putStringArrayList("inputs", ArrayList(listOf(kmInput, hourInput, highProfitInput, protectRateInput).map { it.text.toString() }))
-                putBoolean("hide", autoHideCheck.isChecked)
+                putStringArrayList("inputs", ArrayList(listOf(hourInput, highProfitInput, protectRateInput).map { it.text.toString() }))
                 putBoolean("confirm", confirmHideCheck.isChecked)
                 putBoolean("protect", protectHighProfitCheck.isChecked)
                 putBundle("colors", Bundle().apply { selectedColors.forEach { (key, color) -> putString(key, color) } })
             }
         }
         persistForm = {
-            settings.setMinKmValue(kmInput.text.toString().toFloatOrNull() ?: 2.0f)
-            settings.setAutoHideEnabled(autoHideCheck.isChecked)
             settings.setConfirmHideBelowMinKm(confirmHideCheck.isChecked)
             settings.setMinHourValue(hourInput.text.toString().toFloatOrNull() ?: 45.0f)
             settings.setHighProfitAlertKm(highProfitInput.text.toString().toFloatOrNull() ?: 4.0f)
@@ -215,11 +201,9 @@ class SettingsActivity : androidx.appcompat.app.AppCompatActivity() {
                 else settings.setCategoryColor(key, color)
             }
         }
-        fun hasDraft() = kmInput.text.toString() != settings.getMinKmValue().toString() ||
-            hourInput.text.toString() != settings.getMinHourValue().toString() ||
+        fun hasDraft() = hourInput.text.toString() != settings.getMinHourValue().toString() ||
             highProfitInput.text.toString() != settings.getHighProfitAlertKm().toString() ||
             protectRateInput.text.toString() != settings.getProtectHighProfitRate().toString() ||
-            autoHideCheck.isChecked != settings.getAutoHideEnabled() ||
             confirmHideCheck.isChecked != settings.getConfirmHideBelowMinKm() ||
             protectHighProfitCheck.isChecked != settings.getProtectHighProfitEnabled() || selectedColors != savedColors
         hasUnsavedSettings = ::hasDraft
