@@ -17,7 +17,7 @@ check('every physical gesture invalidates in-flight captures before dispatch',()
   assert.match(service,/pendingSelection = null\s+invalidateCaptureForGesture\(\)[\s\S]*?dispatchGesture\(/);
   assert.match(service,/fun dispatchHideGesture[^\n]*\{\s+invalidateCaptureForGesture\(\)[\s\S]*?dispatchGesture\(/);
   assert.match(service,/fun invalidateCaptureForGesture[\s\S]*?captureCycle\.invalidate\(\)[\s\S]*?recentRides = emptyList\(\)[\s\S]*?recentWindow = null/);
-  assert.match(service,/if \(gesturePending \|\| !RegionDismissSession.needsVisualScan/);
+  assert.match(service,/if \(gesturePending \|\| !previewActionGate\.canUseProof\(capture\) \|\| !RegionDismissSession.needsVisualScan/);
   assert.match(service,/destroyed \|\| gesturePending \|\| !captureCycle\.isCurrent\(capture.token\)/);
   const scan=service.slice(service.indexOf('private fun performOcrScan('),service.indexOf('private fun tryImmediateFareOnly('));
   assert.match(scan,/tryOpenRequestedRide\(spatial, capture.window, rideLines,[\s\S]*?capture.screenRevision\)\) return@post[\s\S]*?tryImmediateFareOnly\(/);
