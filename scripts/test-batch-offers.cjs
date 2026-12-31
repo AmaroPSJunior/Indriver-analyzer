@@ -31,8 +31,12 @@ check('direction batch uses bounded parallel workers with deadline, not permanen
 });
 check('direction projection publishes independent lookup results before final batch', () => {
   assert.match(read('service/DirectionBatchResolver.kt'),/completed\.poll/);
+  assert.match(read('service/DirectionBatchResolver.kt'),/MAX_CONCURRENT_LOOKUPS = 7/);
+  assert.match(service,/newFixedThreadPool\(DirectionBatchResolver\.MAX_CONCURRENT_LOOKUPS\)/);
   assert.match(service,/sendDirectionProgressProjection\(/);
   assert.match(main,/direction_partial/);
+  assert.match(service,/isTaskPending = false\s+[\s\S]*?flushDirectionProgress\(\)/);
+  assert.match(service,/directionProgressDelivery\.offer\(workToken/);
 });
 check('region cards and map are pruned to identical latest order before waiting for new geometry', () => {
   assert.match(main,/window\.retainRegionGeometry/);

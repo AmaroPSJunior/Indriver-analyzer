@@ -54,6 +54,32 @@ class DirectionBatchResolverTest {
         } finally { releaseSlow.countDown(); coordinator.shutdownNow(); pool.shutdownNow() }
     }
 
+    @Test fun allThreeCandidatePairsCanProgressWhileFirstPairIsBlocked() {
+        val pool = Executors.newFixedThreadPool(DirectionBatchResolver.MAX_CONCURRENT_LOOKUPS)
+        val coordinator = Executors.newSingleThreadExecutor()
+        val started = CountDownLatch(7)
+        val releaseFirst = CountDownLatch(1)
+        val thirdReady = CountDownLatch(1)
+        val keys = listOf("target", "aPickup", "aDropoff", "bPickup", "bDropoff", "cPickup", "cDropoff")
+        try {
+            val result = coordinator.submit<Map<String, String?>> {
+                DirectionBatchResolver(pool, 3000).resolve(keys, onProgress = { resolved ->
+                    if (listOf("target", "cPickup", "cDropoff").all { resolved[it] == it } &&
+                        !resolved.containsKey("aPickup") && !resolved.containsKey("aDropoff")) thirdReady.countDown()
+                }) {
+                    started.countDown()
+                    if (it.startsWith("a")) releaseFirst.await()
+                    it
+                }
+            }
+            assertTrue("every address starts despite blocked first ride", started.await(1, TimeUnit.SECONDS))
+            assertTrue("third pair does not wait for first pair", thirdReady.await(1, TimeUnit.SECONDS))
+            assertFalse(result.isDone)
+            releaseFirst.countDown()
+            assertEquals(keys.associateWith { it }, result.get(2, TimeUnit.SECONDS))
+        } finally { releaseFirst.countDown(); coordinator.shutdownNow(); pool.shutdownNow() }
+    }
+
     @Test fun failedLookupDoesNotDelayOrEraseOtherResults() {
         val pool = Executors.newFixedThreadPool(3)
         try {
@@ -68,6 +94,25 @@ class DirectionBatchResolverTest {
             assertTrue(updates.any { it.containsKey("failed") && it["failed"] == null })
             assertEquals(2, updates.size)
         } finally { pool.shutdownNow() }
+    }
+
+    @Test fun latestPartialProofSurvivesOcrAndReplaysOnlyForCurrentToken() {
+        val delivery = DirectionProgressDelivery<List<String>>()
+        delivery.offer(1L, listOf("C"), final = false)
+        assertNull(delivery.current(1L, capturePending = true))
+        delivery.offer(1L, listOf("B", "C"), final = false)
+        assertNull(delivery.current(1L, capturePending = true))
+        assertEquals(listOf("B", "C"), delivery.current(1L, capturePending = false))
+        // Identical fresh capture can apply the same evidence; different token cannot.
+        assertEquals(listOf("B", "C"), delivery.current(1L, capturePending = false))
+        assertNull(delivery.current(2L, capturePending = false))
+        delivery.offer(1L, listOf("A", "B", "C"), final = true)
+        assertNull(delivery.current(1L, capturePending = true))
+        assertEquals(listOf("A", "B", "C"), delivery.current(1L, capturePending = false))
+        assertNull(delivery.current(1L, capturePending = false))
+        delivery.offer(2L, listOf("D"), final = false)
+        delivery.clear()
+        assertNull(delivery.current(2L, capturePending = false))
     }
 
     @Test fun failedLookupExpiresAndSuccessfulLookupIsReused() {

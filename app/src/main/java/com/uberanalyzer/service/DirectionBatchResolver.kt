@@ -9,6 +9,12 @@ import java.util.concurrent.ThreadPoolExecutor
 
 /** Lookup distinct addresses concurrently; publish completed results without a batch barrier. */
 internal class DirectionBatchResolver(private val workers: ExecutorService, private val timeoutMs: Long = 4500) {
+    companion object {
+        // Three visible candidates (two endpoints each) plus one shared target.
+        // Public fallback requests still use PublicGeocoderThrottle.
+        const val MAX_CONCURRENT_LOOKUPS = 7
+    }
+
     fun <K, V> resolve(
         keys: List<K>, onProgress: (Map<K, V?>) -> Unit = {}, lookup: (K) -> V?
     ): Map<K, V?> {
@@ -40,6 +46,27 @@ internal class DirectionBatchResolver(private val workers: ExecutorService, priv
             (workers as? ThreadPoolExecutor)?.purge()
         }
     }
+}
+
+/** Main-thread mailbox for the latest cumulative proof of the active direction work.
+ * OCR can be reading a new snapshot when a lookup finishes. Keep that proof until
+ * the new capture is committed and re-check its freshness/identity before using it.
+ * Partial results can be reapplied to an identical later capture; final actions run once. */
+internal class DirectionProgressDelivery<T> {
+    private data class Pending<T>(val token: Long, val value: T, val final: Boolean)
+    private var pending: Pending<T>? = null
+
+    fun offer(token: Long, value: T, final: Boolean) {
+        pending = Pending(token, value, final)
+    }
+
+    fun current(token: Long, capturePending: Boolean): T? {
+        val value = pending?.takeIf { it.token == token && !capturePending } ?: return null
+        if (value.final) pending = null
+        return value.value
+    }
+
+    fun clear() { pending = null }
 }
 
 /** Negative results expire; transient network failures must never become permanent. */
