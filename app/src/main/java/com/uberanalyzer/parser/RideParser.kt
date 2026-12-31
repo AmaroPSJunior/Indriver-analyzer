@@ -4,6 +4,7 @@ import com.uberanalyzer.model.InDriverRide
 import com.uberanalyzer.model.RideCategory
 import com.uberanalyzer.model.RideData
 import com.uberanalyzer.service.RideSelection
+import com.uberanalyzer.service.CapturePreviewPolicy
 import java.util.Locale
 
 object RideParser {
@@ -98,7 +99,8 @@ object RideParser {
         fullBitmap: android.graphics.Bitmap? = null,
         includeAddresslessCards: Boolean = false,
         includePassengerPhotos: Boolean = true,
-        photoRateFloor: Double? = null
+        photoRateFloor: Double? = null,
+        onCoreReady: ((List<InDriverRide>) -> Unit)? = null
     ): List<InDriverRide> {
         if (lines.isEmpty()) return emptyList()
 
@@ -133,6 +135,7 @@ object RideParser {
         }
         val cardClusters = RideCardLayout.group(geometry).map { indices -> indices.map { positioned[it] } }
         val rides = mutableListOf<InDriverRide>()
+        val photoLoaders = mutableMapOf<Int, () -> String>()
         var index = 1
 
         for ((originalRow, cluster) in cardClusters.withIndex()) {
@@ -246,24 +249,27 @@ object RideParser {
             // Only skip enrichment for proven rejected fares; uncertain rates remain visible.
             val wantsPhoto = includePassengerPhotos && !(originalRow in 0..2 && photoRateFloor != null &&
                 knownFareRate != null && com.uberanalyzer.service.AutoHidePolicy.isBelowThreshold(knownFareRate, photoRateFloor))
-            // RED REGION: Dynamic Crop of Passenger Avatar Photo
-            val nameLine = cluster.firstOrNull { extractPassengerNameClean(listOf(it.text)) != null }
-            val nameBox = nameLine?.boundingBox
-            val croppedAvatarBase64 = if (wantsPhoto && nameBox != null && nameBox.right < cardLeft + cardBox.width() * 0.25) {
-                val size = (nameBox.height() * 4).coerceAtMost((cardBox.width() * 0.12).toInt())
-                val left = nameBox.centerX() - size / 2
-                val top = nameBox.top - size
-                if (size > 10 && top >= cardTop && left >= 0)
-                    cropAvatarBase64(fullBitmap, android.graphics.Rect(left, top, left + size, top + size))
-                else ""
-            } else ""
-            val passengerPhoto = if (!wantsPhoto) "" else if (croppedAvatarBase64.isNotBlank()) croppedAvatarBase64 else extractPassengerPhotoUrl(clusterTexts)
+            // Defer JPEG/base64 work until all text/identity evidence is available
+            // and the caller has offered the lightweight map projection.
+            if (wantsPhoto) photoLoaders[originalRow] = {
+                val nameLine = cluster.firstOrNull { extractPassengerNameClean(listOf(it.text)) != null }
+                val nameBox = nameLine?.boundingBox
+                val croppedAvatarBase64 = if (nameBox != null && nameBox.right < cardLeft + cardBox.width() * 0.25) {
+                    val size = (nameBox.height() * 4).coerceAtMost((cardBox.width() * 0.12).toInt())
+                    val left = nameBox.centerX() - size / 2
+                    val top = nameBox.top - size
+                    if (size > 10 && top >= cardTop && left >= 0)
+                        cropAvatarBase64(fullBitmap, android.graphics.Rect(left, top, left + size, top + size))
+                    else ""
+                } else ""
+                croppedAvatarBase64.ifBlank { extractPassengerPhotoUrl(clusterTexts) }
+            }
 
             rides.add(
                 InDriverRide(
                     id = "IND-${System.currentTimeMillis() % 100000}-$index",
                     passenger = passengerName,
-                    passengerPhoto = passengerPhoto,
+                    passengerPhoto = "",
                     rating = rating,
                     price = price,
                     pickupAddress = pickupAddr,
@@ -304,11 +310,15 @@ object RideParser {
         val uniqueRides = rides.distinctBy(::rideFingerprint)
         val complete = rides.size == cardClusters.size && uniqueRides.size == rides.size && rides.size <= 10
 
-        return uniqueRides.take(10).mapIndexed { i, ride ->
+        val core = uniqueRides.take(10).mapIndexed { i, ride ->
             val num = i + 1
             ride.copy(id = "IND-${System.currentTimeMillis() % 100000}-$num", screenListIndex = i,
                 regionIdentityUnique = identityCounts[regionIdentity(ride)] == 1,
                 regionCaptureComplete = complete)
+        }
+        return CapturePreviewPolicy.publishBeforeEnrichment(core, onCoreReady) { ride ->
+            val photo = ride.regionOriginalRowIndex?.let(photoLoaders::get)?.let { runCatching(it).getOrDefault("") }.orEmpty()
+            if (photo.isEmpty()) ride else ride.copy(passengerPhoto = photo)
         }
     }
 
