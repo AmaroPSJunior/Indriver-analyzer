@@ -46,7 +46,7 @@ class UberAccessibilityService : AccessibilityService() {
         }
     }
     private val destinationFilterExecutor = Executors.newSingleThreadExecutor()
-    private val directionWorkers = Executors.newFixedThreadPool(3)
+    private val directionWorkers = Executors.newFixedThreadPool(DirectionBatchResolver.MAX_CONCURRENT_LOOKUPS)
     private val directionBatch = DirectionBatchResolver(directionWorkers)
     private val destinationCoordinateCache = DirectionCoordinateCache<Pair<Double, Double>>(
         clock = { android.os.SystemClock.elapsedRealtime() })
@@ -74,6 +74,25 @@ class UberAccessibilityService : AccessibilityService() {
     @Volatile private var destroyed = false
     @Volatile private var gesturePending = false
     @Volatile private var destinationFilterCheckPending = false
+    private data class DirectionWorkKey(val target: String, val captured: List<RideSelection.Identity>,
+        val eligible: List<RideSelection.Identity>)
+    private var directionWorkKey: DirectionWorkKey? = null
+    private var directionWorkToken = 0L
+    private var directionWork: java.util.concurrent.Future<*>? = null
+    private val directionProgressDelivery = DirectionProgressDelivery<() -> Unit>()
+
+    private fun flushDirectionProgress() {
+        directionProgressDelivery.current(directionWorkToken, isTaskPending)?.invoke()
+    }
+
+    private fun invalidateDirectionWork() {
+        directionWorkToken++
+        directionProgressDelivery.clear()
+        directionWork?.cancel(true)
+        directionWork = null
+        directionWorkKey = null
+        destinationFilterCheckPending = false
+    }
     @Volatile private var nextScanAfter = 0L
     private data class RegionWindow(val id: Int, val packageName: String, val bounds: android.graphics.Rect)
     private data class CaptureOptions(val token: CaptureCycle.Token, val window: RegionWindow?,
@@ -762,6 +781,9 @@ class UberAccessibilityService : AccessibilityService() {
         if (!captureCycle.isCurrent(capture.token)) return
         val pending = captureCycle.finish(capture.token)
         isTaskPending = false
+        // A geocoder result that arrived during OCR can now be applied to the
+        // freshly committed identical list (the delivery revalidates its token/keys).
+        flushDirectionProgress()
         if (!destroyed && (pending != null || pendingSelection != null))
             queueLatestRead(pending ?: android.os.SystemClock.elapsedRealtime())
     }
@@ -917,6 +939,7 @@ class UberAccessibilityService : AccessibilityService() {
         }
         if (rides.isEmpty()) {
             if (confirmedEmpty) {
+                invalidateDirectionWork()
                 destinationMemory.update(emptyList(), System.currentTimeMillis())
                 if (recentActionable && captureWindowIdentity != null && RideSelection.isFresh(capturedAt,
                         android.os.SystemClock.elapsedRealtime(), selectionInvalidatedAt))
@@ -934,22 +957,25 @@ class UberAccessibilityService : AccessibilityService() {
         
         val settings = com.uberanalyzer.settings.SettingsManager(this)
         val directionFilterEnabled = settings.getDestinationDirectionFilterEnabled()
-        val minKm = settings.getMinKmValue().toDouble()
         val autoHide = settings.getAutoHideEnabled()
         val maxRoutes = settings.getMaxRoutes()
         // Fare decision needs no geocoder: classify every original visible position first.
-        val fareLimit = if (FareDismissEvidence.verifiedRows(rides).any { it.screenListIndex == 3 && it.fareDismissRateKnown }) 4 else 3
-        val values = (0 until fareLimit).map { position ->
-            val ride = rides.singleOrNull { it.screenListIndex == position }
-            ride?.let(FareDismissEvidence::knownRate) ?: Double.POSITIVE_INFINITY
+        fun eligibleFor(snapshot: List<InDriverRide>, current: com.uberanalyzer.settings.SettingsManager): List<InDriverRide> {
+            val fareLimit = if (FareDismissEvidence.verifiedRows(snapshot).any { it.screenListIndex == 3 && it.fareDismissRateKnown }) 4 else 3
+            val values = (0 until fareLimit).map { position ->
+                val ride = snapshot.singleOrNull { it.screenListIndex == position }
+                ride?.let(FareDismissEvidence::knownRate) ?: Double.POSITIVE_INFINITY
+            }
+            val protectedValues = values.map { rate ->
+                if (current.getProtectHighProfitEnabled() && rate.isFinite() && rate > 0.0 &&
+                    !AutoHidePolicy.isBelowThreshold(rate, current.getProtectHighProfitRate().toDouble()))
+                    Double.POSITIVE_INFINITY else rate
+            }
+            val rejected = if (current.getAutoHideEnabled()) AutoHidePolicy.rejectedPositions(
+                protectedValues, current.getMinKmValue().toDouble(), snapshot.size, fareLimit) else emptyList()
+            return snapshot.filter { ride -> ride.screenListIndex?.let { it !in rejected } != false }
         }
-        fun protectedValues(current: com.uberanalyzer.settings.SettingsManager) = values.map { rate ->
-            if (current.getProtectHighProfitEnabled() && rate.isFinite() && rate > 0.0 &&
-                !AutoHidePolicy.isBelowThreshold(rate, current.getProtectHighProfitRate().toDouble()))
-                Double.POSITIVE_INFINITY else rate
-        }
-        val rejected = if (autoHide) AutoHidePolicy.rejectedPositions(protectedValues(settings), minKm, rides.size, fareLimit) else emptyList()
-        val valueEligible = rides.filter { ride -> ride.screenListIndex?.let { it !in rejected } != false }
+        val valueEligible = eligibleFor(rides, settings)
         fun availableValueDismiss(current: com.uberanalyzer.settings.SettingsManager, snapshot: List<InDriverRide>): InDriverRide? =
             FareDismissEvidence.verifiedRows(snapshot).firstOrNull { ride ->
                 isFareKeyAdmitted(ride) && FareDismissEvidence.canDismiss(ride, current.getMinKmValue().toDouble(),
@@ -977,6 +1003,7 @@ class UberAccessibilityService : AccessibilityService() {
             }
         }
         if (valueEligible.isEmpty()) {
+            if (!directionFilterAlreadyChecked) invalidateDirectionWork()
             if (!recentActionable) {
                 sendVisualEmptyProjection()
                 scheduleValueDismiss()
@@ -991,84 +1018,118 @@ class UberAccessibilityService : AccessibilityService() {
             scheduleValueDismiss()
             return true
         }
+        if (!directionFilterEnabled && !directionFilterAlreadyChecked) invalidateDirectionWork()
         if (directionFilterEnabled && !directionFilterAlreadyChecked && pendingSelection == null && !gesturePending) {
             val targetAddress = settings.getSelectedDestinationFilterAddress()
             // Remove departed/rejected offers immediately; never introduce unverified direction offers.
             sendPendingDirectionProjection(valueEligible, targetAddress)
             scheduleValueDismiss()
-            if (!destinationFilterCheckPending) {
+            fun keys(list: List<InDriverRide>) = list.map {
+                RideSelection.Identity(it.pickupAddress, it.dropoffAddress, it.price)
+            }
+            val workKey = DirectionWorkKey(targetAddress, keys(rides), keys(valueEligible))
+            if (!destinationFilterCheckPending || directionWorkKey != workKey) {
+                // A new/reordered queue must not wait for a slow, departed offer's
+                // deadline. Completed address lookups remain in the shared cache.
+                invalidateDirectionWork()
                 destinationFilterCheckPending = true
+                directionWorkKey = workKey
+                val workToken = directionWorkToken
                 val snapshot = rides
                 val candidateSnapshot = valueEligible
                 val batchCaptureAt = capturedAt
-                destinationFilterExecutor.execute {
-                    val started = android.os.SystemClock.elapsedRealtime()
-                    val check = runCatching { resolveDirectionCandidates(candidateSnapshot, targetAddress) }
-                        .getOrElse { DestinationDirectionCheck(null, emptyList()) }
-                    scanHandler.post {
+                fun applyProof(check: DestinationDirectionCheck, final: Boolean) {
+                    if (destroyed || directionWorkToken != workToken) return
+                    if (final) {
                         destinationFilterCheckPending = false
-                        if (destroyed) return@post
+                        directionWork = null
+                        directionWorkKey = null
+                    }
+                    val currentSettings = com.uberanalyzer.settings.SettingsManager(this)
+                    val latest = recentRides
+                    val latestWindow = recentWindow
+                    // Every partial/final projection must still belong to a
+                    // fresh capture and the same active filter (not old row positions).
+                    if (pendingSelection != null || gesturePending || isTaskPending || latestWindow == null ||
+                        capturedAt < batchCaptureAt || keys(latest) != keys(snapshot) ||
+                        !RideSelection.isFresh(capturedAt, android.os.SystemClock.elapsedRealtime(), selectionInvalidatedAt)) {
+                        if (final) requestImmediateInDriverScan()
+                        return
+                    }
+                    if (!currentSettings.getDestinationDirectionFilterEnabled()) {
+                        if (final) processInDriverRides(latest, isOcrSource, latestWindow, directionFilterAlreadyChecked = true)
+                        return
+                    }
+                    if (currentSettings.getSelectedDestinationFilterAddress() != targetAddress) {
+                        if (final) requestImmediateInDriverScan()
+                        return
+                    }
 
-                        val currentSettings = com.uberanalyzer.settings.SettingsManager(this)
+                    val nowMs = android.os.SystemClock.elapsedRealtime()
+                    val location = DirectionLocation.current(this, nowMs)
+                    val visibleIds = mutableSetOf<String>()
+                    var dismissedIndex: Int? = null
+                    check.candidates.forEach { entry ->
+                        val identity = RideSelection.Identity(entry.ride.pickupAddress, entry.ride.dropoffAddress, entry.ride.price)
+                        val matched = RideSelection.findUnique(identity, keys(latest)) ?: return@forEach
+                        val ride = latest[matched]
+                        val verdict = DirectionFilterPolicy.evaluate(location, check.target, entry.pickup, entry.dropoff, nowMs)
+                        if (verdict == DirectionVerdict.TOWARD) visibleIds.add(ride.id)
+                        val protected = currentSettings.getProtectHighProfitEnabled() &&
+                            ride.earningsPerKm.isFinite() &&
+                            ride.earningsPerKm >= currentSettings.getProtectHighProfitRate()
+                        val index = ride.screenListIndex
+                        // Partial lookups drive only the visible map. They must
+                        // not trigger an automatic gesture or complete the fare cycle.
+                        if (final && dismissedIndex == null && index != null && index in 0..2 &&
+                            isGestureReady(ride) && canAttemptDismiss(ride) && DirectionFilterPolicy.canDismiss(verdict, protected)) dismissedIndex = index
+                    }
+                    if (!final) {
+                        // Recheck the current fare rule; do not publish a ride
+                        // newly rejected by a change to the R$/km configuration.
+                        if (!recentActionable) return
+                        val eligible = eligibleFor(latest, currentSettings).filter { it.id in visibleIds }
+                            .take(minOf(currentSettings.getMaxRoutes(), 3))
+                        sendDirectionProgressProjection(eligible, targetAddress, check.target)
+                        return
+                    }
+                    if (!DirectionFilterPolicy.usable(location, nowMs)) {
+                        sendDebugLog("Leitor: ${snapshot.size} oferta(s) detectada(s). Filtro aguardando GPS preciso.")
+                    } else if (check.target == null) {
+                        sendDebugLog("Leitor: ${snapshot.size} oferta(s) detectada(s). O endereço-alvo do filtro não foi localizado.")
+                    } else if (visibleIds.isEmpty()) {
+                        sendDebugLog("Leitor: ${snapshot.size} oferta(s) detectada(s), nenhuma confirmada na direção do alvo.")
+                    }
+                    dismissedIndex?.let { index ->
+                        if (performSwipeHideItem(index, automatic = true, addressFilter = true)) {
+                            sendDebugLog("📍 Gesto de dispensa enviado para oferta que afasta do alvo.")
+                        }
+                    }
+                    val projected = processInDriverRides(
+                        latest, isOcrSource, latestWindow, directionFilterAlreadyChecked = true,
+                        directionFilterVerified = true, directionEligibleIds = visibleIds,
+                        directionTargetKey = targetAddress, directionTarget = check.target
+                    )
+                    directFareCycle.onProjection(projected && recentActionable && !RegionDismissSession.needsVisualScan &&
+                        RegionDismissSession.active == null)
+                }
+                fun publish(check: DestinationDirectionCheck, final: Boolean) {
+                    scanHandler.post {
+                        if (destroyed || directionWorkToken != workToken) return@post
+                        directionProgressDelivery.offer(workToken, { applyProof(check, final) }, final)
+                        flushDirectionProgress()
+                    }
+                }
+                directionWork = destinationFilterExecutor.submit {
+                    val started = android.os.SystemClock.elapsedRealtime()
+                    try {
+                        val check = resolveDirectionCandidates(candidateSnapshot, targetAddress) { publish(it, final = false) }
                         Log.d("AnalyzerTiming", "direction_ms=${android.os.SystemClock.elapsedRealtime() - started} offers=${snapshot.size}")
-                        val latest = recentRides
-                        val latestWindow = recentWindow
-                        fun keys(list: List<InDriverRide>) = list.map {
-                            RideSelection.Identity(it.pickupAddress, it.dropoffAddress, it.price)
-                        }
-                        // A newer complete capture with identical membership can reuse address proofs;
-                        // a changed list or a capture still being read cannot reuse old row positions.
-                        if (pendingSelection != null || gesturePending || isTaskPending || latestWindow == null ||
-                            capturedAt < batchCaptureAt || keys(latest) != keys(snapshot) ||
-                            !RideSelection.isFresh(capturedAt, android.os.SystemClock.elapsedRealtime(), selectionInvalidatedAt)) {
-                            requestImmediateInDriverScan()
-                            return@post
-                        }
-                        if (!currentSettings.getDestinationDirectionFilterEnabled()) {
-                            processInDriverRides(latest, isOcrSource, latestWindow, directionFilterAlreadyChecked = true)
-                            return@post
-                        }
-                        if (currentSettings.getSelectedDestinationFilterAddress() != targetAddress) {
-                            requestImmediateInDriverScan()
-                            return@post
-                        }
-
-                        val nowMs = android.os.SystemClock.elapsedRealtime()
-                        val location = DirectionLocation.current(this, nowMs)
-                        val visibleIds = mutableSetOf<String>()
-                        var dismissedIndex: Int? = null
-                        check.candidates.forEach { entry ->
-                            val identity = RideSelection.Identity(entry.ride.pickupAddress, entry.ride.dropoffAddress, entry.ride.price)
-                            val matched = RideSelection.findUnique(identity, keys(latest)) ?: return@forEach
-                            val ride = latest[matched]
-                            val verdict = DirectionFilterPolicy.evaluate(location, check.target, entry.pickup, entry.dropoff, nowMs)
-                            if (verdict == DirectionVerdict.TOWARD) visibleIds.add(ride.id)
-                            val protected = currentSettings.getProtectHighProfitEnabled() &&
-                                ride.earningsPerKm.isFinite() &&
-                                ride.earningsPerKm >= currentSettings.getProtectHighProfitRate()
-                            val index = ride.screenListIndex
-                            if (dismissedIndex == null && index != null && index in 0..2 &&
-                                isGestureReady(ride) && canAttemptDismiss(ride) && DirectionFilterPolicy.canDismiss(verdict, protected)) dismissedIndex = index
-                        }
-                        if (!DirectionFilterPolicy.usable(location, nowMs)) {
-                            sendDebugLog("Leitor: ${snapshot.size} oferta(s) detectada(s). Filtro aguardando GPS preciso.")
-                        } else if (check.target == null) {
-                            sendDebugLog("Leitor: ${snapshot.size} oferta(s) detectada(s). O endereço-alvo do filtro não foi localizado.")
-                        } else if (visibleIds.isEmpty()) {
-                            sendDebugLog("Leitor: ${snapshot.size} oferta(s) detectada(s), nenhuma confirmada na direção do alvo.")
-                        }
-                        dismissedIndex?.let { index ->
-                            if (performSwipeHideItem(index, automatic = true, addressFilter = true)) {
-                                sendDebugLog("📍 Gesto de dispensa enviado para oferta que afasta do alvo.")
-                            }
-                        }
-                        val projected = processInDriverRides(
-                            latest, isOcrSource, latestWindow, directionFilterAlreadyChecked = true,
-                            directionFilterVerified = true, directionEligibleIds = visibleIds,
-                            directionTargetKey = targetAddress, directionTarget = check.target
-                        )
-                        directFareCycle.onProjection(projected && recentActionable && !RegionDismissSession.needsVisualScan &&
-                            RegionDismissSession.active == null)
+                        publish(check, final = true)
+                    } catch (e: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                    } catch (e: Exception) {
+                        publish(DestinationDirectionCheck(null, emptyList()), final = true)
                     }
                 }
             }
@@ -1206,6 +1267,22 @@ class UberAccessibilityService : AccessibilityService() {
         })
     }
 
+    private fun sendDirectionProgressProjection(rides: List<InDriverRide>, targetKey: String, target: DirectionPoint?) {
+        sendBroadcast(Intent("com.uberanalyzer.ACTION_INDRIVE_ROUTE_DETECTED").apply {
+            setPackage(packageName)
+            putExtra("rides_json", InDriverJsonFormatter.toJsonArray(rides).toString())
+            putExtra("capture_at", capturedAt)
+            putExtra("capture_generation", lastCommittedGeneration)
+            putExtra("direction_filter_verified", true)
+            putExtra("direction_partial", true)
+            putExtra("direction_filter_address", targetKey)
+            target?.let {
+                putExtra("direction_target_latitude", it.latitude)
+                putExtra("direction_target_longitude", it.longitude)
+            }
+        })
+    }
+
     private fun sendVisualEmptyProjection() {
         com.uberanalyzer.overlay.RideBorderOverlay.clear()
         sendBroadcast(Intent("com.uberanalyzer.ACTION_INDRIVE_ROUTE_DETECTED").apply {
@@ -1242,30 +1319,57 @@ class UberAccessibilityService : AccessibilityService() {
     private data class DestinationDirectionCheck(val target: DirectionPoint?, val candidates: List<DirectionCandidate>)
 
     private fun resolveDirectionCandidates(
-        rides: List<com.uberanalyzer.model.InDriverRide>, targetKey: String
+        rides: List<com.uberanalyzer.model.InDriverRide>, targetKey: String,
+        onProgress: (DestinationDirectionCheck) -> Unit
     ): DestinationDirectionCheck {
         val pin = DirectionFilterPolicy.pointFromKey(targetKey)
         val visible = rides.take(3)
         val endpoints = visible.flatMap { listOf(it.pickupAddress to false, it.dropoffAddress to false) }
-        val keys = if (pin == null) endpoints + (targetKey to true) else endpoints
-        val coordinates = directionBatch.resolve(keys) { (address, userSelected) ->
+        val keys = if (pin == null) listOf(targetKey to true) + endpoints else endpoints
+        var reported = emptyList<DirectionCandidate>()
+        fun snapshot(coordinates: Map<Pair<String, Boolean>, DirectionPoint?>): DestinationDirectionCheck {
+            val target = pin ?: coordinates[targetKey to true]
+            if (target == null) return DestinationDirectionCheck(null, emptyList())
+            return DestinationDirectionCheck(target, visible.mapNotNull { ride ->
+                val pickup = ride.pickupAddress to false
+                val dropoff = ride.dropoffAddress to false
+                if (!coordinates.containsKey(pickup) || !coordinates.containsKey(dropoff)) null
+                else DirectionCandidate(ride, coordinates[pickup], coordinates[dropoff])
+            })
+        }
+        val cached = mutableMapOf<Pair<String, Boolean>, DirectionPoint?>()
+        keys.distinct().forEach { key ->
+            val query = validDirectionQuery(key.first, key.second)
+            if (query == null) cached[key] = null
+            else destinationCoordinateCache.get(query)?.let { entry ->
+                cached[key] = entry.value?.let { DirectionPoint(it.first, it.second) }
+            }
+        }
+        fun report(coordinates: Map<Pair<String, Boolean>, DirectionPoint?>) {
+            val check = snapshot(coordinates)
+            if (check.candidates != reported) {
+                reported = check.candidates
+                onProgress(check)
+            }
+        }
+        report(cached)
+        val coordinates = directionBatch.resolve(keys.filterNot(cached::containsKey), onProgress = { partial ->
+            report(cached + partial)
+        }) { (address, userSelected) ->
             resolveDirectionFilterCoordinates(address, userSelected)?.let { DirectionPoint(it.first, it.second) }
         }
-        val target = pin ?: coordinates[targetKey to true]
-        if (target == null) return DestinationDirectionCheck(null, emptyList())
-        val candidates = visible.map { ride ->
-            DirectionCandidate(ride, coordinates[ride.pickupAddress to false], coordinates[ride.dropoffAddress to false])
-        }
-        return DestinationDirectionCheck(target, candidates)
+        return snapshot(cached + coordinates)
     }
 
-    private fun resolveDirectionFilterCoordinates(address: String, userSelected: Boolean = false): Pair<Double, Double>? {
-        // A hand-entered target may be a neighborhood or landmark; OCR card fields stay stricter.
+    private fun validDirectionQuery(address: String, userSelected: Boolean): String? {
         if (userSelected) {
             if (address.trim().length !in 3..180 || !address.any { it.isLetter() }) return null
         } else if (!RideParser.isRealAddress(address) || com.uberanalyzer.parser.RideAddressParser.isApproximate(address)) return null
-        val query = cleanDirectionFilterAddress(address)
-        if (query.isBlank()) return null
+        return cleanDirectionFilterAddress(address).takeIf { it.isNotBlank() }
+    }
+
+    private fun resolveDirectionFilterCoordinates(address: String, userSelected: Boolean = false): Pair<Double, Double>? {
+        val query = validDirectionQuery(address, userSelected) ?: return null
         destinationCoordinateCache.get(query)?.let { return it.value }
         if (Thread.currentThread().isInterrupted) return null
 
@@ -1537,6 +1641,7 @@ class UberAccessibilityService : AccessibilityService() {
     private fun invalidateCaptureForGesture() {
         check(android.os.Looper.myLooper() == scanHandler.looper)
         gesturePending = true
+        invalidateDirectionWork()
         recentActionable = false
         recentFareActionable = false
         recentFareProofKeys = null

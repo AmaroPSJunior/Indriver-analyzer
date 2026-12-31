@@ -28,6 +28,6 @@ assert.match(bridge,/::currentSelectionPane/);
 assert.match(main,/!isInMultiWindowMode \|\| isInPictureInPictureMode/);
 assert.match(bridge,/matches.size != 1 \|\| !com.uberanalyzer.service.RideOpenEvidence.validIdentity/);
 const select=main.slice(main.indexOf('function selectOriginalRide('),main.indexOf('var pickupArrow'));
-assert.match(select,/generation !== mapGeneration \|\| r.regionUnverified \|\| pickingDirectionPin \|\| regionEditing/);
+assert.match(select,/routeEntries\[idx\] !== entry \|\| r.regionUnverified \|\| pickingDirectionPin \|\| regionEditing/);
 assert.doesNotMatch(select,/r.pApprox|r.dApprox|r.pLat|r.dLat/);
 console.log('Map tap uses original identity, fresh split-screen position and manual priority: PASS');

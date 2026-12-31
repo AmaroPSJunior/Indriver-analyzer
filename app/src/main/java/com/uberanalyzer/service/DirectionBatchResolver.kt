@@ -1,21 +1,72 @@
 package com.uberanalyzer.service
 
 import java.util.concurrent.Callable
+import java.util.concurrent.FutureTask
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.ThreadPoolExecutor
 
-/** Resolve one captured batch, deduplicating its inputs and bounding total wait. */
+/** Lookup distinct addresses concurrently; publish completed results without a batch barrier. */
 internal class DirectionBatchResolver(private val workers: ExecutorService, private val timeoutMs: Long = 4500) {
-    fun <K, V> resolve(keys: List<K>, lookup: (K) -> V?): Map<K, V?> {
-        val distinct = keys.distinct()
-        val futures = workers.invokeAll(distinct.map { key -> Callable { lookup(key) } }, timeoutMs, TimeUnit.MILLISECONDS)
-        // invokeAll cancels jobs outside the deadline; discard canceled queue entries.
-        (workers as? ThreadPoolExecutor)?.purge()
-        return distinct.zip(futures.map { future ->
-            if (future.isCancelled) null else runCatching { future.get() }.getOrNull()
-        }).toMap()
+    companion object {
+        // Three visible candidates (two endpoints each) plus one shared target.
+        // Public fallback requests still use PublicGeocoderThrottle.
+        const val MAX_CONCURRENT_LOOKUPS = 7
     }
+
+    fun <K, V> resolve(
+        keys: List<K>, onProgress: (Map<K, V?>) -> Unit = {}, lookup: (K) -> V?
+    ): Map<K, V?> {
+        val distinct = keys.distinct()
+        val completed = LinkedBlockingQueue<FutureTask<V?>>()
+        // Queue the cancellable FutureTask itself, rather than a wrapper, so
+        // purge removes jobs from a superseded capture before they start.
+        val futures: Map<K, FutureTask<V?>> = distinct.associateWith { key ->
+            object : FutureTask<V?>(Callable { lookup(key) }) {
+                override fun done() { completed.offer(this) }
+            }
+        }
+        val byFuture = futures.entries.associate { it.value to it.key }
+        val results = mutableMapOf<K, V?>()
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        try {
+            futures.values.forEach(workers::execute)
+            repeat(distinct.size) {
+                val remaining = deadline - System.nanoTime()
+                val future = completed.poll(remaining.coerceAtLeast(0L), TimeUnit.NANOSECONDS)
+                    ?: return distinct.associateWith { results[it] }
+                val key = byFuture.getValue(future)
+                results[key] = runCatching { future.get() }.getOrNull()
+                onProgress(results.toMap())
+            }
+            return distinct.associateWith { results[it] }
+        } finally {
+            futures.values.forEach { if (!it.isDone) it.cancel(true) }
+            (workers as? ThreadPoolExecutor)?.purge()
+        }
+    }
+}
+
+/** Main-thread mailbox for the latest cumulative proof of the active direction work.
+ * OCR can be reading a new snapshot when a lookup finishes. Keep that proof until
+ * the new capture is committed and re-check its freshness/identity before using it.
+ * Partial results can be reapplied to an identical later capture; final actions run once. */
+internal class DirectionProgressDelivery<T> {
+    private data class Pending<T>(val token: Long, val value: T, val final: Boolean)
+    private var pending: Pending<T>? = null
+
+    fun offer(token: Long, value: T, final: Boolean) {
+        pending = Pending(token, value, final)
+    }
+
+    fun current(token: Long, capturePending: Boolean): T? {
+        val value = pending?.takeIf { it.token == token && !capturePending } ?: return null
+        if (value.final) pending = null
+        return value.value
+    }
+
+    fun clear() { pending = null }
 }
 
 /** Negative results expire; transient network failures must never become permanent. */

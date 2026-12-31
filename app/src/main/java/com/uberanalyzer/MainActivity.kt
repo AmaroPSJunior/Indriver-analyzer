@@ -211,6 +211,7 @@ class MainActivity : ThemedActivity() {
                 (capture == latestCaptureAt && captureGen < latestCaptureGeneration))) return
             if (directionPending && (!settingsManager.getDestinationDirectionFilterEnabled() ||
                     pendingTarget.isNullOrBlank() || pendingTarget != settingsManager.getSelectedDestinationFilterAddress())) return
+            val directionPartial = intent?.getBooleanExtra("direction_partial", false) == true
             val directionFilterVerified = intent?.getBooleanExtra("direction_filter_verified", false) == true
             val verifiedTarget = if (directionFilterVerified) intent?.getStringExtra("direction_filter_address") else null
             if (verifiedTarget != null && (!settingsManager.getDestinationDirectionFilterEnabled() ||
@@ -323,13 +324,13 @@ class MainActivity : ThemedActivity() {
             }
             // A verified empty result clears stale routes; transient, unverified reads do not.
             if (routesList.isEmpty() && verifiedTarget == null && !confirmedEmpty && !visualOnly) return
-            directionProjectionPending = false
+            directionProjectionPending = directionPartial
             fareProjectionPending = false
             latestCaptureVisualOnly = visualOnly
             if (capture > 0L) { latestCaptureAt = capture; latestCaptureGeneration = captureGen }
             latestRoutesDirectionFilterAddress = verifiedTarget
 
-            regionGestureCaptureAt = if (visualOnly) 0L else intent?.getLongExtra("region_capture_at", 0L) ?: 0L
+            regionGestureCaptureAt = if (visualOnly || directionPartial) 0L else intent?.getLongExtra("region_capture_at", 0L) ?: 0L
             regionLastOfferAt = if (visualOnly || routesList.isEmpty()) 0L else android.os.SystemClock.elapsedRealtime()
             displayRoutesOnMap(routesList, allowCached = verifiedTarget == null && !confirmedEmpty && !visualOnly)
             if (visualOnly && capture > 0L) {
@@ -522,6 +523,7 @@ class MainActivity : ThemedActivity() {
         super.onDestroy()
         window.decorView.removeCallbacks(startupSplitCheck)
         routeRenderGeneration++
+        retainMapLookups(emptySet())
         mapGeocoder.shutdownNow()
         photoDecoder.shutdownNow()
         avatarCache.evictAll()
@@ -993,7 +995,7 @@ class MainActivity : ThemedActivity() {
                         });
                     }
                     var routeLayers = [];
-                    var mapGeneration = 0;
+                    var routeEntries = [];
                     var ROUTE_COLORS = ['#00E5FF', '#22C55E', '#F59E0B', '#EC4899', '#A855F7', '#EAB308', '#14B8A6', '#3B82F6', '#F43F5E'];
                     var allRoutesData = [];
                     var routeLinesMap = {};
@@ -1199,7 +1201,11 @@ class MainActivity : ThemedActivity() {
 
 
                     var streetRequests = new Map();
+                    // Keep resolved street geometry separately so a reorder can immediately
+                    // repaint its color without replacing a completed line with an empty one.
+                    var streetResults = new Map();
                     function streetGeometry(url) {
+                        if (streetResults.has(url)) return Promise.resolve(streetResults.get(url));
                         if (streetRequests.has(url)) return streetRequests.get(url);
                         var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
                         var timeout = controller ? setTimeout(function() { controller.abort(); }, 7000) : null;
@@ -1211,7 +1217,13 @@ class MainActivity : ThemedActivity() {
                                     streetRequests.delete(url);
                                     return [];
                                 }
-                                return data.routes[0].geometry.coordinates.map(function(c) { return [c[1], c[0]]; });
+                                var coords = data.routes[0].geometry.coordinates.map(function(c) { return [c[1], c[0]]; });
+                                streetRequests.delete(url);
+                                if (coords.length) {
+                                    if (streetResults.size >= 48) streetResults.delete(streetResults.keys().next().value);
+                                    streetResults.set(url, coords);
+                                }
+                                return coords;
                             }).catch(function() {
                                 if (timeout !== null) clearTimeout(timeout);
                                 streetRequests.delete(url);
@@ -1307,7 +1319,6 @@ class MainActivity : ThemedActivity() {
                         lastRouteJson = approvedGeometry ? '[]' : routesJsonStr;
                         if (!approvedGeometry) regionProofBatch = null;
                         needsStreetRetry = false;
-                        var generation = ++mapGeneration;
                         var routes = [];
                         try {
                             routes = JSON.parse(routesJsonStr);
@@ -1319,6 +1330,7 @@ class MainActivity : ThemedActivity() {
                         if (!routes || routes.length === 0) {
                             routeLayers.forEach(function(layer) { map.removeLayer(layer); });
                             routeLayers = [];
+                            routeEntries = [];
                             routeLinesMap = {};
                             allRoutesData = [];
                             updateRegionRouteKey([]);
@@ -1326,28 +1338,27 @@ class MainActivity : ThemedActivity() {
                             return;
                         }
 
-                        var nextRouteLayers = [];
+                        var previousEntries = routeEntries;
+                        var nextEntries = [];
                         var regionIdentities = [];
-                        var nextRouteLinesMap = {};
-                        var committed = false;
-                        function commitRoutes() {
-                            if (committed || generation !== mapGeneration) return;
-                            committed = true;
-                            routeLayers.forEach(function(layer) { map.removeLayer(layer); });
-                            routeLayers = nextRouteLayers;
-                            routeLinesMap = nextRouteLinesMap;
-                            allRoutesData = routes;
-                            routeLayers.forEach(function(layer) { layer.addTo(map); });
-                            if (regionCircle) regionCircle.bringToBack();
-                            updateRegionRouteKey(regionIdentities);
-                            fitOverview();
-                        }
-
+                        // Reconcile against the latest card order before starting any callback.
+                        // Only changed/departed slots are removed; unchanged lines stay on the map.
+                        routeEntries = nextEntries;
                         for (var idx = 0; idx < routes.length; idx++) {
                             (function(idx) {
                                 var r = routes[idx];
                                 var color = ROUTE_COLORS[idx % ROUTE_COLORS.length];
-
+                                var key = JSON.stringify([r.pickup,r.dropoff,r.price,r.pLat,r.pLng,
+                                    r.dLat,r.dLng,r.pApprox,r.dApprox,r.pScope,r.dScope,r.regionUnverified,
+                                    approvedGeometry ? r.regionId : null]);
+                                var previous = previousEntries[idx];
+                                if (previous && previous.key === key && !previous.failed) {
+                                    nextEntries[idx] = previous;
+                                    if (previous.hasEndpoints) regionIdentities.push(JSON.stringify([r.pickup,r.dropoff,r.price]));
+                                    return;
+                                }
+                                var entry = {key:key,layers:[],line:null,failed:false,hasEndpoints:false};
+                                nextEntries[idx] = entry;
                                 var fare = Number(r.price).toLocaleString('pt-BR', {style: 'currency', currency: 'BRL'});
                                 var nameHtml = '<div class="ride-price-pill" style="border-color: ' + color + ';">' +
                                     escapeHtml(fare) + (r.pApprox ? ' · aproximado' : '') + (r.regionUnverified ? ' · Não verificada' : '') + '</div>';
@@ -1355,7 +1366,7 @@ class MainActivity : ThemedActivity() {
                                     if (event && event.originalEvent && event.originalEvent.preventDefault) {
                                         event.originalEvent.preventDefault();
                                     }
-                                    if (generation !== mapGeneration || r.regionUnverified || pickingDirectionPin || regionEditing) return;
+                                    if (routeEntries[idx] !== entry || r.regionUnverified || pickingDirectionPin || regionEditing) return;
                                     // Native validation uses ORIGINAL text identity and current list geometry.
                                     // Map coordinates (including approximation or a missing endpoint) cannot identify the offer.
                                     if (window.AndroidBridge && AndroidBridge.openRide) {
@@ -1390,17 +1401,18 @@ class MainActivity : ThemedActivity() {
                                 var hasPickup = approvedGeometry || (r.pLat && r.pLng && Math.abs(r.pLat) > 0.001 && Math.abs(r.pLng) > 0.001 && isRealAddressJS(r.pickup));
                                 var hasDropoff = approvedGeometry || (r.dLat && r.dLng && Math.abs(r.dLat) > 0.001 && Math.abs(r.dLng) > 0.001 && isRealAddressJS(r.dropoff));
 
-                                if (hasPickup || hasDropoff) regionIdentities.push(JSON.stringify([r.pickup,r.dropoff,r.price]));
+                                entry.hasEndpoints = hasPickup || hasDropoff;
+                                if (entry.hasEndpoints) regionIdentities.push(JSON.stringify([r.pickup,r.dropoff,r.price]));
                                 if (hasPickup) {
                                     var pMarker = L.marker([r.pLat, r.pLng], {icon: pickupIcon})
                                         .bindTooltip('<b>🟢 EMBARQUE • ' + escapeHtml(fare) + '</b><br>📍 ' + escapeHtml(r.pickup) + (r.pApprox ? (r.pScope === 'rua' ? '<br>Ponto na rua · aproximado, sem número' : '<br>Centro do bairro · aproximado') : ''), {sticky: true}).on('click', selectOriginalRide);
-                                    nextRouteLayers.push(pMarker);
+                                    entry.layers.push(pMarker);
                                 }
 
                                 if (hasDropoff) {
                                     var dMarker = L.marker([r.dLat, r.dLng], {icon: dropoffIcon})
                                         .bindTooltip('<b>🔴 DESEMBARQUE • ' + escapeHtml(fare) + '</b><br>🏁 ' + escapeHtml(r.dropoff) + (r.dApprox ? (r.dScope === 'rua' ? '<br>Ponto na rua · aproximado, sem número' : '<br>Centro do bairro · aproximado') : ''), {sticky: true}).on('click', selectOriginalRide);
-                                    nextRouteLayers.push(dMarker);
+                                    entry.layers.push(dMarker);
                                 }
 
                                 // A neighborhood center is a hint, not an endpoint for a street route.
@@ -1415,24 +1427,44 @@ class MainActivity : ThemedActivity() {
                                         smoothFactor: 1
                                     });
                                     line.bindTooltip(escapeHtml(fare) + (r.regionUnverified ? ' · Não verificada' : ''), {permanent: false, sticky: true}).on('click', selectOriginalRide);
-                                    nextRouteLayers.push(line);
-                                    nextRouteLinesMap[idx] = line;
+                                    entry.layers.push(line);
+                                    entry.line = line;
                                     if (approvedGeometry) {
                                         line.setLatLngs(approvedGeometry.get(r.regionId));
                                         return;
                                     }
+                                    if (streetResults.has(osrmUrl)) {
+                                        line.setLatLngs(streetResults.get(osrmUrl));
+                                        return;
+                                    }
                                     streetGeometry(osrmUrl).then(function(latlngs) {
-                                        if (generation === mapGeneration) {
-                                            line.setLatLngs(latlngs);
-                                            if (!latlngs.length) needsStreetRetry = true;
-                                            else if (directionPin) fitOverview();
-                                        }
+                                        // An unchanged slot remains valid across other route completions.
+                                        // A removed/replaced slot cannot update its obsolete layer.
+                                        if (routeEntries[idx] !== entry) return;
+                                        line.setLatLngs(latlngs);
+                                        if (!latlngs.length) { entry.failed = true; needsStreetRetry = true; }
+                                        else if (directionPin) fitOverview();
                                     });
                                 }
                             })(idx);
                         }
 
-                        commitRoutes();
+                        previousEntries.forEach(function(entry,index) {
+                            if (nextEntries[index] !== entry) entry.layers.forEach(function(layer) { map.removeLayer(layer); });
+                        });
+                        routeLayers = [];
+                        routeLinesMap = {};
+                        allRoutesData = routes;
+                        nextEntries.forEach(function(entry,index) {
+                            entry.layers.forEach(function(layer) {
+                                routeLayers.push(layer);
+                                if (previousEntries[index] !== entry) layer.addTo(map);
+                            });
+                            if (entry.line) routeLinesMap[index] = entry.line;
+                        });
+                        if (regionCircle) regionCircle.bringToBack();
+                        updateRegionRouteKey(regionIdentities);
+                        fitOverview();
                     }
 
                     function focusRouteByIdx(idx) {
@@ -1640,9 +1672,47 @@ class MainActivity : ThemedActivity() {
     private data class MapInput(val pickup: String, val dropoff: String, val price: Double)
     private val geocodeCache = ConcurrentHashMap<String, MapPoint>()
     private val mapGeocoder = java.util.concurrent.ThreadPoolExecutor(
-        3, 3, 0L, java.util.concurrent.TimeUnit.MILLISECONDS,
+        // Four configured rides, two independent endpoint lookups each.
+        // Public geocoder access is still serialized by PublicGeocoderThrottle.
+        8, 8, 0L, java.util.concurrent.TimeUnit.MILLISECONDS,
         java.util.concurrent.LinkedBlockingQueue<Runnable>()
     )
+    private data class MapLookupKey(val address: String, val verifyRegion: Boolean)
+    private class MapLookup {
+        var future: java.util.concurrent.Future<*>? = null
+        val listeners = mutableListOf<(MapPoint?) -> Unit>()
+    }
+    // UI-thread ownership: a new capture replaces listeners, not a valid in-flight address lookup.
+    private val mapLookups = mutableMapOf<MapLookupKey, MapLookup>()
+
+    private fun retainMapLookups(wanted: Set<MapLookupKey>) {
+        val retired = mapLookups.keys.filter { it !in wanted }
+        retired.forEach { mapLookups.remove(it)?.future?.cancel(true) }
+        mapLookups.values.forEach { it.listeners.clear() }
+        mapGeocoder.purge()
+    }
+
+    private fun requestMapLookup(key: MapLookupKey, timingGeneration: Long, onResult: (MapPoint?) -> Unit) {
+        val existing = mapLookups[key]
+        if (existing != null) {
+            existing.listeners.add(onResult)
+            return
+        }
+        val pending = MapLookup()
+        pending.listeners.add(onResult)
+        mapLookups[key] = pending
+        pending.future = mapGeocoder.submit {
+            val started = android.os.SystemClock.elapsedRealtime()
+            val point = runCatching { resolveCoordinates(key.address, verifyRegion = key.verifyRegion) }.getOrNull()
+            Log.d("AnalyzerTiming", "gen=$timingGeneration phase=geocode elapsed_ms=${android.os.SystemClock.elapsedRealtime() - started} success=${point != null}")
+            runOnUiThread {
+                if (mapLookups[key] !== pending || isDestroyed) return@runOnUiThread
+                mapLookups.remove(key)
+                pending.listeners.toList().forEach { it(point) }
+            }
+        }
+    }
+
     private var lastMapInputs: List<MapInput>? = null
     private var nextMapRetryAt = Long.MAX_VALUE
     @Volatile private var routeRenderGeneration = 0L
@@ -2047,7 +2117,7 @@ class MainActivity : ThemedActivity() {
             (selectedAddress.isNotBlank() && latestRoutesDirectionFilterAddress == selectedAddress))
         if (!allowed) {
             routeRenderGeneration++
-            mapGeocoder.queue.clear()
+            retainMapLookups(emptySet())
             lastMapInputs = null
             lastRegionProjectionInputs = null
             pendingRoutes = null
@@ -2084,7 +2154,12 @@ class MainActivity : ThemedActivity() {
         nextMapRetryAt = Long.MAX_VALUE
         val generation = ++routeRenderGeneration
         val timingGeneration = latestCaptureGeneration
-        mapGeocoder.queue.clear()
+        val wanted = inputs.flatMap { item ->
+            if (region != null && (item.pickup.isBlank() || item.dropoff.isBlank() ||
+                    RideAddressParser.isApproximate(item.pickup) || RideAddressParser.isApproximate(item.dropoff))) emptyList()
+            else listOf(item.pickup, item.dropoff).filter { it.isNotBlank() }.map { MapLookupKey(it, region != null) }
+        }.toSet()
+        retainMapLookups(wanted)
         val pickups = arrayOfNulls<MapPoint>(inputs.size)
         val dropoffs = arrayOfNulls<MapPoint>(inputs.size)
         var regionCandidateSignature: String? = null
@@ -2193,22 +2268,16 @@ class MainActivity : ThemedActivity() {
             if (address.isBlank() || (cached != null && (region == null ||
                     cached.regionChecked || cached.regionVerified || cached.approximate))) return
             if (region != null) regionPendingGeocodes++
-            mapGeocoder.execute {
-                if (generation != routeRenderGeneration) return@execute
-                val started = android.os.SystemClock.elapsedRealtime()
-                val point = resolveCoordinates(address, verifyRegion = region != null)
-                Log.d("AnalyzerTiming", "gen=$timingGeneration phase=geocode elapsed_ms=${android.os.SystemClock.elapsedRealtime() - started} success=${point != null}")
-                runOnUiThread {
-                    if (generation != routeRenderGeneration || !isMapLoaded || isDestroyed) return@runOnUiThread
-                    if (region != null) regionPendingGeocodes--
-                    if (point == null) {
-                        nextMapRetryAt = minOf(nextMapRetryAt, android.os.SystemClock.elapsedRealtime() + 20_000L)
-                    } else {
-                        points[index] = point
-                        if (region != null) emitRegionEvidence(limited.take(maxVisibleRoutes))
-                    }
-                    if (point != null || region != null) showMap()
+            requestMapLookup(MapLookupKey(address, region != null), timingGeneration) result@{ point ->
+                if (generation != routeRenderGeneration || !isMapLoaded || isDestroyed) return@result
+                if (region != null) regionPendingGeocodes--
+                if (point == null) {
+                    nextMapRetryAt = minOf(nextMapRetryAt, android.os.SystemClock.elapsedRealtime() + 20_000L)
+                } else {
+                    points[index] = point
+                    if (region != null) emitRegionEvidence(limited.take(maxVisibleRoutes))
                 }
+                if (point != null || region != null) showMap()
             }
         }
         // Approximate endpoints can never pass Region verification. Avoid geocoding either
@@ -2849,6 +2918,7 @@ class MainActivity : ThemedActivity() {
         fun result(lat: Double, lng: Double, verified: Boolean = false): MapPoint? {
             if (!lat.isFinite() || !lng.isFinite() || lat !in -90.0..90.0 || lng !in -180.0..180.0 ||
                 lat == 0.0 || lng == 0.0) return null
+            if (Thread.currentThread().isInterrupted) return null
             return MapPoint(lat, lng, area || streetWithoutNumber, verified, verifyRegion).also {
                 if (geocodeCache.size >= 160) geocodeCache.clear()
                 geocodeCache[rawAddress] = it
