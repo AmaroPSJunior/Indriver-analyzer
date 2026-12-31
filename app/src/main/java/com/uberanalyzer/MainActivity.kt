@@ -87,6 +87,8 @@ class MainActivity : ThemedActivity() {
     private var latestRoutesDirectionFilterAddress: String? = null
     private var pickingDirectionPoint = false
     private lateinit var settingsManager: com.uberanalyzer.settings.SettingsManager
+    private var syncingFareSwitch = false
+    private var filterWheelDialog: FilterWheelDialog? = null
     private lateinit var autoHideSwitch: androidx.appcompat.widget.SwitchCompat
     private lateinit var destinationDirectionFilterSwitch: androidx.appcompat.widget.SwitchCompat
 
@@ -514,6 +516,8 @@ class MainActivity : ThemedActivity() {
     }
 
     override fun onDestroy() {
+        filterWheelDialog?.dismiss()
+        filterWheelDialog = null
         regionProjectionHandler.removeCallbacks(expireRegionProjection)
         super.onDestroy()
         window.decorView.removeCallbacks(startupSplitCheck)
@@ -537,7 +541,7 @@ class MainActivity : ThemedActivity() {
         updateStatusView()
         if (::autoHideSwitch.isInitialized) {
             val isEnabled = settingsManager.getAutoHideEnabled()
-            autoHideSwitch.isChecked = isEnabled
+            syncFareSwitch()
             if (isEnabled) UberAccessibilityService.triggerScan(this)
         }
         if (::destinationDirectionFilterSwitch.isInitialized) {
@@ -575,9 +579,16 @@ class MainActivity : ThemedActivity() {
             configureCompactSwitch(this, "Valor/km")
             setOnCheckedChangeListener { _, checked ->
                 configureCompactSwitch(this, "Valor/km")
-                settingsManager.setAutoHideEnabled(checked)
-                UberAccessibilityService.triggerScan(this@MainActivity)
-                Toast.makeText(this@MainActivity, if (checked) "Auto-ocultar ativado" else "Auto-ocultar desativado", Toast.LENGTH_SHORT).show()
+                if (!syncingFareSwitch) {
+                    if (checked) {
+                        // Show an uncommitted draft with the switch still off.
+                        syncFareSwitch()
+                        showFareMinimumDialog()
+                    } else {
+                        settingsManager.setAutoHideEnabled(false)
+                        refreshFareProjection()
+                    }
+                }
             }
         }
         destinationDirectionFilterSwitch = androidx.appcompat.widget.SwitchCompat(this).apply {
@@ -1838,46 +1849,64 @@ class MainActivity : ThemedActivity() {
         null -> "Nenhuma posição disponível. Confira a permissão de localização e aguarde o carrinho aparecer no mapa."
     }
 
-    private fun showRegionRadiusDialog(keepCenter: RegionPoint? = null) {
-        val input = android.widget.EditText(this).apply {
-            inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
-            // Text input accepts both decimal separators across locale-specific keyboards.
-            keyListener = android.text.method.DigitsKeyListener.getInstance("0123456789,.")
-            hint = "Raio em quilômetros"
-            setText((readSavedRegion()?.radiusKm ?: RegionRadiusPolicy.DEFAULT_RADIUS_KM).toString())
-            selectAll()
-        }
-        var displayedSource = regionCenterForActivation(keepCenter)?.source
-        val dialog = androidx.appcompat.app.AlertDialog.Builder(this)
-            .setTitle("Região")
-            .setMessage(regionCenterMessage(displayedSource))
-            .setView(input)
-            .setNegativeButton("Cancelar", null)
-            .setPositiveButton("Confirmar", null)
-            .create()
-        dialog.setOnShowListener {
-            dialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val radius = RegionRadiusPolicy.parseRadiusKm(input.text.toString())
-                if (radius == null) {
-                    input.error = "Informe um raio positivo."
-                    return@setOnClickListener
-                }
-                val center = regionCenterForActivation(keepCenter)
-                if (center?.source != displayedSource) {
-                    displayedSource = center?.source
-                    dialog.setMessage(regionCenterMessage(displayedSource))
-                    // Show a newly available fallback (or lost permission) before confirmation.
-                    if (displayedSource != RegionUiSafety.CenterSource.CURRENT_GPS) return@setOnClickListener
-                }
-                if (center == null) {
-                    Toast.makeText(this, regionCenterMessage(null), Toast.LENGTH_LONG).show()
-                    return@setOnClickListener
-                }
-                commitRegion(RegionSelection(center.point, radius))
-                dialog.dismiss()
+    private fun syncFareSwitch() {
+        if (!::autoHideSwitch.isInitialized) return
+        syncingFareSwitch = true
+        try {
+            autoHideSwitch.isChecked = settingsManager.getAutoHideEnabled()
+            configureCompactSwitch(autoHideSwitch, "Valor/km")
+        } finally { syncingFareSwitch = false }
+    }
+
+    private fun refreshFareProjection() {
+        syncFareSwitch()
+        displayRoutesOnMap(latestCapturedRoutes)
+        UberAccessibilityService.triggerScan(this)
+    }
+
+    private fun showFareMinimumDialog() {
+        filterWheelDialog?.dismiss()
+        filterWheelDialog = FilterWheelDialog(this, "Filtro de valor por km",
+            "Escolha o mínimo por quilômetro.\nCorridas abaixo desse valor serão ocultadas.",
+            settingsManager.getMinKmValue().toString().toDouble(), 2, 2.0, true) { value, _ ->
+            val minimum = value.toFloat()
+            if (!minimum.isFinite() || minimum < 0f) {
+                Toast.makeText(this, "Informe um valor válido.", Toast.LENGTH_SHORT).show()
+                false
+            } else {
+                settingsManager.setFareFilter(minimum)
+                refreshFareProjection()
+                true
             }
-        }
-        dialog.show()
+        }.also { it.show() }
+    }
+
+    private fun showRegionRadiusDialog(keepCenter: RegionPoint? = null) {
+        var displayedSource = regionCenterForActivation(keepCenter)?.source
+        filterWheelDialog?.dismiss()
+        filterWheelDialog = FilterWheelDialog(this, "Região",
+            regionCenterMessage(displayedSource),
+            readSavedRegion()?.radiusKm ?: RegionRadiusPolicy.DEFAULT_RADIUS_KM, 3, 5.0, false) { radius, picker ->
+            if (!radius.isFinite() || radius <= 0.0) {
+                Toast.makeText(this, "Informe um raio positivo.", Toast.LENGTH_SHORT).show()
+                false
+            } else {
+                val center = regionCenterForActivation(keepCenter)
+                val sourceChanged = center?.source != displayedSource
+                if (sourceChanged) {
+                    displayedSource = center?.source
+                    picker.setDescription(regionCenterMessage(displayedSource))
+                }
+                if (sourceChanged && displayedSource != RegionUiSafety.CenterSource.CURRENT_GPS) false
+                else if (center == null) {
+                    Toast.makeText(this, regionCenterMessage(null), Toast.LENGTH_LONG).show()
+                    false
+                } else {
+                    commitRegion(RegionSelection(center.point, radius))
+                    true
+                }
+            }
+        }.also { it.show() }
     }
 
     private fun startRegionMapEdit() {
@@ -3212,33 +3241,6 @@ class MainActivity : ThemedActivity() {
         }
         dialogView.addView(kmLabel)
 
-        val kmInputLabel = TextView(this).apply {
-            text = "Valor Mínimo R$/KM para Ocultar (ex: 2.00):"
-            textSize = 13f
-            setTextColor(UiDesign.palette(this@MainActivity).text)
-            setPadding(0, dp(2), 0, dp(4))
-        }
-        dialogView.addView(kmInputLabel)
-
-        val minKmInput = EditText(this).apply {
-            setText(String.format(Locale.US, "%.2f", settingsManager.getMinKmValue()))
-            setTextColor(UiDesign.palette(this@MainActivity).text)
-            setBackgroundColor(UiDesign.palette(this@MainActivity).surface)
-            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
-            setPadding(dp(12), dp(8), dp(12), dp(8))
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, 0, 0, dp(8)) }
-        }
-        dialogView.addView(minKmInput)
-
-        val autoHideCheck = android.widget.CheckBox(this).apply {
-            text = "⚡ Ativar Auto-Ocultar automático para viagens abaixo do valor R$/km mínimo"
-            setTextColor(UiDesign.palette(this@MainActivity).text)
-            textSize = 13f
-            isChecked = settingsManager.getAutoHideEnabled()
-            setPadding(dp(8), dp(4), dp(8), dp(6))
-        }
-        dialogView.addView(autoHideCheck)
-
         val confirmHideCheck = android.widget.CheckBox(this).apply {
             text = "⚠️ Pedir confirmação ao ocultar manualmente viagens com valor menor que a meta (R$/km)"
             setTextColor(UiDesign.palette(this@MainActivity).text)
@@ -3275,13 +3277,6 @@ class MainActivity : ThemedActivity() {
                 settingsManager.setShowPassengerPhoto(showPhotoCheck.isChecked)
                 settingsManager.setShowPassengerName(showNameCheck.isChecked)
                 settingsManager.setShowRouteMetrics(showMetricsCheck.isChecked)
-                settingsManager.setAutoHideEnabled(autoHideCheck.isChecked)
-                if (::autoHideSwitch.isInitialized) {
-                    autoHideSwitch.isChecked = autoHideCheck.isChecked
-                }
-
-                val parsedMinKm = minKmInput.text.toString().replace(",", ".").toFloatOrNull() ?: 2.0f
-                settingsManager.setMinKmValue(parsedMinKm)
                 val parsedHighProfit = highProfitKmInput.text.toString().replace(",", ".").toFloatOrNull() ?: 4.0f
                 settingsManager.setHighProfitAlertKm(parsedHighProfit)
                 settingsManager.setConfirmHideBelowMinKm(confirmHideCheck.isChecked)

@@ -70,6 +70,7 @@ class SettingsManager(context: Context) {
 
     fun getMinKmValue(): Float = prefs.getFloat(KEY_MIN_KM_VALUE, DEFAULT_MIN_KM)
     fun setMinKmValue(value: Float) = prefs.edit().putFloat(KEY_MIN_KM_VALUE, value).apply()
+    fun setFareFilter(value: Float) = prefs.edit().putFloat(KEY_MIN_KM_VALUE, value).putBoolean(KEY_AUTO_HIDE_ENABLED, true).apply()
 
     fun getHighProfitAlertKm(): Float = prefs.getFloat(KEY_HIGH_PROFIT_ALERT_KM_VALUE, DEFAULT_HIGH_PROFIT_ALERT_KM)
     fun setHighProfitAlertKm(value: Float) = prefs.edit().putFloat(KEY_HIGH_PROFIT_ALERT_KM_VALUE, value).apply()
