@@ -78,7 +78,7 @@ class UberAccessibilityService : AccessibilityService() {
     private var lastPreviewReadAt = 0L
     private var lastPreviewObservedAt = 0L
     private var latestNodePreviewAt = 0L
-    private var lastPreviewKey: List<List<Any?>> = emptyList()
+    private val previewDedup = CapturePreviewDedup()
     private val previewActionGate = PreviewActionGate()
     private val previewRead = Runnable { performVisualProbe() }
     @Volatile private var destroyed = false
@@ -511,11 +511,6 @@ class UberAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun previewKey(rides: List<InDriverRide>): List<List<Any?>> = rides.map {
-        listOf(it.screenListIndex, it.pickupAddress, it.dropoffAddress, it.price,
-            it.totalDistanceKm, it.earningsPerKm, it.screenRowY)
-    }
-
     /** This path deliberately does not update recentRides, gesture proofs, history,
      * fare-cycle state, or confirmed-empty state. Final capture remains authoritative. */
     private fun publishCapturePreview(rides: List<InDriverRide>, window: RegionWindow?, observedAt: Long,
@@ -536,11 +531,11 @@ class UberAccessibilityService : AccessibilityService() {
         // A partial parse must never claim an empty queue, or flash unchanged
         // complete offers back into non-actionable preview state.
         if (!CapturePreviewPolicy.hasStableRows(rides, visible, limit, requireComplete = region)) return
-        val key = previewKey(visible)
+        val key = CapturePreviewPolicy.visualSignature(visible)
         val definitive = eligible(recentRides).let { if (region) it else it.take(limit) }
-        if (key == previewKey(definitive) && recentActionable ||
-            key == lastPreviewKey && now - lastPreviewObservedAt < 2500L) return
-        lastPreviewKey = key
+        if (!CapturePreviewPolicy.hasNewVisualEvidence(definitive, visible) && recentActionable ||
+            previewDedup.isRecent(key, now)) return
+        previewDedup.record(key, observedAt)
         lastPreviewObservedAt = observedAt
         if (fromNodes) latestNodePreviewAt = observedAt
         previewActionGate.invalidate(observedAt)
@@ -856,6 +851,8 @@ class UberAccessibilityService : AccessibilityService() {
     }
 
     private fun publishCorroboratedVisual(capture: CaptureOptions, rides: List<InDriverRide>, isOcrSource: Boolean) {
+        // Do not clear or overwrite newer visual output with corroboration of old pixels.
+        if (capture.token.startedAt < lastPreviewObservedAt) return
         val window = capture.window ?: return
         if (!validateScanWindow(capture)) return
         val settings = com.uberanalyzer.settings.SettingsManager(this)
@@ -880,11 +877,18 @@ class UberAccessibilityService : AccessibilityService() {
 
     private fun publishScan(capture: CaptureOptions, rides: List<InDriverRide>, isOcrSource: Boolean,
         confirmedEmpty: Boolean, observedAt: Long, observedEpoch: Long, actionable: Boolean, positions: Boolean) {
+        // This protects the native overlay/recentRides as well as the map receiver:
+        // even a visual-only fallback may not overwrite a more recent preview.
+        if (observedAt < lastPreviewObservedAt || !previewActionGate.canProject(observedAt)) {
+            captureCycle.requestAnother(android.os.SystemClock.elapsedRealtime())
+            return
+        }
         if (actionable) {
             if (!previewActionGate.admit(observedAt)) {
                 captureCycle.requestAnother(android.os.SystemClock.elapsedRealtime())
                 return
             }
+            previewDedup.clear()
             consecutiveStaleCaptures = CaptureCadence.afterCommit(consecutiveStaleCaptures, rides.isNotEmpty(), confirmedEmpty)
             visualAdmission.clear()
         }

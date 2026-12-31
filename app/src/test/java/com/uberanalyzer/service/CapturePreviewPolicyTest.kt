@@ -85,6 +85,32 @@ class CapturePreviewPolicyTest {
         } finally { CapturePreviewWatch.set(first,false); CapturePreviewWatch.set(second,false) }
     }
 
+    @Test fun unchangedNodeReadDoesNotRevokeDefinitiveOcrBecauseOfPixelOrMissingFieldDifferences() {
+        val previous = listOf(ride("A",0,32.0),ride("B",1,16.0),ride("C",2,52.0))
+        val same = previous.map { it.copy(screenRowY = it.screenRowY!! + 4, totalDistanceKm = 9.1,
+            earningsPerKm = 2.9, dropoffAddress = "") }
+        assertFalse(CapturePreviewPolicy.hasNewVisualEvidence(previous,same))
+        assertTrue(CapturePreviewPolicy.hasNewVisualEvidence(previous,same.mapIndexed { i,r ->
+            if(i==1) r.copy(price=52.0) else r
+        }))
+        assertTrue(CapturePreviewPolicy.hasNewVisualEvidence(previous,previous.mapIndexed { i,r ->
+            if(i==1) r.copy(dropoffAddress="Rua Alternativa, 400") else r
+        }))
+        assertTrue(CapturePreviewPolicy.hasNewVisualEvidence(previous,previous.take(2)))
+    }
+
+    @Test fun returningToPreviousPreviewAfterDefinitiveChangeIsNotSuppressed() {
+        val dedup = CapturePreviewDedup()
+        val b = CapturePreviewPolicy.visualSignature(listOf(ride("B",0,16.0)))
+        dedup.record(b,1000L)
+        assertTrue(dedup.isRecent(b,1200L))
+        // A -> preview B -> definitive C -> B again, all within the short dedup window.
+        dedup.clear()
+        assertFalse(dedup.isRecent(b,1400L))
+        dedup.record(b,1400L)
+        assertFalse(dedup.isRecent(b,4000L))
+    }
+
     @Test fun newerPreviewInvalidatesActionableOldQueueEvenWithinOrdinaryFreshnessTolerance() {
         val gate = PreviewActionGate()
         val oldCapture = 1000L
@@ -93,6 +119,8 @@ class CapturePreviewPolicyTest {
         assertTrue(gate.canUseProof(oldCapture))
         assertTrue(RideSelection.isFresh(oldCapture,1200L,preview))
         gate.invalidate(preview)
+        assertFalse("old visual-only scan cannot replace newer native outline",gate.canProject(oldCapture))
+        assertTrue("same-time visual is still not gesture authorization",gate.canProject(preview))
         assertFalse("old row cannot authorize swipe or outline",gate.canUseProof(oldCapture))
         assertFalse("preview itself cannot grant permission",gate.canUseProof(preview))
         assertFalse(gate.admit(oldCapture))

@@ -32,6 +32,30 @@ internal object CapturePreviewPolicy {
             visible.any(RideCaptureRecovery::hasBothAddresses)
     }
 
+    /** Pixel boxes differ between OCR and accessibility even for the same row.
+     * An unchanged node sample must not downgrade a definitive projection or
+     * repeatedly revoke its gesture proof. Missing fields alone prove no change. */
+    fun hasNewVisualEvidence(previous: List<InDriverRide>, current: List<InDriverRide>): Boolean {
+        if (previous.size != current.size) return true
+        return previous.zip(current).any { (before, after) ->
+            fun changedAddress(old: String, fresh: String): Boolean =
+                fresh.isNotBlank() && RideSelection.normalize(old) != RideSelection.normalize(fresh)
+            val oldRate = FareDismissEvidence.knownRate(before)
+            val newRate = FareDismissEvidence.knownRate(after)
+            before.screenListIndex != after.screenListIndex ||
+                kotlin.math.abs(before.price - after.price) >= 0.005 ||
+                changedAddress(before.pickupAddress, after.pickupAddress) ||
+                changedAddress(before.dropoffAddress, after.dropoffAddress) ||
+                newRate != null && (oldRate == null || kotlin.math.abs(newRate - oldRate) >= 0.005)
+        }
+    }
+
+    fun visualSignature(rides: List<InDriverRide>): List<List<Any?>> = rides.map {
+        listOf(it.screenListIndex, RideSelection.normalize(it.pickupAddress),
+            RideSelection.normalize(it.dropoffAddress), kotlin.math.round(it.price * 100).toLong(),
+            FareDismissEvidence.knownRate(it)?.let { rate -> kotlin.math.round(rate * 100).toLong() })
+    }
+
     /** Exactly the same fare-badge policy as the definitive projection. Estimated
      * or missing rates cannot exclude a ride. Preserve all other filters. */
     fun valueEligible(rides: List<InDriverRide>, enabled: Boolean, minimum: Double,
@@ -72,8 +96,10 @@ internal class PreviewActionGate {
         invalidatedAt = maxOf(invalidatedAt, observedAt)
     }
 
+    fun canProject(observedAt: Long): Boolean = observedAt >= invalidatedAt
+
     fun admit(observedAt: Long): Boolean {
-        if (observedAt < invalidatedAt) return false
+        if (!canProject(observedAt)) return false
         blocked = false
         return true
     }
@@ -87,4 +113,15 @@ internal class CapturePreviewExpiry {
     private var token = 0L
     fun begin(): Long = ++token
     fun canExpire(expected: Long, previewActive: Boolean): Boolean = previewActive && expected == token
+}
+
+/** Suppress repeated polls only while their last preview is still the current
+ * projection. A later definitive capture ends that interval immediately. */
+internal class CapturePreviewDedup {
+    private var key: List<List<Any?>>? = null
+    private var observedAt = 0L
+    fun record(value: List<List<Any?>>, at: Long) { key = value; observedAt = at }
+    fun isRecent(value: List<List<Any?>>, now: Long): Boolean =
+        key == value && now - observedAt in 0 until 2500L
+    fun clear() { key = null }
 }
