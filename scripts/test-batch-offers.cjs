@@ -29,6 +29,11 @@ check('direction batch uses bounded parallel workers with deadline, not permanen
   assert.match(service,/DirectionCoordinateCache/);
   assert.doesNotMatch(service,/destinationCoordinateCache\[query\] = resolved \?: Pair\(0\.0, 0\.0\)/);
 });
+check('direction projection publishes independent lookup results before final batch', () => {
+  assert.match(read('service/DirectionBatchResolver.kt'),/completed\.poll/);
+  assert.match(service,/sendDirectionProgressProjection\(/);
+  assert.match(main,/direction_partial/);
+});
 check('region cards and map are pruned to identical latest order before waiting for new geometry', () => {
   assert.match(main,/window\.retainRegionGeometry/);
   assert.match(main,/retainRegionGeometry\(\$retainedIds\)/);
@@ -45,7 +50,7 @@ check('phase timing avoids address or passenger details', () => {
   assert.match(main,/AnalyzerTiming/);
 });
 check('rate projection runs before direction geocoder and capture keeps scanning', () => {
-  assert.ok(service.indexOf('val valueEligible =') < service.indexOf('destinationFilterExecutor.execute'));
+  assert.ok(service.indexOf('val valueEligible =') < service.indexOf('destinationFilterExecutor.submit'));
   assert.match(service,/if \(valueEligible.isEmpty\(\)\) \{[\s\S]*?sendEmptyProjection\(\)[\s\S]*?return true/);
   assert.match(service,/sendPendingDirectionProjection\(valueEligible, targetAddress\)\s+scheduleValueDismiss\(\)/);
   const scan = service.slice(service.indexOf('fun requestImmediateInDriverScan()'), service.indexOf('override fun onServiceConnected()'));

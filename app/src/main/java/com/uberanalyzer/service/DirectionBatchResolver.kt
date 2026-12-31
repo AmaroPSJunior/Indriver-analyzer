@@ -1,20 +1,44 @@
 package com.uberanalyzer.service
 
 import java.util.concurrent.Callable
+import java.util.concurrent.FutureTask
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.ThreadPoolExecutor
 
-/** Resolve one captured batch, deduplicating its inputs and bounding total wait. */
+/** Lookup distinct addresses concurrently; publish completed results without a batch barrier. */
 internal class DirectionBatchResolver(private val workers: ExecutorService, private val timeoutMs: Long = 4500) {
-    fun <K, V> resolve(keys: List<K>, lookup: (K) -> V?): Map<K, V?> {
+    fun <K, V> resolve(
+        keys: List<K>, onProgress: (Map<K, V?>) -> Unit = {}, lookup: (K) -> V?
+    ): Map<K, V?> {
         val distinct = keys.distinct()
-        val futures = workers.invokeAll(distinct.map { key -> Callable { lookup(key) } }, timeoutMs, TimeUnit.MILLISECONDS)
-        // invokeAll cancels jobs outside the deadline; discard canceled queue entries.
-        (workers as? ThreadPoolExecutor)?.purge()
-        return distinct.zip(futures.map { future ->
-            if (future.isCancelled) null else runCatching { future.get() }.getOrNull()
-        }).toMap()
+        val completed = LinkedBlockingQueue<FutureTask<V?>>()
+        // Queue the cancellable FutureTask itself, rather than a wrapper, so
+        // purge removes jobs from a superseded capture before they start.
+        val futures: Map<K, FutureTask<V?>> = distinct.associateWith { key ->
+            object : FutureTask<V?>(Callable { lookup(key) }) {
+                override fun done() { completed.offer(this) }
+            }
+        }
+        val byFuture = futures.entries.associate { it.value to it.key }
+        val results = mutableMapOf<K, V?>()
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        try {
+            futures.values.forEach(workers::execute)
+            repeat(distinct.size) {
+                val remaining = deadline - System.nanoTime()
+                val future = completed.poll(remaining.coerceAtLeast(0L), TimeUnit.NANOSECONDS)
+                    ?: return distinct.associateWith { results[it] }
+                val key = byFuture.getValue(future)
+                results[key] = runCatching { future.get() }.getOrNull()
+                onProgress(results.toMap())
+            }
+            return distinct.associateWith { results[it] }
+        } finally {
+            futures.values.forEach { if (!it.isDone) it.cancel(true) }
+            (workers as? ThreadPoolExecutor)?.purge()
+        }
     }
 }
 

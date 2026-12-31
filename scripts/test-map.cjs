@@ -399,4 +399,65 @@ async function immediateRegionProjectionTests() {
     delayRoute=null;
     console.log('Immediate region projection tests passed: remove/reorder, retain survivor, clear all, reject late proof.');
 }
-selectionTests().then(viewportTests).then(regionTests).then(strictGeometryTests).then(strictBatchTests).then(immediateRegionProjectionTests).catch(error => { console.error(error); process.exitCode = 1; });
+
+async function independentRouteTests() {
+    const offer = (id, lat, price) => ({pickup:'Rua Independente '+id,dropoff:'Rua Destino '+id,
+        price,pLat:lat,pLng:-46,dLat:lat-.001,dLng:-46.01});
+    const A=offer('A',-23.101,11), B=offer('B',-23.201,22), C=offer('C',-23.301,33);
+    const D=offer('D',-23.401,44);
+    const response = r => ({json: async()=>({routes:[{geometry:{coordinates:[[r.pLng,r.pLat],[r.dLng,r.dLat]]}}]})});
+    const flush=()=>new Promise(resolve=>setImmediate(resolve));
+    const render=rows=>context.updateMultiRouteMap(JSON.stringify(rows));
+    const lineFor=r=>[...activeOverlays].find(l=>l.kind==='line' && l.latlngs?.[0]?.[0]===r.pLat);
+    context.setRegionFilter(false, null, 0, false);
+    render([]);
+    delayRoute=[];
+    render([A,B,C]);
+    assert.equal(delayRoute.length,3,'start all requests concurrently');
+    delayRoute[2](response(C)); await flush();
+    const firstC=lineFor(C); assert(firstC,'C is visible before A and B finish');
+    render([A,B,C]);
+    assert.strictEqual(lineFor(C),firstC,'an unrelated refresh never removes the completed line');
+    render([D,B,C]);
+    assert.strictEqual(lineFor(C),firstC,'new top offer must not erase unrelated completed route');
+    assert.equal(delayRoute.length,4,'retain pending B and cached C instead of re-requesting');
+    delayRoute[1](response(B)); await flush();
+    assert(lineFor(B),'B can finish while replacement D remains pending');
+    delayRoute[0](response(A)); await flush();
+    assert(!lineFor(A),'removed prior offer cannot resurrect after its response');
+    const oldColorC=firstC.options.color;
+    render([C,D,B]);
+    const movedC=lineFor(C);
+    assert(movedC,'reordering reuses completed geometry synchronously');
+    assert.notEqual(movedC.options.color,oldColorC,'moved route uses current card color');
+    const clickCount=selections.length;
+    firstC.events.click();
+    assert.equal(selections.length,clickCount,'replaced old-color layer cannot select');
+    movedC.events.click();
+    assert.equal(selections.at(-1).price,C.price);
+    delayRoute[3](response(D)); await flush();
+    assert(lineFor(D),'replacement finishes without waiting for old A');
+    const unchangedB=lineFor(B), changedC={...C, price:35};
+    render([changedC,D,B]);
+    const repriced=lineFor(changedC);
+    assert(repriced,'price change reuses completed geometry without blanking the line');
+    assert.equal(delayRoute.length,4,'price-only change cannot trigger another street lookup');
+    assert.strictEqual(lineFor(B),unchangedB,'price-only change leaves other routes intact');
+    assert.match(repriced.tooltip,/35,00/);
+    repriced.events.click(); assert.equal(selections.at(-1).price,35,'updated price identifies the live offer');
+    render([]); assert.equal([...activeOverlays].filter(l=>l.kind==='line').length,0);
+    // Bad route response may not delay healthy offers.
+    const E=offer('E',-23.501,55), F=offer('F',-23.601,66);
+    delayRoute=[]; render([E,F]);
+    delayRoute[1](response(F)); await flush();
+    assert(lineFor(F));
+    delayRoute[0]({json: async()=>({routes:[]})}); await flush();
+    assert(lineFor(F) && !lineFor(E),'failure cannot erase another route');
+    const movedF=lineFor(F);
+    render([E,F]);
+    assert.strictEqual(lineFor(F),movedF,'healthy route persists during retry of failed peer');
+    render([]); delayRoute=null;
+    console.log('Independent route tests passed: parallel completion, refresh, replacement, reorder, stale result and isolated failure.');
+}
+
+selectionTests().then(viewportTests).then(regionTests).then(strictGeometryTests).then(strictBatchTests).then(immediateRegionProjectionTests).then(independentRouteTests).catch(error => { console.error(error); process.exitCode = 1; });

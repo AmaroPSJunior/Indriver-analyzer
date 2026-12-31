@@ -31,6 +31,45 @@ class DirectionBatchResolverTest {
         } finally { pool.shutdownNow() }
     }
 
+    @Test fun publishesFastLookupBeforeSlowLookupCanFinish() {
+        val pool = Executors.newFixedThreadPool(2)
+        val coordinator = Executors.newSingleThreadExecutor()
+        val slowStarted = CountDownLatch(1)
+        val releaseSlow = CountDownLatch(1)
+        val fastPublished = CountDownLatch(1)
+        try {
+            val result = coordinator.submit<Map<String, String?>> {
+                DirectionBatchResolver(pool, 3000).resolve(listOf("slow", "fast"), onProgress = { resolved ->
+                    if (resolved["fast"] == "fast" && !resolved.containsKey("slow")) fastPublished.countDown()
+                }) {
+                    if (it == "slow") { slowStarted.countDown(); releaseSlow.await() }
+                    it
+                }
+            }
+            assertTrue(slowStarted.await(1, TimeUnit.SECONDS))
+            assertTrue("fast result published while slow is blocked", fastPublished.await(1, TimeUnit.SECONDS))
+            assertFalse(result.isDone)
+            releaseSlow.countDown()
+            assertEquals(mapOf("slow" to "slow", "fast" to "fast"), result.get(2, TimeUnit.SECONDS))
+        } finally { releaseSlow.countDown(); coordinator.shutdownNow(); pool.shutdownNow() }
+    }
+
+    @Test fun failedLookupDoesNotDelayOrEraseOtherResults() {
+        val pool = Executors.newFixedThreadPool(3)
+        try {
+            val updates = mutableListOf<Map<String, String?>>()
+            val result = DirectionBatchResolver(pool, 1500).resolve(listOf("ok", "failed", "ok"),
+                    onProgress = { updates.add(it) }) {
+                if (it == "failed") error("unavailable")
+                it
+            }
+            assertEquals(mapOf("ok" to "ok", "failed" to null), result)
+            assertTrue(updates.any { it["ok"] == "ok" })
+            assertTrue(updates.any { it.containsKey("failed") && it["failed"] == null })
+            assertEquals(2, updates.size)
+        } finally { pool.shutdownNow() }
+    }
+
     @Test fun failedLookupExpiresAndSuccessfulLookupIsReused() {
         var now = 100L
         val cache = DirectionCoordinateCache<String>(clock = { now }, failureTtlMs = 20)
