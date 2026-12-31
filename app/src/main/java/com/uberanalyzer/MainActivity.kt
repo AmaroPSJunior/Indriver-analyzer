@@ -1868,7 +1868,7 @@ class MainActivity : ThemedActivity() {
         filterWheelDialog?.dismiss()
         filterWheelDialog = FilterWheelDialog(this, "Filtro de valor por km",
             "Escolha o mínimo por quilômetro.\nCorridas abaixo desse valor serão ocultadas.",
-            settingsManager.getMinKmValue().toString().toDouble(), 2, 2.0, true) { value, _ ->
+            FilterWheelState.forFare(settingsManager.getMinKmValue().toString().toDouble())) { value, _ ->
             val minimum = value.toFloat()
             if (!minimum.isFinite() || minimum < 0f) {
                 Toast.makeText(this, "Informe um valor válido.", Toast.LENGTH_SHORT).show()
@@ -1886,7 +1886,7 @@ class MainActivity : ThemedActivity() {
         filterWheelDialog?.dismiss()
         filterWheelDialog = FilterWheelDialog(this, "Região",
             regionCenterMessage(displayedSource),
-            readSavedRegion()?.radiusKm ?: RegionRadiusPolicy.DEFAULT_RADIUS_KM, 3, 5.0, false) { radius, picker ->
+            FilterWheelState.forRegion()) { radius, picker ->
             if (!radius.isFinite() || radius <= 0.0) {
                 Toast.makeText(this, "Informe um raio positivo.", Toast.LENGTH_SHORT).show()
                 false

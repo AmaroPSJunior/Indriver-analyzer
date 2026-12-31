@@ -9,3 +9,14 @@ const region=main.slice(main.indexOf('private fun showRegionRadiusDialog('),main
 assert.match(region,/FilterWheelDialog/);assert.match(region,/commitRegion\(RegionSelection\(center.point, radius\)\)/);
 assert.match(main,/syncFareSwitch\(/);
 console.log('Filter wheel entry points, atomic commit, settings ownership and region commit wiring PASS');
+const fare=main.slice(main.indexOf('private fun showFareMinimumDialog('),main.indexOf('private fun showRegionRadiusDialog('));
+const dialog=read('FilterWheelDialog'), state=read('FilterWheelState');
+assert.match(fare,/FilterWheelState\.forFare\(settingsManager\.getMinKmValue\(\)\.toString\(\)\.toDouble\(\)\)/);
+assert.match(region,/FilterWheelState\.forRegion\(\)/);
+assert.doesNotMatch(region,/readSavedRegion\(\)/);
+assert.match(dialog,/if\s*\(money\)\s*\{[\s\S]*?partWheel\s*=\s*Wheel\(true/);
+assert.match(dialog,/partWheel\?\.refresh\(\)/);
+assert.match(dialog,/action\("Cancelar"\)\s*\{dialog\.dismiss\(\)\}/);
+assert.match(dialog,/action\("Salvar"\)\s*\{\s*if\(onSave\(state\.value\(\),this\)\) dialog\.dismiss\(\)/);
+assert.match(state,/RegionRadiusPolicy\.DEFAULT_RADIUS_KM/);
+console.log('Single-digit fare and single-column region (always 5) wiring PASS');

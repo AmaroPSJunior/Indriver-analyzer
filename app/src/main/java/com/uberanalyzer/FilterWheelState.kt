@@ -1,46 +1,48 @@
 package com.uberanalyzer
 
+import com.uberanalyzer.service.RegionRadiusPolicy
+import com.uberanalyzer.settings.SettingsManager
 import java.math.BigDecimal
 import java.math.RoundingMode
 
 /** Draft only: opening or cancelling never mutates the stored preference. */
-internal class FilterWheelState(original: Double, private val digits: Int, private val fallback: Double) {
-    private val originalValue = original.takeIf { it.isFinite() && it >= 0 } ?: fallback
-    private val base = BigDecimal.valueOf(originalValue)
-    private val scale = maxOf(digits, base.stripTrailingZeros().scale()).coerceAtMost(12)
-    private val modulus = BigDecimal.TEN.pow(scale)
-    private var whole = base.setScale(0, RoundingMode.DOWN)
-    private var part = base.subtract(whole).movePointRight(scale).setScale(0, RoundingMode.DOWN)
-    private var changed = false
+internal class FilterWheelState private constructor(
+    val money: Boolean,
+    private var whole: Int,
+    private var part: Int = 0,
+    val adjustedLegacyValue: Boolean = false
+) {
+    companion object {
+        fun forFare(original: Double): FilterWheelState {
+            val valid = original.takeIf { it.isFinite() && it >= 0.0 }
+                ?: SettingsManager.DEFAULT_MIN_KM.toDouble()
+            val tenths = BigDecimal.valueOf(valid.coerceIn(0.0, 9.9))
+                .movePointRight(1).setScale(0, RoundingMode.HALF_UP).intValueExact()
+            return FilterWheelState(true, tenths / 10, tenths % 10, original != tenths / 10.0)
+        }
+
+        // Each opening starts at five, even when editing an already-active region.
+        fun forRegion() = FilterWheelState(false, RegionRadiusPolicy.DEFAULT_RADIUS_KM.toInt())
+    }
+
+    private val minWhole = if (money) 0 else 1
+    private val maxWhole = if (money) 9 else 15
 
     fun step(fraction: Boolean, delta: Int) {
-        if (delta == 0) return
-        val beforeWhole = whole
-        val beforePart = part
         if (fraction) {
-            part = part.add(BigDecimal.valueOf(delta.toLong())).remainder(modulus)
-            if (part.signum() < 0) part = part.add(modulus)
-        } else whole = whole.add(BigDecimal.valueOf(delta.toLong())).max(BigDecimal.ZERO)
-        if (!whole.add(part.movePointLeft(scale)).toDouble().isFinite()) {
-            whole = beforeWhole; part = beforePart; return
+            if (money) part = Math.floorMod(part.toLong() + delta, 10L).toInt()
+        } else {
+            whole = (whole.toLong() + delta).coerceIn(minWhole.toLong(), maxWhole.toLong()).toInt()
         }
-        if (whole != beforeWhole || part != beforePart) changed = true
     }
 
-    fun value(): Double = if (!changed) originalValue else whole.add(part.movePointLeft(scale)).toDouble()
-    fun fractionDigits() = scale
+    fun value(): Double = if (money) (whole * 10 + part) / 10.0 else whole.toDouble()
+
     fun label(fraction: Boolean, offset: Int): String {
-        if (fraction) {
-            var n = part.add(BigDecimal.valueOf(offset.toLong())).remainder(modulus)
-            if (n.signum() < 0) n = n.add(modulus)
-            return n.toPlainString().padStart(scale, '0')
-        }
-        val n = whole.add(BigDecimal.valueOf(offset.toLong()))
-        if (n.signum() < 0) return ""
-        return n.toPlainString()
+        if (fraction) return if (money) Math.floorMod(part.toLong() + offset, 10L).toString() else ""
+        val n = whole.toLong() + offset
+        return if (n in minWhole.toLong()..maxWhole.toLong()) n.toString() else ""
     }
-    fun formatted(): String = BigDecimal.valueOf(value()).stripTrailingZeros().let {
-        if (it.scale() in -8..12) it.setScale(maxOf(digits, it.scale()), RoundingMode.UNNECESSARY).toPlainString()
-        else it.toString()
-    }.replace('.', ',')
+
+    fun formatted(): String = if (money) "$whole,${part}0" else whole.toString()
 }
