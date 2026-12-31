@@ -59,3 +59,32 @@ internal object CapturePreviewWatch {
         else if (owner === currentOwner) owner = null
     }
 }
+
+/** A newer visual observation invalidates older gesture evidence even inside
+ * RideSelection's ordinary freshness tolerance. Only fresh independently admitted
+ * action proof—not a preview—can re-enable actions. */
+internal class PreviewActionGate {
+    @Volatile private var blocked = false
+    @Volatile private var invalidatedAt = 0L
+
+    fun invalidate(observedAt: Long) {
+        blocked = true
+        invalidatedAt = maxOf(invalidatedAt, observedAt)
+    }
+
+    fun admit(observedAt: Long): Boolean {
+        if (observedAt < invalidatedAt) return false
+        blocked = false
+        return true
+    }
+
+    fun canUseProof(observedAt: Long): Boolean = !blocked && observedAt >= invalidatedAt
+}
+
+/** A removal-only delta can advance the capture clock, but it does not extend
+ * or cancel the preview's independent display deadline. */
+internal class CapturePreviewExpiry {
+    private var token = 0L
+    fun begin(): Long = ++token
+    fun canExpire(expected: Long, previewActive: Boolean): Boolean = previewActive && expected == token
+}

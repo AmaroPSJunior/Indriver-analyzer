@@ -85,6 +85,33 @@ class CapturePreviewPolicyTest {
         } finally { CapturePreviewWatch.set(first,false); CapturePreviewWatch.set(second,false) }
     }
 
+    @Test fun newerPreviewInvalidatesActionableOldQueueEvenWithinOrdinaryFreshnessTolerance() {
+        val gate = PreviewActionGate()
+        val oldCapture = 1000L
+        val preview = 1100L
+        assertTrue(gate.admit(oldCapture))
+        assertTrue(gate.canUseProof(oldCapture))
+        assertTrue(RideSelection.isFresh(oldCapture,1200L,preview))
+        gate.invalidate(preview)
+        assertFalse("old row cannot authorize swipe or outline",gate.canUseProof(oldCapture))
+        assertFalse("preview itself cannot grant permission",gate.canUseProof(preview))
+        assertFalse(gate.admit(oldCapture))
+        assertTrue(gate.admit(preview))
+        assertTrue(gate.canUseProof(preview))
+        assertFalse(gate.canUseProof(oldCapture))
+    }
+
+    @Test fun pruneDeltaCannotExtendPreviewAndFinalCannotBeExpired() {
+        val expiry = CapturePreviewExpiry()
+        val first = expiry.begin()
+        // A removal-only delta changes capture time, not this independent token.
+        assertTrue(expiry.canExpire(first,previewActive=true))
+        assertFalse(expiry.canExpire(first,previewActive=false))
+        val next = expiry.begin()
+        assertFalse(expiry.canExpire(first,previewActive=true))
+        assertTrue(expiry.canExpire(next,previewActive=true))
+    }
+
     @Test fun staleOrUncertainPreviewNeverPublishes() {
         fun allowed(now:Long=1200L, invalidated:Long=1000L, epoch:Long=5L, active:Boolean=true,
             window:Boolean=true, gesture:Boolean=false, selection:Boolean=false) =

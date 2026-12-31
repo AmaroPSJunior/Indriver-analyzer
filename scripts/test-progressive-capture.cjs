@@ -15,7 +15,16 @@ assert.doesNotMatch(preview,/processInDriverRides\(|publishScan\(|dispatchGestur
 assert.doesNotMatch(preview,/sendEmptyProjection\(/);
 assert.match(main,/latestCapturePreview/);
 assert.match(main,/if \(latestCapturePreview\) return@runOnUiThread/);
-assert.match(main,/latestCapturePreview && latestCaptureAt == capture && latestCaptureGeneration == captureGen/);
+assert.match(main,/capturePreviewExpiry\.canExpire\(expiryToken, latestCapturePreview\)/);
+assert.match(preview,/previewActionGate\.invalidate\(observedAt\)/);
+assert.match(preview,/recentActionable = false\s+recentFareActionable = false/);
+assert.match(preview,/regionCapture = null/);
+for (let name of ['performSwipeHideItem','tryDismissRegion','showRegionProjection','requestHideRide','requestOpenRide']) {
+  const start=service.indexOf('fun '+name+'(');
+  assert(start>=0);
+  assert.match(service.slice(start,start+2200),/previewActionGate\.canUseProof\(/);
+}
+assert.match(main,/captureAt != latestCaptureAt/);
 assert.match(main,/fun onRouteDrawn\(/);
 assert.match(main,/phase=route_drawn/);
 assert.match(service,/scheduleVisualProbe\(\)\s+if \(isTaskPending\)/);

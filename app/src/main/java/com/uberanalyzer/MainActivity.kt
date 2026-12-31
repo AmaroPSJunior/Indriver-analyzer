@@ -106,6 +106,7 @@ class MainActivity : ThemedActivity() {
     private var latestCaptureGeneration = 0L
     private var latestCaptureVisualOnly = false
     private var latestCapturePreview = false
+    private val capturePreviewExpiry = com.uberanalyzer.service.CapturePreviewExpiry()
     private data class CardsRenderState(val routes: List<RouteData>, val layout: String, val palette: UiDesign.Palette,
         val minimized: Boolean, val photo: Boolean, val name: Boolean, val metrics: Boolean,
         val minKm: Float, val alertKm: Float)
@@ -327,7 +328,7 @@ class MainActivity : ThemedActivity() {
                 regionGestureCaptureAt = 0L
                 regionLastOfferAt = if (retained.isEmpty()) 0L else android.os.SystemClock.elapsedRealtime()
                 displayRoutesOnMap(retained, allowCached = false)
-                if (capturePreview) scheduleCapturePreviewExpiry(capture, captureGen)
+                if (capturePreview) scheduleCapturePreviewExpiry(capture)
                 return
             }
             // A verified empty result clears stale routes; transient, unverified reads do not.
@@ -342,7 +343,7 @@ class MainActivity : ThemedActivity() {
             regionGestureCaptureAt = if (visualOnly || directionPartial || capturePreview) 0L else intent?.getLongExtra("region_capture_at", 0L) ?: 0L
             regionLastOfferAt = if (visualOnly || routesList.isEmpty()) 0L else android.os.SystemClock.elapsedRealtime()
             displayRoutesOnMap(routesList, allowCached = verifiedTarget == null && !confirmedEmpty && !visualOnly && !capturePreview)
-            if (capturePreview) scheduleCapturePreviewExpiry(capture, captureGen)
+            if (capturePreview) scheduleCapturePreviewExpiry(capture)
             if (visualOnly && capture > 0L) {
                 // This corroborated display is provisional, not a confirmed empty screen or a gesture proof.
                 val expiresIn = (capture + 5000L - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L)
@@ -357,11 +358,12 @@ class MainActivity : ThemedActivity() {
         }
     }
 
-    private fun scheduleCapturePreviewExpiry(capture: Long, captureGen: Long) {
+    private fun scheduleCapturePreviewExpiry(capture: Long) {
         if (capture <= 0L) return
+        val expiryToken = capturePreviewExpiry.begin()
         val expiresIn = (capture + 5000L - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L)
         regionProjectionHandler.postDelayed({
-            if (!isDestroyed && !isFinishing && latestCapturePreview && latestCaptureAt == capture && latestCaptureGeneration == captureGen) {
+            if (!isDestroyed && !isFinishing && capturePreviewExpiry.canExpire(expiryToken, latestCapturePreview)) {
                 latestCapturePreview = false
                 regionGestureCaptureAt = 0L
                 regionLastOfferAt = 0L
@@ -849,10 +851,10 @@ class MainActivity : ThemedActivity() {
             }
 
             @android.webkit.JavascriptInterface
-            fun onRouteDrawn(generation: Long, position: Int) {
+            fun onRouteDrawn(generation: Long, captureAt: Long, position: Int) {
                 runOnUiThread {
                     if (isDestroyed || isFinishing || webView.url != MAP_PAGE_URL ||
-                        generation != latestCaptureGeneration || position !in 0..3 || latestCaptureAt <= 0L) return@runOnUiThread
+                        generation != latestCaptureGeneration || captureAt != latestCaptureAt || position !in 0..3 || captureAt <= 0L) return@runOnUiThread
                     Log.d("AnalyzerTiming", "gen=$generation phase=route_drawn position=$position elapsed_ms=${android.os.SystemClock.elapsedRealtime() - latestCaptureAt}")
                 }
             }
@@ -1401,7 +1403,7 @@ class MainActivity : ThemedActivity() {
                                     entry.drawReported = true;
                                     var current = allRoutesData[idx];
                                     if (current && current.captureGeneration && AndroidBridge.onRouteDrawn)
-                                        AndroidBridge.onRouteDrawn(current.captureGeneration, idx);
+                                        AndroidBridge.onRouteDrawn(current.captureGeneration, current.captureAt, idx);
                                 }
                                 entry.reportDrawn = reportDrawn;
                                 nextEntries[idx] = entry;
@@ -2209,6 +2211,7 @@ class MainActivity : ThemedActivity() {
         nextMapRetryAt = Long.MAX_VALUE
         val generation = ++routeRenderGeneration
         val timingGeneration = latestCaptureGeneration
+        val timingCaptureAt = latestCaptureAt
         val wanted = inputs.flatMap { item ->
             if (region != null && (item.pickup.isBlank() || item.dropoff.isBlank() ||
                     RideAddressParser.isApproximate(item.pickup) || RideAddressParser.isApproximate(item.dropoff))) emptyList()
@@ -2252,6 +2255,7 @@ class MainActivity : ThemedActivity() {
                     put("dropoff", item.dropoff)
                     put("price", item.price)
                     put("captureGeneration", timingGeneration)
+                    put("captureAt", timingCaptureAt)
                     if (region != null) put("regionId", JSONArray().put(item.pickup).put(item.dropoff).put(item.price)
                         .put(pickup?.lat).put(pickup?.lng).put(dropoff?.lat).put(dropoff?.lng).toString())
                     if (region != null) put("sourceIndex", index)
