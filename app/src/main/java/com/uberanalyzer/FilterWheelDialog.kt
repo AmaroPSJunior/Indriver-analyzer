@@ -31,6 +31,11 @@ internal class FilterWheelDialog(
     private val state = FilterWheelState(initial,digits,fallback)
     private val dialog = Dialog(activity)
     private fun dp(v: Int) = (v * activity.resources.displayMetrics.density).toInt()
+    private fun dialogWidth(): Int {
+        val pane=activity.window.decorView.width.takeIf{it>0} ?: activity.resources.displayMetrics.widthPixels
+        return minOf(dp(420),(pane-dp(20)).coerceAtLeast(dp(200)))
+    }
+    private val fractionLabel = if(money && state.fractionDigits()==2) "Centavos" else "Decimais"
     private fun label(text: String, size: Float, color: Int = palette.text, bold: Boolean = false) =
         TextView(activity).apply {
             this.text=text; textSize=size; setTextColor(color)
@@ -63,13 +68,13 @@ internal class FilterWheelDialog(
             addView(wheel,LinearLayout.LayoutParams(-1,dp(126)))
         }
         wholeWheel=Wheel(false,if(money) "Reais" else "Quilômetros")
-        partWheel=Wheel(true,if(money) "Centavos" else "Milésimos")
+        partWheel=Wheel(true,fractionLabel)
         if(money) columns.addView(label("R$",14f,palette.secondary),LinearLayout.LayoutParams(-2,-1).apply{topMargin=dp(22);rightMargin=dp(4)})
         val pickers = LinearLayout(activity).apply {
             orientation=LinearLayout.HORIZONTAL; gravity=Gravity.CENTER
             addView(col(if(money) "Reais" else "Quilômetros",wholeWheel),LinearLayout.LayoutParams(0,-2,1f))
             addView(label(",",20f,palette.accent,true).apply {gravity=Gravity.CENTER},LinearLayout.LayoutParams(dp(16),dp(126)).apply{topMargin=dp(22)})
-            addView(col(if(money) "Centavos" else "Decimais",partWheel),LinearLayout.LayoutParams(0,-2,1f))
+            addView(col(fractionLabel,partWheel),LinearLayout.LayoutParams(0,-2,1f))
         }
         val selectedRow=View(activity).apply {
             background=UiDesign.rounded(activity,android.graphics.Color.TRANSPARENT,7,palette.accent,2)
@@ -79,7 +84,7 @@ internal class FilterWheelDialog(
         columns.addView(FrameLayout(activity).apply {
             addView(pickers,FrameLayout.LayoutParams(-1,-2))
             addView(selectedRow,FrameLayout.LayoutParams(-1,dp(42)).apply {topMargin=dp(64)})
-        },LinearLayout.LayoutParams(0,-2,1f))
+        },LinearLayout.LayoutParams(minOf(dp(198),(dialogWidth()-dp(110)).coerceAtLeast(dp(96))),-2))
         columns.addView(label(if(money) "/km" else "km",14f,palette.secondary),LinearLayout.LayoutParams(-2,-1).apply{topMargin=dp(22);leftMargin=dp(4)})
         panel.addView(columns)
         panel.addView(label("Deslize os números para ajustar",12f,palette.secondary).apply{gravity=Gravity.CENTER},LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(7)})
@@ -104,8 +109,7 @@ internal class FilterWheelDialog(
         dialog.show()
         dialog.window?.apply {
             setBackgroundDrawable(ColorDrawable(android.graphics.Color.TRANSPARENT))
-            val pane=activity.window.decorView.width.takeIf{it>0} ?: activity.resources.displayMetrics.widthPixels
-            setLayout(minOf(dp(420),(pane-dp(20)).coerceAtLeast(dp(200))),ViewGroup.LayoutParams.WRAP_CONTENT)
+            setLayout(dialogWidth(),ViewGroup.LayoutParams.WRAP_CONTENT)
             setDimAmount(.60f)
         }
     }
@@ -151,8 +155,8 @@ internal class FilterWheelDialog(
             info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD);info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD)
         }
         override fun performAccessibilityAction(action:Int,args:android.os.Bundle?):Boolean=when(action){
-            AccessibilityNodeInfo.ACTION_SCROLL_FORWARD->{move(1);true}
-            AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD->{move(-1);true}
+            AccessibilityNodeInfo.ACTION_SCROLL_FORWARD->{move(1);announceForAccessibility(contentDescription);true}
+            AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD->{move(-1);announceForAccessibility(contentDescription);true}
             else->super.performAccessibilityAction(action,args)
         }
     }
