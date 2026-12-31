@@ -21,36 +21,35 @@ internal class FilterWheelDialog(
     private val activity: Activity,
     title: String,
     description: String,
-    initial: Double,
-    digits: Int,
-    fallback: Double,
-    private val money: Boolean,
+    private val state: FilterWheelState,
     private val onSave: (Double, FilterWheelDialog) -> Boolean
 ) {
     private val palette = UiDesign.palette(activity)
-    private val state = FilterWheelState(initial,digits,fallback)
+    private val money = state.money
     private val dialog = Dialog(activity)
     private fun dp(v: Int) = (v * activity.resources.displayMetrics.density).toInt()
     private fun dialogWidth(): Int {
         val pane=activity.window.decorView.width.takeIf{it>0} ?: activity.resources.displayMetrics.widthPixels
         return minOf(dp(420),(pane-dp(20)).coerceAtLeast(dp(200)))
     }
-    private val fractionLabel = if(money && state.fractionDigits()==2) "Centavos" else "Decimais"
+    private val fractionLabel = "Décimos"
     private fun label(text: String, size: Float, color: Int = palette.text, bold: Boolean = false) =
         TextView(activity).apply {
             this.text=text; textSize=size; setTextColor(color)
             if (bold) typeface=Typeface.DEFAULT_BOLD
             gravity=Gravity.CENTER_VERTICAL
         }
-    private val detail=label(description,13f,palette.secondary)
+    private fun descriptionText(text: String) = if (state.adjustedLegacyValue)
+        "$text\nO valor anterior não cabe no novo seletor; a alteração só será aplicada ao salvar." else text
+    private val detail=label(descriptionText(description),13f,palette.secondary)
     private val amount=label("",24f,palette.accent,true).apply { gravity=Gravity.CENTER }
     private lateinit var wholeWheel: Wheel
-    private lateinit var partWheel: Wheel
+    private var partWheel: Wheel? = null
     private fun refresh() {
         amount.text=(if(money) "R$ " else "")+state.formatted()+(if(money) "/km" else " km")
-        wholeWheel.refresh();partWheel.refresh()
+        wholeWheel.refresh();partWheel?.refresh()
     }
-    fun setDescription(text: String) { detail.text=text }
+    fun setDescription(text: String) { detail.text=descriptionText(text) }
     init {
         dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
         val panel=LinearLayout(activity).apply {
@@ -68,13 +67,15 @@ internal class FilterWheelDialog(
             addView(wheel,LinearLayout.LayoutParams(-1,dp(126)))
         }
         wholeWheel=Wheel(false,if(money) "Reais" else "Quilômetros")
-        partWheel=Wheel(true,fractionLabel)
         if(money) columns.addView(label("R$",14f,palette.secondary),LinearLayout.LayoutParams(-2,-1).apply{topMargin=dp(22);rightMargin=dp(4)})
         val pickers = LinearLayout(activity).apply {
             orientation=LinearLayout.HORIZONTAL; gravity=Gravity.CENTER
             addView(col(if(money) "Reais" else "Quilômetros",wholeWheel),LinearLayout.LayoutParams(0,-2,1f))
-            addView(label(",",20f,palette.accent,true).apply {gravity=Gravity.CENTER},LinearLayout.LayoutParams(dp(16),dp(126)).apply{topMargin=dp(22)})
-            addView(col(fractionLabel,partWheel),LinearLayout.LayoutParams(0,-2,1f))
+            if (money) {
+                partWheel=Wheel(true,fractionLabel)
+                addView(label(",",20f,palette.accent,true).apply {gravity=Gravity.CENTER},LinearLayout.LayoutParams(dp(16),dp(126)).apply{topMargin=dp(22)})
+                addView(col(fractionLabel,checkNotNull(partWheel)),LinearLayout.LayoutParams(0,-2,1f))
+            }
         }
         val selectedRow=View(activity).apply {
             background=UiDesign.rounded(activity,android.graphics.Color.TRANSPARENT,7,palette.accent,2)
@@ -84,7 +85,7 @@ internal class FilterWheelDialog(
         columns.addView(FrameLayout(activity).apply {
             addView(pickers,FrameLayout.LayoutParams(-1,-2))
             addView(selectedRow,FrameLayout.LayoutParams(-1,dp(42)).apply {topMargin=dp(64)})
-        },LinearLayout.LayoutParams(minOf(dp(198),(dialogWidth()-dp(110)).coerceAtLeast(dp(96))),-2))
+        },LinearLayout.LayoutParams(minOf(dp(if(money) 198 else 91),(dialogWidth()-dp(110)).coerceAtLeast(dp(96))),-2))
         columns.addView(label(if(money) "/km" else "km",14f,palette.secondary),LinearLayout.LayoutParams(-2,-1).apply{topMargin=dp(22);leftMargin=dp(4)})
         panel.addView(columns)
         panel.addView(label("Deslize os números para ajustar",12f,palette.secondary).apply{gravity=Gravity.CENTER},LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(7)})
