@@ -1,0 +1,1 @@
+- Mantém os contornos das corridas que continuam comprovadas na lista, enquanto outras são removidas ou analisadas.

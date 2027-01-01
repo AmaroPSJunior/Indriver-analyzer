@@ -131,4 +131,31 @@ class FareDismissEvidenceTest {
         assertFalse(FareDismissEvidence.freshForDirectAction(1000, 1100, 1000, 7, 8, 12, 12))
         assertFalse(FareDismissEvidence.freshForDirectAction(1000, 1100, 1000, 7, 7, 12, 13))
     }
+
+    @Test fun overlayStablePrefixSurvivesClippedReplacementUntilEnrichment() {
+        val a = row(0, 3.5)
+        val b = row(1, 4.2)
+        val c = row(2, 3.8)
+        val replacement = row(2, 4.8, label = "replacement", fare = 25.0)
+            .copy(dropoffAddress = "", farePositionVerified = false)
+        val ledger = com.uberanalyzer.overlay.BorderProjectionLedger()
+        val scope = com.uberanalyzer.overlay.BorderProjectionLedger.Scope(7,
+            com.uberanalyzer.overlay.BorderProjectionLedger.Box(0, 0, 400, 700), "no-filters")
+        fun evidence(ride: InDriverRide, slot: Int) = com.uberanalyzer.overlay.BorderProjectionLedger.Evidence(
+            com.uberanalyzer.overlay.BorderProjectionLedger.Identity(
+                RideSelection.normalize(ride.pickupAddress), RideSelection.normalize(ride.dropoffAddress),
+                kotlin.math.round(ride.price * 100).toLong()), ride.regionOriginalRowIndex, slot,
+            com.uberanalyzer.overlay.BorderProjectionLedger.Box(ride.screenPriceLeft!!,
+                ride.screenPriceTop!!, ride.screenPriceRight!!, ride.screenPriceBottom!!))
+        ledger.replace(scope, listOf(a,b,c).mapIndexed { i,r -> evidence(r,i) }, 1000, 1050)
+        val observed = listOf(a,b,replacement)
+        val prefix = FareDismissEvidence.completePrefix(FareDismissEvidence.verifiedRows(observed))
+        assertEquals(listOf(a,b), prefix)
+        val eligible = CapturePreviewPolicy.valueEligible(prefix, false, 3.0, false, 0.0)
+        assertEquals(listOf(a,b), eligible)
+        val survivors = ledger.retain(scope, eligible.mapIndexed { i,r -> evidence(r,i) }, 3000, 3050)
+        assertEquals(listOf(0,1), survivors.markers.map { it.slot })
+        assertEquals(listOf(evidence(a,0).identity,evidence(b,1).identity),
+            ledger.expire(5501).markers.map { it.evidence.identity })
+    }
 }

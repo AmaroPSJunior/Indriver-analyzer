@@ -49,7 +49,7 @@ check('region cards and map are pruned to identical latest order before waiting 
 check('region overlay is bound to verified projection', () => {
   assert.match(service,/fun showRegionProjection\(/);
   assert.match(main,/showRegionProjection\(/);
-  assert.match(service,/if \(RegionDismissSession\.needsVisualScan\) .*RideBorderOverlay\.clear\(\)/);
+  assert.match(service,/if \(RegionDismissSession\.needsVisualScan\) \{\s+if \(recentVisualPositions\) retainOverlayForCurrentProof/);
 });
 check('phase timing avoids address or passenger details', () => {
   assert.match(service,/AnalyzerTiming/);
