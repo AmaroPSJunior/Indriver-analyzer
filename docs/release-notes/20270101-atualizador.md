@@ -1,0 +1,1 @@
+- Veja o que há de novo antes de baixar uma atualização, com as melhorias organizadas por tópicos.
