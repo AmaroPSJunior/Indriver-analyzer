@@ -30,7 +30,7 @@ assert.match(main,/if \(visualOnly && \(settingsManager\.getDestinationDirection
 assert.match(main,/suppressProvisional = latestCaptureVisualOnly && \(directionEnabled \|\| regionCommitted != null\)/);
 console.log('No stale gestures, stale overlays, false empties or async provisional proof: PASS');
 
-assert.match(svc,/if \(!recentActionable && recentVisualPositions\) \{[\s\S]*?RideBorderOverlay\.clear\(\)/);
+assert.match(svc,/if \(!recentActionable && recentVisualPositions\) recentVisualPositions = false/);
 assert.match(main,/renderCardsUi\(limited, notifyProfit = !latestCaptureVisualOnly/);
 
 const fare = svc.slice(svc.indexOf('private fun tryFreshFareOnly('), svc.indexOf('private fun visualCompletePrefix('));

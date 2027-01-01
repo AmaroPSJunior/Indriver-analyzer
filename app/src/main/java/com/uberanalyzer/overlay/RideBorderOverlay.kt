@@ -26,54 +26,108 @@ object RideBorderOverlay {
     private var manager: WindowManager? = null
     private var view: BorderView? = null
     private var owner: AccessibilityService? = null
-    private var generation = 0L
+    private var ledgerOwner: AccessibilityService? = null
+    private var ledger = BorderProjectionLedger()
+    private val expire: Runnable = Runnable {
+        val service = ledgerOwner ?: return@Runnable
+        applySnapshot(service, ledger.expire(SystemClock.elapsedRealtime()), 0L, 0L)
+    }
 
-    fun show(service: AccessibilityService, rides: List<InDriverRide>, window: Rect?, captureGeneration: Long = 0L, captureAt: Long = 0L) {
-        handler.post {
-            if (window == null || window.isEmpty || rides.isEmpty()) {
+    private fun onMain(action: () -> Unit) {
+        if (Looper.myLooper() == handler.looper) action() else handler.post { action() }
+    }
+
+    private fun selectOwner(service: AccessibilityService) {
+        if (ledgerOwner !== service) {
+            detachWindow()
+            ledger = BorderProjectionLedger()
+            ledgerOwner = service
+        }
+    }
+
+    private fun box(rect: Rect) = BorderProjectionLedger.Box(rect.left, rect.top, rect.right, rect.bottom)
+
+    private fun evidence(ride: InDriverRide, slot: Int?): BorderProjectionLedger.Evidence? {
+        val left = ride.screenPriceLeft ?: return null
+        val top = ride.screenPriceTop ?: return null
+        val right = ride.screenPriceRight ?: return null
+        val bottom = ride.screenPriceBottom ?: return null
+        val identity = if (com.uberanalyzer.service.RideCaptureRecovery.hasBothAddresses(ride) &&
+            ride.regionIdentityUnique && ride.price.isFinite() && ride.price > 0.0)
+            BorderProjectionLedger.Identity(com.uberanalyzer.service.RideSelection.normalize(ride.pickupAddress),
+                com.uberanalyzer.service.RideSelection.normalize(ride.dropoffAddress),
+                kotlin.math.round(ride.price * 100).toLong()) else null
+        return BorderProjectionLedger.Evidence(identity, ride.regionOriginalRowIndex, slot,
+            BorderProjectionLedger.Box(left, top, right, bottom))
+    }
+
+    fun show(service: AccessibilityService, rides: List<InDriverRide>, window: Rect?, captureGeneration: Long,
+        captureAt: Long, windowId: Int, filterKey: String) {
+        onMain {
+            if (window == null || window.isEmpty) {
                 clearOnMain()
-                return@post
+                return@onMain
             }
-            val markers = rides.mapIndexedNotNull { index, ride ->
-                val left = ride.screenPriceLeft ?: return@mapIndexedNotNull null
-                val top = ride.screenPriceTop ?: return@mapIndexedNotNull null
-                val right = ride.screenPriceRight ?: return@mapIndexedNotNull null
-                val bottom = ride.screenPriceBottom ?: return@mapIndexedNotNull null
-                val priceBounds = Rect(left, top, right, bottom)
-                if (priceBounds.isEmpty || !Rect.intersects(window, priceBounds)) return@mapIndexedNotNull null
-                Marker(priceBounds, Color.parseColor(MainActivity.ROUTE_COLORS[index % MainActivity.ROUTE_COLORS.size]))
+            selectOwner(service)
+            val now = SystemClock.elapsedRealtime()
+            val scope = BorderProjectionLedger.Scope(windowId, box(window), filterKey)
+            val rows = rides.mapIndexedNotNull { index, ride -> evidence(ride, index) }
+            applySnapshot(service, ledger.replace(scope, rows, captureAt, now), captureGeneration, captureAt)
+        }
+    }
+
+    /** A current, independently verified original prefix can refresh a subset
+     * before the whole projection is ready. Never create a border for an unconfirmed
+     * map slot, and never recycle the window merely because another row disappeared. */
+    fun retain(service: AccessibilityService, rides: List<InDriverRide>?, window: Rect,
+        captureGeneration: Long, captureAt: Long, windowId: Int, filterKey: String, asyncFilter: Boolean) {
+        onMain {
+            selectOwner(service)
+            val now = SystemClock.elapsedRealtime()
+            val scope = BorderProjectionLedger.Scope(windowId, box(window), filterKey)
+            val rows = rides?.mapIndexedNotNull { index, ride -> evidence(ride, if (asyncFilter) null else index) }
+            applySnapshot(service, ledger.retain(scope, rows, captureAt, now), captureGeneration, captureAt)
+        }
+    }
+
+    private fun applySnapshot(service: AccessibilityService, snapshot: BorderProjectionLedger.Snapshot,
+        captureGeneration: Long, captureAt: Long) {
+        handler.removeCallbacks(expire)
+        val scope = snapshot.scope
+        val current = snapshot.markers.map { marker ->
+            val b = marker.evidence.box
+            Marker(Rect(b.left, b.top, b.right, b.bottom),
+                Color.parseColor(MainActivity.ROUTE_COLORS[marker.slot % MainActivity.ROUTE_COLORS.size]))
+        }
+        if (scope == null || current.isEmpty()) {
+            detachWindow()
+            return
+        }
+        try {
+            if (owner !== service || view == null) {
+                detachWindow()
+                manager = service.getSystemService(android.content.Context.WINDOW_SERVICE) as WindowManager
+                view = BorderView(service)
+                manager?.addView(view, WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT
+                ).apply {
+                    gravity = android.view.Gravity.TOP or android.view.Gravity.START
+                    setTitle(WINDOW_TITLE)
+                })
+                owner = service
             }
-            if (markers.isEmpty()) {
-                clearOnMain()
-                return@post
-            }
-            try {
-                if (owner !== service || view == null) {
-                    clearOnMain()
-                    manager = service.getSystemService(android.content.Context.WINDOW_SERVICE) as WindowManager
-                    view = BorderView(service)
-                    manager?.addView(view, WindowManager.LayoutParams(
-                        WindowManager.LayoutParams.MATCH_PARENT,
-                        WindowManager.LayoutParams.MATCH_PARENT,
-                        WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                        PixelFormat.TRANSLUCENT
-                    ).apply {
-                        gravity = android.view.Gravity.TOP or android.view.Gravity.START
-                        setTitle(WINDOW_TITLE)
-                    })
-                    owner = service
-                }
-                view?.update(Rect(window), markers, captureGeneration, captureAt)
-                val thisGeneration = ++generation
-                handler.postDelayed({
-                    if (generation == thisGeneration) clearOnMain()
-                }, 4500L)
-            } catch (_: Exception) {
-                clearOnMain()
-            }
+            val b = scope.bounds
+            view?.update(Rect(b.left, b.top, b.right, b.bottom), current, captureGeneration, captureAt)
+            val deadline = snapshot.markers.minOf { it.expiresAt }
+            handler.postDelayed(expire, (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(1L))
+        } catch (_: Exception) {
+            clearOnMain()
         }
     }
 
@@ -98,10 +152,24 @@ object RideBorderOverlay {
         clearOnMain()
     }
 
-    fun clear() { handler.post { clearOnMain() } }
+    fun clear() { onMain { clearOnMain() } }
+
+    fun release(service: AccessibilityService) {
+        onMain {
+            if (ledgerOwner === service) {
+                clearOnMain()
+                ledgerOwner = null
+            }
+        }
+    }
 
     private fun clearOnMain() {
-        ++generation
+        handler.removeCallbacks(expire)
+        ledger.clear(SystemClock.elapsedRealtime())
+        detachWindow()
+    }
+
+    private fun detachWindow() {
         try { view?.let { manager?.removeViewImmediate(it) } } catch (_: Exception) {}
         view = null
         manager = null
