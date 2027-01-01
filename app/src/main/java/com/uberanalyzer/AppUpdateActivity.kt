@@ -34,6 +34,7 @@ import androidx.core.content.FileProvider
 import com.uberanalyzer.update.AppRelease
 import com.uberanalyzer.update.DownloadQueryGate
 import com.uberanalyzer.update.ReleaseClient
+import com.uberanalyzer.update.ReleaseNotes
 import com.uberanalyzer.update.ReleasePolicy
 import com.uberanalyzer.update.UpdateRecoveryPolicy
 import com.uberanalyzer.update.UpdateRecoveryPolicy.ExternalPhase
@@ -82,6 +83,9 @@ class AppUpdateActivity : ThemedActivity() {
     private lateinit var newVersionColumn: LinearLayout
     private lateinit var versionDivider: View
     private lateinit var sizeLabel: TextView
+    private lateinit var releaseNotesSection: LinearLayout
+    private lateinit var releaseNotesVersion: TextView
+    private lateinit var releaseNotesText: TextView
     private lateinit var progressRow: LinearLayout
     private lateinit var progress: ProgressBar
     private lateinit var percentLabel: TextView
@@ -230,6 +234,23 @@ class AppUpdateActivity : ThemedActivity() {
         card.addView(versions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(22) })
         sizeLabel = label("", 13f, palette.secondary).apply { gravity = Gravity.CENTER }
         card.addView(sizeLabel, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
+
+        releaseNotesSection = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = UiDesign.rounded(this@AppUpdateActivity, screenColor, 14)
+            visibility = View.GONE
+            addView(label("O que há de novo", 18f, palette.text, true).apply {
+                markHeading(this)
+            }, LinearLayout.LayoutParams(-1, -2))
+            releaseNotesVersion = label("", 13f, greenText, true)
+            addView(releaseNotesVersion, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(5) })
+            releaseNotesText = label("", 15f, palette.text).apply {
+                setLineSpacing(dp(5).toFloat(), 1f)
+            }
+            addView(releaseNotesText, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        }
+        card.addView(releaseNotesSection, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
 
         progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
@@ -475,6 +496,13 @@ class AppUpdateActivity : ThemedActivity() {
         sizeLabel.visibility = if (!tag.isNullOrBlank() && size > 0) View.VISIBLE else View.GONE
         val downloadSize = if (size > 0) android.text.format.Formatter.formatShortFileSize(this, size) else ""
         if (sizeLabel.text.toString() != downloadSize) sizeLabel.text = downloadSize
+        releaseNotesSection.visibility = if (phase == Phase.AVAILABLE && candidate != null) View.VISIBLE else View.GONE
+        val notesVersion = if (releaseNotesSection.visibility == View.VISIBLE)
+            candidate?.tag?.let { "Versão ${versionLabel(it)}" }.orEmpty() else ""
+        val notes = if (releaseNotesSection.visibility == View.VISIBLE)
+            candidate?.notes ?: ReleaseNotes.UNAVAILABLE else ""
+        if (releaseNotesVersion.text.toString() != notesVersion) releaseNotesVersion.text = notesVersion
+        if (releaseNotesText.text.toString() != notes) releaseNotesText.text = notes
         val detail = if (phase == Phase.AVAILABLE) "Seus dados são mantidos." else message
         status.visibility = if (detail.isBlank()) View.GONE else View.VISIBLE
         if (status.text.toString() != detail) status.text = detail

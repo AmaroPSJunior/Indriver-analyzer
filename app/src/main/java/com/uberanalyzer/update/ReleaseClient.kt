@@ -4,7 +4,7 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 
-internal data class AppRelease(val tag: String, val url: String, val size: Long, val digest: String)
+internal data class AppRelease(val tag: String, val url: String, val size: Long, val digest: String, val notes: String? = null)
 
 internal object ReleaseClient {
     fun latest(): AppRelease {
@@ -33,7 +33,8 @@ internal object ReleaseClient {
             val size = asset.getLong("size")
             check(ReleasePolicy.validApkUrl(url) && size in 1..ReleasePolicy.MAX_APK_BYTES) { "APK da release inválido." }
             val digest = asset.optString("digest").takeIf { it.matches(Regex("sha256:[a-fA-F0-9]{64}")) }.orEmpty()
-            return AppRelease(tag, url, size, digest)
+            val notes = ReleaseNotes.fromBody(json.opt("body") as? String)
+            return AppRelease(tag, url, size, digest, notes)
         } finally { connection.disconnect() }
     }
 }
