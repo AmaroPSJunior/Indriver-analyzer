@@ -1,0 +1,2 @@
+- Adiciona diagnóstico seguro e voluntário para investigar falhas de leitura, rotas e contornos, com exportação manual.
+- Guarda apenas estrutura e estados técnicos por tempo limitado, sem nomes, endereços, valores, imagens ou envio automático.

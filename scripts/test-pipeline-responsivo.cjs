@@ -15,7 +15,7 @@ check('no rebuild for identical card projection or unchanged outlines',()=>{asse
 check('privacy-safe correlation and actual overlay draw timing',()=>{assert.match(service,/putExtra\("capture_generation"/);assert.match(service,/AnalyzerTiming/);assert.match(overlay,/phase=overlay_draw/);assert.match(main,/phase=cards_commit/)});
 check('every physical gesture invalidates in-flight captures before dispatch',()=>{
   assert.match(service,/pendingSelection = null\s+invalidateCaptureForGesture\(\)[\s\S]*?dispatchGesture\(/);
-  assert.match(service,/fun dispatchHideGesture[^\n]*\{\s+invalidateCaptureForGesture\(\)[\s\S]*?dispatchGesture\(/);
+  assert.match(service,/fun dispatchHideGesture[^\n]*\{\s+val traceToken=[\s\S]*?gestureOutcome\(traceToken,TraceReason\.GESTURE_REQUEST,itemIndex\)\s+invalidateCaptureForGesture\(\)[\s\S]*?dispatchGesture\(/);
   assert.match(service,/fun invalidateCaptureForGesture[\s\S]*?captureCycle\.invalidate\(\)[\s\S]*?recentRides = emptyList\(\)[\s\S]*?recentWindow = null/);
   assert.match(service,/if \(gesturePending \|\| !previewActionGate\.canUseProof\(capture\) \|\| !RegionDismissSession.needsVisualScan/);
   assert.match(service,/destroyed \|\| gesturePending \|\| !captureCycle\.isCurrent\(capture.token\)/);
