@@ -610,4 +610,47 @@ async function nativeLogicalSessionReplay() {
     console.log('Native synthetic logical session: modal/resize/unknown/return preserve prepared layers; two distinct current proofs replace genuinely new roster, and explicit list empty removes it.');
 }
 
-selectionTests().then(viewportTests).then(regionTests).then(strictGeometryTests).then(strictBatchTests).then(immediateRegionProjectionTests).then(independentRouteTests).then(nativeOfferAgeReplay).then(nativeSwipeIsolationReplay).then(nativeLogicalSessionReplay).catch(error => { console.error(error); process.exitCode = 1; });
+
+async function nativeLogicalPrefixReplay() {
+    if(!process.env.LOGICAL_PREFIX_TRACE) return;
+    const trace=JSON.parse(fs.readFileSync(process.env.LOGICAL_PREFIX_TRACE,'utf8'));
+    const flush=()=>new Promise(resolve=>setImmediate(resolve));
+    context.setRegionFilter(false,null,0,false); context.updateMultiRouteMap('[]'); delayRoute=[];
+    const lats=[-23.49,-23.50,-23.51,-23.52], initial=[];
+    const lineFor=lat=>[...activeOverlays].find(l=>l.kind==='line' && Math.abs((l.latlngs?.[0]?.[0]??0)-lat)<.000001);
+    const result=lat=>({json:async()=>({routes:[{geometry:{coordinates:[[-46.49,lat],[-46.495,lat-.005]]}}]})});
+    let newD;
+    for(const frame of trace) {
+        context.updateMultiRouteMap(JSON.stringify(frame.map));
+        context.setUncertainRidePresence(frame.map.filter(r=>!r.fresh).map(r=>[r.pickup,r.dropoff,r.price]));
+        if(frame.reason==='initial') {
+            assert.equal(delayRoute.length,3);
+            for(let i=0;i<3;i++) delayRoute[i](result(lats[i]));
+            await flush(); lats.slice(0,3).forEach(lat=>initial.push(lineFor(lat)));
+            assert(initial.every(Boolean));
+        }
+        if(['initial','suspended','first-proof'].includes(frame.reason)) {
+            assert.equal(delayRoute.length,3);
+            lats.slice(0,3).forEach((lat,i)=>assert.strictEqual(lineFor(lat),initial[i]));
+        } else if(frame.reason==='prefix-proven' || frame.reason==='restore-first') {
+            assert.equal(frame.map.length,3);
+            assert.equal(delayRoute.length,4);
+            assert(!lineFor(lats[0]),'hidden historical alternative is not an active slot');
+            assert.strictEqual(lineFor(lats[1]),initial[1],'reordered B keeps its line');
+            assert.strictEqual(lineFor(lats[2]),initial[2],'uncertain C keeps known historical line');
+            assert.equal(initial[2].options.dashArray,'8 8','historical C remains visibly uncertain');
+            if(!newD) { delayRoute[3](result(lats[3])); await flush(); newD=lineFor(lats[3]); assert(newD); }
+            assert.strictEqual(lineFor(lats[3]),newD);
+        } else if(frame.reason==='restore-complete') {
+            assert.equal(frame.map.length,3);
+            assert.equal(delayRoute.length,4,'restored known address uses cached street geometry');
+            assert(lineFor(lats[0]),'A returns only after fresh full roster proof');
+            assert.strictEqual(lineFor(lats[1]),initial[1]); assert.strictEqual(lineFor(lats[3]),newD);
+            assert(!lineFor(lats[2]));
+        }
+    }
+    context.setUncertainRidePresence([]);context.updateMultiRouteMap('[]');delayRoute=null;
+    console.log('Native reordered prefix: current B/D precede bounded historical C; B/C layers preserved, D alone queried, A restored from cached geometry after complete proof.');
+}
+
+selectionTests().then(viewportTests).then(regionTests).then(strictGeometryTests).then(strictBatchTests).then(immediateRegionProjectionTests).then(independentRouteTests).then(nativeOfferAgeReplay).then(nativeSwipeIsolationReplay).then(nativeLogicalSessionReplay).then(nativeLogicalPrefixReplay).catch(error => { console.error(error); process.exitCode = 1; });

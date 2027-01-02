@@ -200,6 +200,97 @@ class LogicalListSessionReplayTest {
         assertEquals(listOf("D","E"),final.rows.map{it.id})
         assertTrue(final.complete)
     }
+    @Test fun shorterReorderedPrefixPrecedesHistoricalAlternativesWithoutDuplicateOrAction() {
+        val q=RideVisualQueue<Long>()
+        val original=rows+c
+        q.observe(1,original,true,1000)
+        q.rebindPhysical(2000)
+        val current=listOf(shifted("B",0),shifted("D",1))
+        q.observe(1,current,true,2100,sourceComplete=true,completeCaptureId=11)
+        val repeated=q.observe(1,current,true,2600,sourceComplete=true,completeCaptureId=12)
+        assertEquals(listOf("B","D","C"),repeated.rows.map{it.id})
+        assertEquals(current.mapNotNull{RideVisualQueue.key(it)}.toSet(),repeated.present)
+        assertEquals(3,repeated.rows.mapNotNull{RideVisualQueue.key(it)}.distinct().size)
+        assertFalse(repeated.complete)
+        assertFalse(q.confirmCurrent(1,current,2600))
+        assertNull(repeated.rows[2].screenRowY)
+        assertTrue(VisualPresenceRefresh.presenceUncertain(true,repeated.deadlines.getValue(RideVisualQueue.key(c)!!),2600))
+        // A was outside the active slot budget, not declared gone. A fresh
+        // complete current roster can restore it from its confirmed text.
+        val restored=listOf(shifted("A",0).copy(pickupAddress="R. Sintetica A 10"),shifted("B",1),shifted("D",2))
+        q.observe(1,restored,true,3000,sourceComplete=true,completeCaptureId=13)
+        val final=q.observe(1,restored,true,3500,sourceComplete=true,completeCaptureId=14)
+        assertEquals(listOf("A","B","D"),final.rows.map{it.id})
+        assertEquals(a.pickupAddress,final.rows[0].pickupAddress)
+        assertTrue(final.complete)
+    }
+    @Test fun twoProvedSlotsAlwaysWinAcrossPermutationsButDoNotInflateVisibleRoster() {
+        val names=listOf("A","B","C","D")
+        for(x in names) for(y in names) {
+            if(x==y) continue
+            val q=RideVisualQueue<Long>();q.observe(1,rows+c,true,1000);q.rebindPhysical(2000)
+            val current=listOf(shifted(x,0),shifted(y,1))
+            repeat(3){i->q.observe(1,current,false,2100+i*100L,completeCaptureId=11+i.toLong())}
+            val first=q.observe(1,current,true,2500,sourceComplete=true,completeCaptureId=15)
+            val repeatedSame=q.observe(1,current,true,2900,sourceComplete=true,completeCaptureId=15)
+            assertFalse(repeatedSame.complete)
+            val result=q.observe(1,current,true,3000,sourceComplete=true,completeCaptureId=16)
+            assertEquals("prefix "+x+y,listOf(x,y),result.rows.take(2).map{it.id})
+            assertTrue(result.rows.size<=3)
+            assertEquals(result.rows.size,result.rows.mapNotNull{RideVisualQueue.key(it)}.distinct().size)
+            assertEquals(current.mapNotNull{RideVisualQueue.key(it)}.toSet(),result.present)
+            assertFalse(q.confirmCurrent(1,current,3000))
+        }
+        for(x in names) for(y in names) for(z in names) {
+            if(listOf(x,y,z).distinct().size!=3) continue
+            val q=RideVisualQueue<Long>();q.observe(1,rows+c,true,1000);q.rebindPhysical(2000)
+            val current=listOf(shifted(x,0),shifted(y,1),shifted(z,2))
+            q.observe(1,current,true,2100,sourceComplete=true,completeCaptureId=11)
+            val result=q.observe(1,current,true,2600,sourceComplete=true,completeCaptureId=12)
+            assertEquals(listOf(x,y,z),result.rows.map{it.id})
+            assertTrue(result.complete)
+            assertTrue(q.confirmCurrent(1,current,2600))
+        }
+    }
+    @Test fun contradictoryTailBlocksClosureButDoesNotHidePositivelyProvedPrefix() {
+        val q=RideVisualQueue<Long>();q.observe(1,rows+c,true,1000);q.rebindPhysical(2000)
+        val current=listOf(shifted("B",0),shifted("D",1))
+        val items=current.mapIndexed{i,r->RideVisualQueue.CollectionEvidence.Item(i,1,0,1,
+            RideVisualQueue.CollectionEvidence.Box(0,r.screenCardTop!!,400,r.screenCardBottom!!))}
+        val proof=RideVisualQueue.CollectionEvidence("synthetic:list",2,RideVisualQueue.CollectionEvidence.Box(0,0,400,700),items,false)
+        val lines=current.map{r->Line("R$ 30",20,r.screenPriceTop!!,80,r.screenPriceBottom!!)}+
+            Line(c.dropoffAddress,40,450,270,480)
+        val coverage=RideVisualQueue.TailCoverage(0,700,lines,lines,10,proof)
+        q.observe(1,current,true,2100,sourceComplete=true,tailCoverage=coverage,completeCaptureId=10)
+        val result=q.observe(1,current,true,2600,sourceComplete=true,tailCoverage=coverage.copy(captureId=11),completeCaptureId=11)
+        assertEquals(listOf("B","D","C"),result.rows.map{it.id})
+        assertFalse(q.confirmCurrent(1,current,2600))
+        assertFalse(result.complete)
+    }
+    @Test fun shorterPrefixTraceRetainsUnrelatedCurrentLayerAndBoundedHistoricalSlot() {
+        val q=RideVisualQueue<Long>();q.observe(1,rows+c,true,1000)
+        val trace=JSONArray()
+        fun emit(t:Long,reason:String,snapshot:RideVisualQueue.Snapshot) {
+            val data=JSONArray()
+            snapshot.rows.forEach{r->
+                val idx=listOf(a,b,c,row("D",1)).indexOfFirst{RideVisualQueue.key(it)==RideVisualQueue.key(r)}
+                val lat=-23.49-idx*.01
+                data.put(JSONObject().put("pickup",r.pickupAddress).put("dropoff",r.dropoffAddress).put("price",r.price)
+                    .put("pLat",lat).put("pLng",-46.49).put("dLat",lat-.005).put("dLng",-46.495)
+                    .put("fresh",RideVisualQueue.key(r) in snapshot.present))
+            }
+            trace.put(JSONObject().put("at",t).put("reason",reason).put("map",data))
+        }
+        emit(1000,"initial",q.confirmedSnapshot())
+        q.rebindPhysical(2000);emit(2000,"suspended",q.suspendedSnapshot())
+        val current=listOf(shifted("B",0),shifted("D",1))
+        emit(2100,"first-proof",q.observe(1,current,true,2100,sourceComplete=true,completeCaptureId=11))
+        emit(2600,"prefix-proven",q.observe(1,current,true,2600,sourceComplete=true,completeCaptureId=12))
+        val restored=listOf(shifted("A",0),shifted("B",1),shifted("D",2))
+        emit(3000,"restore-first",q.observe(1,restored,true,3000,sourceComplete=true,completeCaptureId=13))
+        emit(3500,"restore-complete",q.observe(1,restored,true,3500,sourceComplete=true,completeCaptureId=14))
+        println("LOGICAL_PREFIX_TRACE:"+trace.toString())
+    }
     @Test fun syntheticTimelineFromScopeTransitionsRetainsPreparedRouteLayers() {
         val p=Replay()
         val trace=JSONArray()

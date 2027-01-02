@@ -31,7 +31,7 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
           from xml.etree import ElementTree
-          for name,count in [("IndependentVisualReplayTest",9),("PositionedCardVisualProofTest",4),("OfferAgePipelineReplayTest",5),("SwipeIsolationTest",4),("RideVisualQueueTest",18),("LogicalListSessionReplayTest",10)]:
+          for name,count in [("IndependentVisualReplayTest",9),("PositionedCardVisualProofTest",4),("OfferAgePipelineReplayTest",5),("SwipeIsolationTest",4),("RideVisualQueueTest",18),("LogicalListSessionReplayTest",14)]:
               path=Path("app/build/test-results/testDebugUnitTest/TEST-com.uberanalyzer.service."+name+".xml")
               root=ElementTree.parse(path).getroot()
               cases=root.findall("testcase")
@@ -67,5 +67,10 @@ jobs:
           trace=json.loads(lines[0].split(":",1)[1])
           assert len(trace)>=10 and trace[-1]["at"]-trace[0]["at"]>=77000
           Path("/tmp/logical-session-synthetic-trace.json").write_text(json.dumps(trace))
+          lines=[line for node in root.iter("system-out") for line in (node.text or "").splitlines() if line.startswith("LOGICAL_PREFIX_TRACE:")]
+          assert len(lines)==1,"expected exactly one prefix rebind trace"
+          trace=json.loads(lines[0].split(":",1)[1])
+          assert len(trace)==6
+          Path("/tmp/logical-prefix-synthetic-trace.json").write_text(json.dumps(trace))
           PY
-          LOGICAL_SESSION_TRACE=/tmp/logical-session-synthetic-trace.json OFFER_AGE_TRACE=/tmp/offer-age-synthetic-trace.json SWIPE_ISOLATION_TRACE=/tmp/swipe-synthetic-trace.json node scripts/test-map.cjs
+          LOGICAL_PREFIX_TRACE=/tmp/logical-prefix-synthetic-trace.json LOGICAL_SESSION_TRACE=/tmp/logical-session-synthetic-trace.json OFFER_AGE_TRACE=/tmp/offer-age-synthetic-trace.json SWIPE_ISOLATION_TRACE=/tmp/swipe-synthetic-trace.json node scripts/test-map.cjs

@@ -34,7 +34,7 @@ assert.doesNotMatch(lifecycle,/clearVisibleMembership\(\)/);
 assert.match(main,/if\(authoritativeEmpty\) reconcileVisibleRanks\(emptyList\(\)\)/);
 assert.match(main,/if\(capture<=0L && \(latestListSession!=null \|\| isInMultiWindowMode\)\) return/);
 assert.match(queue,/val independentlyConfirmed=positionMatches && observedAt-first>=350L/);
-assert.match(queue,/physicalRebindKeys=entries.mapNotNull/);
+assert.match(queue,/physicalRebindKeys=allKnownEntries\(\).mapNotNull/);
 console.log('Logical list context, suspension, separate physical proof, filter empty and notification admission wired.');
 
 assert.match(definitive,/if\(!CapturePreviewWatch.visible\) \{[\s\S]*?logicalListSession.suspend\(\)[\s\S]*?return/);
@@ -47,3 +47,7 @@ assert.match(queue,/if\(k in physicalRebindKeys\) minOf\(deadline,physicalRebind
 assert.match(queue,/precedingRebind!!\.captureId!=completeCaptureId && observedAt-precedingRebind.at>=350L/);
 assert.match(definitive,/completeCaptureId=capture.token.generation/);
 assert.match(queue,/val rebindPrefix=twoCurrentRebindProofs/);
+
+assert.match(queue,/val rebindPrefix=twoCurrentRebindProofs/);
+assert.match(queue,/hiddenHistorical=history.drop\(tailSlots\).take\(maxHiddenHistorical\)/);
+assert.match(queue,/if \(hiddenHistorical.isNotEmpty\(\) \|\| current!=scope/);
