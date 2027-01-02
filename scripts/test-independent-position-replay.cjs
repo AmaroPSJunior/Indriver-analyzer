@@ -1,6 +1,7 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const root=path.resolve(__dirname,'../app/src/main/java/com/uberanalyzer');
 const read=p=>fs.readFileSync(path.join(root,p),'utf8');
+const main=read('MainActivity.kt');
 const service=read('service/UberAccessibilityService.kt'),overlay=read('overlay/RideBorderOverlay.kt'),
     queue=read('service/RideVisualQueue.kt'),ledger=read('overlay/BorderProjectionLedger.kt'),proof=read('service/PositionedCardVisualProof.kt');
 const events=service.slice(service.indexOf('override fun onAccessibilityEvent('),service.indexOf('private fun performInDriverScan('));
@@ -46,3 +47,6 @@ console.log('Independent same-window position replay wired through visual probe 
 assert.match(ledger,/const val GRACE_MS=500L/);
 assert.match(ledger,/if\(schedule\) fixedDeadlineAt=at\+GRACE_MS/);
 assert.match(ledger,/requiredAt=0L\s+fixedDeadlineAt=0L/);
+
+assert.match(main,/RideSelection.stabilizeVisualText\(rawIdentity,RideSelection.Identity\(visible.pickup,visible.dropoff,visible.price\)\)/);
+assert.match(commit,/processInDriverRides\(rides, isOcrSource,/);

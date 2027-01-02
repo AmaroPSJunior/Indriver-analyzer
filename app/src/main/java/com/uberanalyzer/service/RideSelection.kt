@@ -45,6 +45,24 @@ internal object RideSelection {
         .replace(Regex("^r "), "rua ")
         .replace(Regex("^av "), "avenida ")
 
+    /** Visual wording only. The caller must have a unique preceding
+     * confirmed identity in the same scope. Never use this to refresh gesture
+     * evidence or replace an actual newly read endpoint/price. */
+    fun stabilizeVisualText(current:Identity,previous:Identity):Identity {
+        fun sameEndpoint(a:String,b:String):Boolean {
+            val pa=com.uberanalyzer.parser.RideAddressParser
+            val normalized=normalize(a)
+            return normalized.length>=5 && normalized==normalize(b) &&
+                (pa.isAddress(a) || pa.isArea(a)) && (pa.isAddress(b) || pa.isArea(b)) &&
+                pa.isApproximate(a)==pa.isApproximate(b)
+        }
+        return if(current.price.isFinite() && previous.price.isFinite() &&
+            kotlin.math.round(current.price*100)==kotlin.math.round(previous.price*100) &&
+            sameEndpoint(current.pickup,previous.pickup) && sameEndpoint(current.dropoff,previous.dropoff))
+            current.copy(pickup=previous.pickup,dropoff=previous.dropoff)
+        else current
+    }
+
     fun findUnique(target: Identity, candidates: List<Identity>): Int? {
         if (com.uberanalyzer.parser.RideAddressParser.isApproximate(target.pickup) ||
             com.uberanalyzer.parser.RideAddressParser.isApproximate(target.dropoff)) return null

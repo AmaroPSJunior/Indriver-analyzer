@@ -459,13 +459,21 @@ class MainActivity : ThemedActivity() {
             kotlin.math.round(row.price*100).toLong())
         return rows.map { row ->
             if (rows.count { key(it)==key(row) }!=1) return@map row
-            val prior=listOf(latestCapturedRoutes,directionPendingCandidates).mapNotNull { list->
+            val matching=listOf(latestCapturedRoutes,directionPendingCandidates).mapNotNull { list->
                 list.singleOrNull { key(it)==key(row) }
-            }.maxByOrNull { it.visualExpiresAt } ?: return@map row
+            }
+            val prior=matching.maxByOrNull { it.visualExpiresAt } ?: return@map row
             val merged=com.uberanalyzer.service.VisualPresenceRefresh.mergeFull(
                 com.uberanalyzer.service.VisualPresenceRefresh.State(row.visualExpiresAt,row.visualFresh),
                 com.uberanalyzer.service.VisualPresenceRefresh.State(prior.visualExpiresAt,prior.visualFresh),now, capture<latestVisualPresenceAt)
-            row.copy(visualExpiresAt=merged.expiresAt,visualFresh=merged.fresh)
+            // Preserve the already drawn wording only for a unique confirmed
+            // visual identity. Definitive broadcasts still carry raw OCR text;
+            // the service independently validates current original rows for actions.
+            val rawIdentity=RideSelection.Identity(row.pickup,row.dropoff,row.price)
+            val stable=matching.firstOrNull{it.visualConfirmed}?.let { visible->
+                RideSelection.stabilizeVisualText(rawIdentity,RideSelection.Identity(visible.pickup,visible.dropoff,visible.price))
+            } ?: rawIdentity
+            row.copy(pickup=stable.pickup,dropoff=stable.dropoff,visualExpiresAt=merged.expiresAt,visualFresh=merged.fresh)
         }.filter {it.visualConfirmed || it.visualExpiresAt>now}
     }
 

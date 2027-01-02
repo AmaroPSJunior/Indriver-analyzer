@@ -13,6 +13,22 @@ class RideVisualQueueTest {
             screenPriceTop=y-10, screenPriceBottom=y+10, screenCardTop=y-10,screenCardBottom=y+85, explicitRatePerKm=3.0, fareDismissRateKnown=true)
     private val a=row("A",0); private val b=row("B",1); private val c=row("C",2)
     private val abc=listOf(a,b,c)
+    @Test fun equivalentAddressFormattingDoesNotRestartMapGeometry() {
+        val exact=a.copy(pickupAddress="Rua São João, 120",dropoffAddress="Avenida Brasil, 42")
+        val equivalent=exact.copy(pickupAddress="R. Sao Joao 120",dropoffAddress="Av. Brasil 42")
+        assertEquals(RideVisualQueue.key(exact),RideVisualQueue.key(equivalent))
+        val q=RideVisualQueue<String>()
+        val initial=q.observe("window",listOf(exact),true,1000).rows.single()
+        val partial=q.observe("window",listOf(equivalent),false,1200).rows.single()
+        assertEquals(initial.pickupAddress to initial.dropoffAddress,partial.pickupAddress to partial.dropoffAddress)
+        val definitive=q.observe("window",listOf(equivalent),true,1500).rows.single()
+        assertEquals(initial.pickupAddress to initial.dropoffAddress,definitive.pickupAddress to definitive.dropoffAddress)
+        assertEquals("R. Sao Joao 120",equivalent.pickupAddress) // original proof remains raw
+        val changed=equivalent.copy(pickupAddress="R. Sao Joao 121")
+        assertEquals(changed.pickupAddress,q.observe("window",listOf(changed),true,2000).rows.single().pickupAddress)
+        val repriced=changed.copy(price=changed.price+1)
+        assertEquals(repriced.price,q.observe("window",listOf(repriced),true,2200).rows.single().price,0.0)
+    }
     @Test fun missingRowsNeverReplaceLastConfirmedQueueOrReuseBoxes() {
         val q=RideVisualQueue<String>()
         assertEquals(abc.map { it.id },q.observe("window",abc,true,1000).rows.map { it.id })

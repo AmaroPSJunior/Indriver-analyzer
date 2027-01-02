@@ -150,6 +150,14 @@ internal class RideVisualQueue<S>(private val ttlMs: Long = 5000L, private val c
                 rows.zipWithNext().all { (a,b) -> a.screenPriceBottom!!<b.screenPriceTop!! }
     }
 
+    private fun stableVisualRow(row:InDriverRide,prior:Entry?):InDriverRide {
+        if(prior?.confirmed!=true) return row
+        val old=prior.ride
+        val text=RideSelection.stabilizeVisualText(RideSelection.Identity(row.pickupAddress,row.dropoffAddress,row.price),
+            RideSelection.Identity(old.pickupAddress,old.dropoffAddress,old.price))
+        return row.copy(pickupAddress=text.pickup,dropoffAddress=text.dropoff)
+    }
+
     fun observe(current: S, rows: List<InDriverRide>, complete: Boolean,
         observedAt: Long, confirmedEmpty: Boolean = false, sourceComplete: Boolean = false,
         observedMembership: Set<Key> = emptySet(), tailCoverage:TailCoverage? = null,
@@ -255,7 +263,10 @@ internal class RideVisualQueue<S>(private val ttlMs: Long = 5000L, private val c
         if(tailConfirmed && witness?.kind?.startsWith("collection:")==true) accepted=true
         if (accepted && departures.isNotEmpty() && !coversDepartures && !tailConfirmed) accepted=false
         if (accepted) {
-            entries=rows.map { Entry(it,true,observedAt) }
+            entries=rows.map { row->
+                val prior=entries.singleOrNull{key(it.ride)==key(row)}
+                Entry(stableVisualRow(row,prior),true,observedAt)
+            }
             lastMembershipAt=observedAt
             replacementCandidate=emptyList()
             tailCandidate=emptyList()
@@ -277,7 +288,7 @@ internal class RideVisualQueue<S>(private val ttlMs: Long = 5000L, private val c
                 val positionMatches=samePosition(old.ride,row)
                 // Presence and price-box placement are independent. A uniquely
                 // recognized card that moved renews its identity, not its old box.
-                val updated=row.copy(
+                val updated=stableVisualRow(row,old).copy(
                     screenListIndex=old.ride.screenListIndex,
                     regionOriginalRowIndex=old.ride.regionOriginalRowIndex,
                     explicitRatePerKm=row.explicitRatePerKm ?: old.ride.explicitRatePerKm,

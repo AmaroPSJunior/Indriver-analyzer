@@ -528,6 +528,8 @@ async function nativeOfferAgeReplay() {
 async function nativeSwipeIsolationReplay() {
     if(!process.env.SWIPE_ISOLATION_TRACE) return;
     const trace=JSON.parse(fs.readFileSync(process.env.SWIPE_ISOLATION_TRACE,'utf8'));
+    assert(trace.some(frame=>frame.reason==='equivalent-address-partial'));
+    assert(trace.some(frame=>frame.reason==='equivalent-address-final'));
     const flush=()=>new Promise(resolve=>setImmediate(resolve));
     context.setRegionFilter(false,null,0,false);
     context.updateMultiRouteMap('[]');
@@ -554,6 +556,6 @@ async function nativeSwipeIsolationReplay() {
     }
     context.updateMultiRouteMap('[]');
     delayRoute=null;
-    console.log('Native synthetic swipe: all three drawn lines immutable through repeated clipped reads/return; only real tail removal retires its own layer.');
+    console.log('Native synthetic swipe: all three drawn lines immutable through repeated clipped reads, return and equivalent OCR addresses; only real tail removal retires its own layer.');
 }
 selectionTests().then(viewportTests).then(regionTests).then(strictGeometryTests).then(strictBatchTests).then(immediateRegionProjectionTests).then(independentRouteTests).then(nativeOfferAgeReplay).then(nativeSwipeIsolationReplay).catch(error => { console.error(error); process.exitCode = 1; });

@@ -25,6 +25,16 @@ class RideSelectionTest {
     @Test fun ignoresAccentPunctuationAndCommonStreetAbbreviation() {
         assertEquals(0, RideSelection.findUnique(ride(), listOf(ride("R. Sao Joao 120"))))
     }
+    @Test fun visualTextStabilityNeverSuppressesActualChanges() {
+        val before=ride(destination="Avenida Brasil, 42")
+        val equivalent=ride("R. Sao Joao 120","Av. Brasil 42")
+        assertEquals(before,RideSelection.stabilizeVisualText(equivalent,before))
+        val changed=equivalent.copy(pickup="R. Sao Joao 121")
+        val repriced=equivalent.copy(price=26.0)
+        val differentDestination=equivalent.copy(dropoff="Av. Brasil 43")
+        for(current in listOf(changed,repriced,differentDestination))
+            assertEquals(current,RideSelection.stabilizeVisualText(current,before))
+    }
     @Test fun rejectsDifferentHouseNumberAndChangedFare() {
         assertNull(RideSelection.findUnique(ride(), listOf(ride("Rua São João 121"), ride(price = 26.0))))
     }

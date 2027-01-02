@@ -143,6 +143,18 @@ class SwipeIsolationTest {
         assertFalse(gate.canUseProof(14000))
         displayed=rows.map{row->row to VisualPresenceRefresh.State(22000,true)}
         emit(14000,"return")
+        // OCR varies punctuation and the recognized abbreviation, but the
+        // unique original identity and genuine geometry remain unchanged.
+        val variant=rows.map { if(it===rows.first()) it.copy(
+            pickupAddress=it.pickupAddress.replace("Rua ","R. ").replace(",",""),
+            dropoffAddress=it.dropoffAddress.replace("Rua ","R. ").replace(",","")) else it }
+        assertEquals(keys,variant.mapNotNull{RideVisualQueue.key(it)})
+        val variantProjection=queue.observe("window",variant,false,14200)
+        displayed=variantProjection.rows.map { it to VisualPresenceRefresh.State(22200,true) }
+        emit(14200,"equivalent-address-partial")
+        val variantFinal=queue.observe("window",variant,true,14300)
+        displayed=variantFinal.rows.map { it to VisualPresenceRefresh.State(22300,true) }
+        emit(14300,"equivalent-address-final")
         // Actual tail dismissal: two full comparable readers and blank old span.
         val remaining=original.filter{it.top<420}
         val remainingRows=RideParser.parsePositionedNodeLines(remaining)
