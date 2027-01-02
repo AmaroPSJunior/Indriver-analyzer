@@ -1,7 +1,6 @@
 package com.uberanalyzer.diagnostics
 
 import android.app.Activity
-import android.content.Intent
 import android.net.Uri
 import android.widget.Button
 import android.widget.LinearLayout
@@ -11,9 +10,9 @@ import androidx.appcompat.app.AlertDialog
 
 /** Export only by explicit choice of destination in the Android document picker. */
 internal object DiagnosticPanel {
-    const val EXPORT_REQUEST=8312
-    fun show(activity:Activity, onChanged:()->Unit) {
+    fun show(activity:Activity, onChanged:()->Unit, onExport:(Long)->Unit) {
         val state=AnalyzerDiagnostics.session.status()
+        val stoppedIdentity=AnalyzerDiagnostics.session.stoppedIdentity()
         val root=LinearLayout(activity).apply {
             orientation=LinearLayout.VERTICAL
             val pad=(16*resources.displayMetrics.density).toInt()
@@ -49,21 +48,17 @@ internal object DiagnosticPanel {
             AlertDialog.Builder(activity).setTitle("Exportar diagnóstico")
                 .setMessage("Você escolherá onde salvar o relatório técnico. Depois de salvo, o arquivo fica sob seu controle, mesmo após apagar a sessão. Só compartilhe com quem você escolher.")
                 .setNegativeButton("Cancelar",null).setPositiveButton("Escolher destino"){_,_->
-                    runCatching{
-                        activity.startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply{
-                            addCategory(Intent.CATEGORY_OPENABLE);type="application/json"
-                            putExtra(Intent.EXTRA_TITLE,"analyzer-diagnostico.json")
-                        },EXPORT_REQUEST)
-                    }.onFailure{Toast.makeText(activity,"Não foi possível abrir o seletor de arquivos.",Toast.LENGTH_LONG).show()}
+                    stoppedIdentity?.let(onExport)
+                        ?: Toast.makeText(activity,"A sessão não está mais disponível.",Toast.LENGTH_LONG).show()
                 }.show()
         }
         action("Apagar sessão",state.remainingMs>0){AnalyzerDiagnostics.clear()}
         dialog.show()
     }
-    fun export(activity:Activity, uri:Uri) {
+    fun export(activity:Activity, uri:Uri,permit:DiagnosticSession.ExportPermit) {
         Thread({
             val ok=runCatching {
-                val data=AnalyzerDiagnostics.session.exportStopped() ?: return@runCatching false
+                val data=AnalyzerDiagnostics.session.exportAuthorized(permit) ?: return@runCatching false
                 activity.contentResolver.openOutputStream(uri,"w")?.use{it.write(data.toByteArray(Charsets.UTF_8))}!=null
             }.getOrDefault(false)
             activity.runOnUiThread {

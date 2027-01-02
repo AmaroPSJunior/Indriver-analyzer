@@ -3,26 +3,29 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.json.JSONObject
 
+internal fun exportTest(s:DiagnosticSession):String? =
+    s.stoppedIdentity()?.let{s.authorizeExport(it)}?.let{s.exportAuthorized(it)}
+
 class DiagnosticSessionTest {
     @Test fun disabledSessionNeverStoresAndStartStopTimeoutClear() {
         var time=1000L
         val s=DiagnosticSession({time}, maxEvents=3, activeMs=1000, stoppedMs=500)
         s.event(TraceStage.EVENT,TraceReason.CONTENT)
-        assertNull(s.exportStopped())
+        assertNull(exportTest(s))
         assertTrue(s.start())
         repeat(5){time++;s.event(TraceStage.EVENT,TraceReason.CONTENT,count=it)}
         assertEquals(3,s.status().events)
-        assertNull(s.exportStopped())
+        assertNull(exportTest(s))
         s.stop()
-        val exported=JSONObject(s.exportStopped()!!)
+        val exported=JSONObject(exportTest(s)!!)
         assertEquals(3,exported.getJSONArray("events").length())
         assertEquals(2,exported.getJSONArray("events").getJSONObject(0).getInt("count"))
         time+=500
-        assertNull(s.exportStopped())
+        assertNull(exportTest(s))
         assertEquals(0,s.status().events)
         s.start();time+=1000
         assertFalse(s.status().recording)
-        assertNull(s.exportStopped())
+        assertNull(exportTest(s))
     }
     @Test fun treeIsBoundedTypedAndOldSessionFrameIsRejected() {
         var time=1000L
@@ -36,7 +39,7 @@ class DiagnosticSessionTest {
         s.finishTree(tree)
         assertNull(s.beginTree())
         s.stop()
-        val event=JSONObject(s.exportStopped()!!).getJSONArray("events").getJSONObject(0)
+        val event=JSONObject(exportTest(s)!!).getJSONArray("events").getJSONObject(0)
         val nodes=event.getJSONArray("nodes")
         assertEquals(2,nodes.length());assertTrue(event.getBoolean("truncated"))
         assertEquals(root,nodes.getJSONObject(1).getInt("parent"))
@@ -54,7 +57,7 @@ class DiagnosticSessionTest {
         s.event(TraceStage.QUEUE,TraceReason.ACCEPTED,count=9999,generation=123456789,revision=998877)
         time+=17;s.event(TraceStage.QUEUE,TraceReason.PARTIAL,count=-42,generation=123456790,revision=998879)
         s.stop()
-        val j=JSONObject(s.exportStopped()!!).getJSONArray("events")
+        val j=JSONObject(exportTest(s)!!).getJSONArray("events")
         assertEquals(0,j.getJSONObject(0).getLong("generation"))
         assertEquals(1,j.getJSONObject(1).getLong("generation"))
         assertEquals(2,j.getJSONObject(1).getLong("revision"))
@@ -73,13 +76,13 @@ class DiagnosticSessionTest {
         time+=10;s.event(TraceStage.QUEUE,TraceReason.PARTIAL,3,2,45,generation=123456,revision=98765)
         time+=10;s.event(TraceStage.MAP,TraceReason.FULL,2)
         s.stop()
-        val raw=s.exportStopped()!!
+        val raw=exportTest(s)!!
         val json=JSONObject(raw)
         assertEquals(setOf("schemaVersion","appVersionCode","events"),json.keys().asSequence().toSet())
         assertFalse(raw.contains("123456"));assertFalse(raw.contains("98765"))
         assertFalse(raw.contains("address",ignoreCase=true));assertFalse(raw.contains("price",ignoreCase=true))
         println("DIAGNOSTIC_SYNTHETIC:"+raw)
-        s.clear();assertNull(s.exportStopped())
+        s.clear();assertNull(exportTest(s))
     }
     @Test fun disabledFastPathDoesNotReadClockOrAllocateRecordsAndActiveRingRemainsBounded(){
         var clocks=0
@@ -91,6 +94,6 @@ class DiagnosticSessionTest {
         repeat(2000){time++;s.event(TraceStage.EVENT,TraceReason.CONTENT)}
         assertEquals(512,s.status().events)
         s.stop()
-        assertEquals(512,JSONObject(s.exportStopped()!!).getJSONArray("events").length())
+        assertEquals(512,JSONObject(exportTest(s)!!).getJSONArray("events").length())
     }
 }

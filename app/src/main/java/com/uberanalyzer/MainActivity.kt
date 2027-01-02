@@ -194,11 +194,36 @@ class MainActivity : ThemedActivity() {
         }
         if(state.recording)diagnosticHandler.postDelayed(diagnosticTick,1000L)
     }
-    @Deprecated("Android document picker result")
-    override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?){
-        super.onActivityResult(requestCode,resultCode,data)
-        if(requestCode==DiagnosticPanel.EXPORT_REQUEST && resultCode==RESULT_OK)
-            data?.data?.let{DiagnosticPanel.export(this,it)}
+    private val diagnosticExportGate by lazy { DiagnosticExportGate(AnalyzerDiagnostics.session) }
+    private var diagnosticLauncher:androidx.activity.result.ActivityResultLauncher<String>?=null
+    private fun launchDiagnosticExport(expectedSession:Long){
+        val request=diagnosticExportGate.begin(expectedSession)
+        if(request==null){
+            Toast.makeText(this,"A sessão expirou ou já há uma exportação pendente.",Toast.LENGTH_LONG).show()
+            return
+        }
+        runCatching{
+            // Fresh, process-local key; after recreation the old key is never
+            // registered again and cannot route to a new consent.
+            val launcher=activityResultRegistry.register(request.key,
+                androidx.activity.result.contract.ActivityResultContracts.CreateDocument("application/json")){uri->
+                val current=diagnosticExportGate.isPending(request.key)
+                val permit=diagnosticExportGate.consume(request.key,uri!=null && !isDestroyed && !isFinishing)
+                // Only the matching pending result may release the current launcher.
+                if(current){
+                    diagnosticLauncher?.unregister()
+                    diagnosticLauncher=null
+                }
+                if(permit!=null && uri!=null)DiagnosticPanel.export(this,uri,permit)
+            }
+            diagnosticLauncher=launcher
+            launcher.launch("analyzer-diagnostico.json")
+        }.onFailure{
+            diagnosticExportGate.cancel()
+            diagnosticLauncher?.unregister()
+            diagnosticLauncher=null
+            Toast.makeText(this,"Não foi possível abrir o seletor de arquivos.",Toast.LENGTH_LONG).show()
+        }
     }
     private var lastDetectedRidesJsonStr: String? = null
     private var activeJsonDialog: androidx.appcompat.app.AlertDialog? = null
@@ -841,6 +866,9 @@ class MainActivity : ThemedActivity() {
 
     override fun onDestroy() {
         diagnosticHandler.removeCallbacks(diagnosticTick)
+        diagnosticExportGate.cancel()
+        diagnosticLauncher?.unregister()
+        diagnosticLauncher=null
         diagnosticBadge=null
         if(isFinishing && AnalyzerDiagnostics.session.recording())AnalyzerDiagnostics.stop()
         filterWheelDialog?.dismiss()
@@ -1026,7 +1054,7 @@ class MainActivity : ThemedActivity() {
         diagnosticBadge=TextView(this).apply{
             textSize=12f;setTextColor(visual.text);setBackgroundColor(visual.outline)
             setPadding(dp(8),dp(4),dp(8),dp(4));visibility=View.GONE
-            setOnClickListener{DiagnosticPanel.show(this@MainActivity,this@MainActivity::refreshDiagnosticBadge)}
+            setOnClickListener{DiagnosticPanel.show(this@MainActivity,this@MainActivity::refreshDiagnosticBadge,this@MainActivity::launchDiagnosticExport)}
         }
         rendered.root.addView(diagnosticBadge,0)
         refreshDiagnosticBadge()
@@ -3591,7 +3619,7 @@ class MainActivity : ThemedActivity() {
 
         val diagnosticsButton=Button(this).apply{
             text="🔎 Diagnóstico seguro"
-            setOnClickListener{dialog?.dismiss();DiagnosticPanel.show(this@MainActivity,this@MainActivity::refreshDiagnosticBadge)}
+            setOnClickListener{dialog?.dismiss();DiagnosticPanel.show(this@MainActivity,this@MainActivity::refreshDiagnosticBadge,this@MainActivity::launchDiagnosticExport)}
         }
         toolsContainer.addView(diagnosticsButton)
         val jsonBtn = Button(this).apply {

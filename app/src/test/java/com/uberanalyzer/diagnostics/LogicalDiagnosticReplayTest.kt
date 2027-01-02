@@ -99,7 +99,7 @@ class LogicalDiagnosticReplayTest {
         step(10){live.admit("synthetic-window-C",LogicalListSession.Context.EMPTY_LIST)}
         step(10){live.suspend()}
         recorder.stop()
-        val raw=recorder.exportStopped()!!
+        val raw=exportTest(recorder)!!
         assertFalse(raw.contains("synthetic-window"))
         assertEquals(LogicalDiagnosticReplay.Result(11,1),LogicalDiagnosticReplay.run(raw))
         val bad=JSONObject(raw);bad.getJSONArray("events").getJSONObject(9).put("count",0)

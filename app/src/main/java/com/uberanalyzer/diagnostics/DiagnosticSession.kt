@@ -31,6 +31,10 @@ internal class DiagnosticSession(
     private data class Entry(val elapsed:Long,val stage:TraceStage,val reason:TraceReason,
         val count:Int,val secondary:Int,val flags:Int,val generation:Long?,val revision:Long?,
         val nodes:List<TraceNode>?=null,val truncated:Boolean=false,val decisionAtMs:Long?=null)
+    internal class ExportPermit private constructor(internal val session:Long) {
+        companion object { internal fun issue(session:Long)=ExportPermit(session) }
+    }
+    private var exportPermit:ExportPermit?=null
     private var sequence=0L
     private var startAt=0L
     private var endAt=0L
@@ -57,7 +61,7 @@ internal class DiagnosticSession(
         if(active){active=false;endAt=now+stoppedMs}
     }
     @Synchronized fun clear() {
-        active=false;exists=false;entries.clear();genBase=null;revBase=null;lastTreeAt=null
+        active=false;exists=false;entries.clear();genBase=null;revBase=null;lastTreeAt=null;exportPermit=null
         startAt=0;endAt=0;version=0;sequence++
     }
     @Synchronized fun status():TraceStatus {
@@ -104,10 +108,27 @@ internal class DiagnosticSession(
             generation?.let{(it-(genBase?:it)).coerceIn(-1_000_000,1_000_000)},
             revision?.let{(it-(revBase?:it)).coerceIn(-1_000_000,1_000_000)},tree.nodes.toList(),tree.truncated))
     }
-    /** No disk or network. Copies immutable typed records under lock, encodes outside. */
-    fun exportStopped():String? {
+    /** A stopped-session identity is process-local and is never serialized. */
+    @Synchronized fun stoppedIdentity():Long? {
+        expire(clock());return sequence.takeIf{exists&&!active}
+    }
+    /** Called only upon the explicit picker confirmation. The expected session
+     * must still be stopped; changing or erasing it revokes the permit. */
+    @Synchronized fun authorizeExport(expectedSession:Long):ExportPermit? {
+        expire(clock())
+        if(!exists||active||expectedSession!=sequence||entries.isEmpty())return null
+        return ExportPermit.issue(sequence).also{exportPermit=it}
+    }
+    @Synchronized fun cancelExport(permit:ExportPermit) {
+        if(exportPermit===permit)exportPermit=null
+    }
+    /** No disk or network. Consumes a matching single-use permit under lock
+     * before copying immutable typed records, then encodes outside. */
+    fun exportAuthorized(permit:ExportPermit):String? {
         val snapshot=synchronized(this){
-            expire(clock());if(!exists||active)return null
+            expire(clock())
+            if(!exists||active||permit.session!=sequence||exportPermit!==permit)return null
+            exportPermit=null
             version to entries.toList()
         }
         return JSONObject().put("schemaVersion",1).put("appVersionCode",snapshot.first)
