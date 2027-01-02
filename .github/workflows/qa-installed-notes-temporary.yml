@@ -42,6 +42,28 @@ jobs:
           wget -q https://services.gradle.org/distributions/gradle-8.5-bin.zip
           unzip -q gradle-8.5-bin.zip
           ./gradle-8.5/bin/gradle testDebugUnitTest assembleDebug lintDebug -PbuildNumber=17601
+      - name: Verify previously failing JSON tests actually ran
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree
+          report = Path("app/build/test-results/testDebugUnitTest/TEST-com.uberanalyzer.update.VersionHistoryTest.xml")
+          root = ElementTree.parse(report).getroot()
+          cases = {c.attrib["name"]: c for c in root.findall("testcase")}
+          for name in ("backfillMatchesExistingVersionOnlyAndNeverOverwritesCuratedNotes", "stableOfficialPageRejectsDraftPrereleaseFutureAndMissingPublication", "cacheAndBundleAreVersionBoundAndPreferValidSameVersionNotes"):
+              case=cases[name]
+              assert not any(case.find(tag) is not None for tag in ("failure", "error", "skipped")), name
+              print("PASS", name)
+          PY
+      - name: Verify JSON parser is JVM-test-only
+        run: |
+          ./gradle-8.5/bin/gradle :app:dependencies --configuration debugRuntimeClasspath > "$RUNNER_TEMP/runtime-deps.txt"
+          ./gradle-8.5/bin/gradle :app:dependencies --configuration debugUnitTestRuntimeClasspath > "$RUNNER_TEMP/test-deps.txt"
+          if grep -F 'org.json:json:' "$RUNNER_TEMP/runtime-deps.txt"; then
+            echo "::error::JSON JVM test library leaked into APK runtime"
+            exit 1
+          fi
+          grep -F 'org.json:json:20240303' "$RUNNER_TEMP/test-deps.txt"
       - name: Verify exact notes and history inside APK
         run: |
           unzip -p app/build/outputs/apk/debug/app-debug.apk assets/update-notes/17601.md | cmp - "$RUNNER_TEMP/release-notes.md"

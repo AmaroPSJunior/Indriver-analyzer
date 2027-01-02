@@ -37,3 +37,7 @@ assert.match(workflow,/node scripts\/release-history\.cjs/);
 assert.match(workflow,/unzip -p .*\.history\.json.*\| cmp/);
 assert.match(workflow,/unzip -p .*backfill\.json.*\| cmp/);
 console.log('History updater wiring, provenance and offline APK checks: PASS');
+
+const gradle=fs.readFileSync(path.join(root,'app/build.gradle.kts'),'utf8');
+assert.match(gradle,/testImplementation\("org\.json:json:20240303"\)/);
+assert.doesNotMatch(gradle,/^\s*implementation\("org\.json:/m);

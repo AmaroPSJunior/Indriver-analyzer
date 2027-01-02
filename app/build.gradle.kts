@@ -65,4 +65,7 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.6.1")
     implementation("com.google.android.gms:play-services-mlkit-text-recognition:19.0.0")
     testImplementation("junit:junit:4.13.2")
+    // Android's mockable android.jar does not implement org.json in JVM tests.
+    // Use the real parser only in the unit-test runtime; the APK uses Android's JSON.
+    testImplementation("org.json:json:20240303")
 }
