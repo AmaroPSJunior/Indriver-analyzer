@@ -1,0 +1,1 @@
+- O atualizador mostra as novidades da versão instalada mesmo quando não há uma atualização disponível, inclusive sem internet quando as notas estão salvas no aplicativo.

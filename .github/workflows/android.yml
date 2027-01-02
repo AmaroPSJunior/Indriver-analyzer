@@ -74,10 +74,17 @@ jobs:
           node scripts/test-release-notes.cjs
 
       - name: Generate curated release notes
-        run: node scripts/release-notes.cjs "$BUILD_NUMBER" > "$RUNNER_TEMP/release-notes.md"
+        run: |
+          node scripts/release-notes.cjs "$BUILD_NUMBER" > "$RUNNER_TEMP/release-notes.md"
+          mkdir -p app/src/main/assets/update-notes
+          cp "$RUNNER_TEMP/release-notes.md" "app/src/main/assets/update-notes/$BUILD_NUMBER.md"
 
       - name: Build with Gradle
         run: gradle testDebugUnitTest assembleDebug -PbuildNumber="$BUILD_NUMBER"
+
+      - name: Verify embedded installed-version notes
+        run: |
+          unzip -p app/build/outputs/apk/debug/app-debug.apk "assets/update-notes/$BUILD_NUMBER.md" | cmp - "$RUNNER_TEMP/release-notes.md"
 
       - name: Verify APK signature and identity
         run: |

@@ -26,7 +26,10 @@ internal object ReleasePolicy {
     // Metadata gate only. Archive contents and the installed signing certificate
     // are checked independently by the updater before the Android installer opens.
     fun validForegroundOffer(tag: String, url: String, size: Long, digest: String, installedCode: Long): Boolean =
-        isNewer(tag, installedCode) && size in 1..MAX_APK_BYTES &&
+        isNewer(tag, installedCode) && validReleaseMetadata(tag, url, size, digest)
+
+    fun validReleaseMetadata(tag: String, url: String, size: Long, digest: String): Boolean =
+        versionCode(tag) != null && size in 1..MAX_APK_BYTES &&
             digest.matches(Regex("sha256:[a-fA-F0-9]{64}")) && validApkUrl(url) &&
             runCatching { URI(url).rawPath == "/$REPOSITORY/releases/download/$tag/app-$tag.apk" }.getOrDefault(false)
 

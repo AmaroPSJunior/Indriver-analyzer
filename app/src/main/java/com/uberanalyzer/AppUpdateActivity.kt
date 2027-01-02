@@ -33,6 +33,7 @@ import android.widget.TextView
 import androidx.core.content.FileProvider
 import com.uberanalyzer.update.AppRelease
 import com.uberanalyzer.update.DownloadQueryGate
+import com.uberanalyzer.update.InstalledReleaseNotes
 import com.uberanalyzer.update.ReleaseClient
 import com.uberanalyzer.update.ReleaseNotes
 import com.uberanalyzer.update.ReleasePolicy
@@ -59,6 +60,7 @@ class AppUpdateActivity : ThemedActivity() {
     private val handler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
     private val prefs by lazy { getSharedPreferences("app_update", MODE_PRIVATE) }
+    private val notesPrefs by lazy { getSharedPreferences("installed_release_notes", MODE_PRIVATE) }
     private val downloads by lazy { getSystemService(DOWNLOAD_SERVICE) as DownloadManager }
     private enum class Phase {
         CHECKING, CURRENT, AVAILABLE, DOWNLOADING, WAITING_DOWNLOAD, VALIDATING, READY,
@@ -76,6 +78,7 @@ class AppUpdateActivity : ThemedActivity() {
     private val greenTrack get() = if (dark) Color.rgb(46, 87, 64) else Color.rgb(211, 232, 217)
     private var candidate: AppRelease? = null
     private var installedLabel = ""
+    private var installedNotes = ReleaseNotes.UNAVAILABLE
     private var lastAnnouncedQuarter = 0
     private lateinit var heading: TextView
     private lateinit var installedVersion: TextView
@@ -318,6 +321,37 @@ class AppUpdateActivity : ThemedActivity() {
     private fun refreshInstalledLabel() {
         val info = packageManager.getPackageInfo(packageName, 0)
         installedLabel = versionLabel(info.versionName ?: code(info).toString())
+        refreshInstalledNotes(code(info))
+    }
+
+    private fun refreshInstalledNotes(installed: Long = installedCode()) {
+        val cached = InstalledReleaseNotes.fromCache(installed, notesPrefs.getString("notes-$installed", null))
+        val bundled = runCatching {
+            assets.open(InstalledReleaseNotes.assetPath(installed)).bufferedReader().use { reader ->
+                // CI produces at most 2,400 user-facing characters plus fixed boilerplate.
+                val chars = CharArray(4096)
+                var count = 0
+                while (count < chars.size) {
+                    val read = reader.read(chars, count, chars.size - count)
+                    if (read < 0) break
+                    count += read
+                }
+                if (count == chars.size || reader.read() != -1) null else String(chars, 0, count)
+            }
+        }.getOrNull()
+        installedNotes = InstalledReleaseNotes.select(installed, cached, InstalledReleaseNotes.fromBundle(installed, bundled))
+    }
+
+    private fun rememberOfficialRelease(release: AppRelease) {
+        val record = InstalledReleaseNotes.fromRelease(release) ?: return
+        val installed = installedCode()
+        // Retain only the current build and the candidate. This preference
+        // store survives clearing DownloadManager state and an in-place install.
+        val editor = notesPrefs.edit()
+        val allowed = setOf("notes-$installed", "notes-${record.code}")
+        notesPrefs.all.keys.filter { it !in allowed }.forEach { editor.remove(it) }
+        editor.putString("notes-${record.code}", record.text).apply()
+        if (record.code == installed) refreshInstalledNotes(installed)
     }
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
@@ -496,11 +530,20 @@ class AppUpdateActivity : ThemedActivity() {
         sizeLabel.visibility = if (!tag.isNullOrBlank() && size > 0) View.VISIBLE else View.GONE
         val downloadSize = if (size > 0) android.text.format.Formatter.formatShortFileSize(this, size) else ""
         if (sizeLabel.text.toString() != downloadSize) sizeLabel.text = downloadSize
-        releaseNotesSection.visibility = if (phase == Phase.AVAILABLE && candidate != null) View.VISIBLE else View.GONE
-        val notesVersion = if (releaseNotesSection.visibility == View.VISIBLE)
-            candidate?.tag?.let { "Versão ${versionLabel(it)}" }.orEmpty() else ""
-        val notes = if (releaseNotesSection.visibility == View.VISIBLE)
-            candidate?.notes ?: ReleaseNotes.UNAVAILABLE else ""
+        val showCandidateNotes = phase == Phase.AVAILABLE && candidate != null
+        val showInstalledNotes = !showCandidateNotes && candidate == null && downloadId == -1L &&
+            (phase == Phase.CURRENT || phase == Phase.CHECKING || phase == Phase.ERROR || phase == Phase.CANCELLED)
+        releaseNotesSection.visibility = if (showCandidateNotes || showInstalledNotes) View.VISIBLE else View.GONE
+        val notesVersion = when {
+            showCandidateNotes -> candidate?.tag?.let { "Versão ${versionLabel(it)}" }.orEmpty()
+            showInstalledNotes -> "Versão $installedLabel · instalada"
+            else -> ""
+        }
+        val notes = when {
+            showCandidateNotes -> candidate?.notes ?: ReleaseNotes.UNAVAILABLE
+            showInstalledNotes -> installedNotes
+            else -> ""
+        }
         if (releaseNotesVersion.text.toString() != notesVersion) releaseNotesVersion.text = notesVersion
         if (releaseNotesText.text.toString() != notes) releaseNotesText.text = notes
         val detail = if (phase == Phase.AVAILABLE) "Seus dados são mantidos." else message
@@ -576,12 +619,14 @@ class AppUpdateActivity : ThemedActivity() {
         if (id == -1L) {
             val available = candidate
             if (available != null && ReleasePolicy.isNewer(available.tag, installedCode())) {
+                rememberOfficialRelease(available)
                 show(Phase.AVAILABLE, "A atualização mantém seus dados. Depois do download, confirme a instalação no Android.")
                 return
             }
             candidate = null
             show(Phase.CHECKING, "Consultando o repositório oficial.")
             background(task = { ReleaseClient.latest() }) { release ->
+                rememberOfficialRelease(release)
                 if (!ReleasePolicy.isNewer(release.tag, installedCode())) {
                     show(Phase.CURRENT, "Seu aplicativo já está atualizado.")
                 } else {
