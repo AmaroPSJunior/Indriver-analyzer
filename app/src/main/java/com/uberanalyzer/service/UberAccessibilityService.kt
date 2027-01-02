@@ -1,5 +1,6 @@
 package com.uberanalyzer.service
 
+import com.uberanalyzer.diagnostics.*
 import android.accessibilityservice.AccessibilityService
 import android.content.Intent
 import android.graphics.Rect
@@ -81,7 +82,7 @@ class UberAccessibilityService : AccessibilityService() {
     private val previewDedup = CapturePreviewDedup()
     private var previewPublishedWindow: RegionWindow? = null
     private var previewPublishedFilter: String? = null
-    private val logicalListSession=LogicalListSession<RegionWindow>()
+    private val logicalListSession=LogicalTracePolicy<RegionWindow>(AnalyzerDiagnostics.session)
     private val sessionInstance=java.util.UUID.randomUUID().toString()
     private fun rosterSessionToken()="$sessionInstance:${logicalListSession.epoch}"
     private val visualQueue = RideVisualQueue<Long>()
@@ -300,6 +301,16 @@ class UberAccessibilityService : AccessibilityService() {
             recentFareProofKeys = null
             if (isExactInDrivePackage(pkg)) {
                 regionScreenRevision++
+                if(CapturePreviewWatch.visible && AnalyzerDiagnostics.session.recording()) {
+                    val reason=when(event.eventType){
+                        AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED->TraceReason.CONTENT
+                        AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED->TraceReason.WINDOW
+                        else->if(android.os.Build.VERSION.SDK_INT>=28 && event.scrollDeltaY!=0)TraceReason.VERTICAL
+                            else if(android.os.Build.VERSION.SDK_INT>=28 && event.scrollDeltaX!=0)TraceReason.HORIZONTAL
+                            else TraceReason.SCROLL_UNKNOWN
+                    }
+                    AnalyzerDiagnostics.session.event(TraceStage.EVENT,reason,revision=regionScreenRevision)
+                }
                 positionInvalidatedAt=now
                 // An exact-app mutation revokes the old actionable snapshot.
                 // A later row-only visual witness cannot restore authority.
@@ -320,7 +331,7 @@ class UberAccessibilityService : AccessibilityService() {
                         nodeVisualProofs.clear()
                         overlayPositionRecheck.cancel()
                         scanHandler.removeCallbacks(overlayPositionDeadline)
-                        com.uberanalyzer.overlay.RideBorderOverlay.clear()
+                        com.uberanalyzer.overlay.RideBorderOverlay.clear(TraceReason.POSITION_INVALIDATED)
                     } else if (overlayPositionRecheck.request(now)) {
                         // A repeated event does not extend this safety deadline.
                         scanHandler.postDelayed(overlayPositionDeadline, com.uberanalyzer.overlay.OverlayPositionRecheck.GRACE_MS)
@@ -336,7 +347,7 @@ class UberAccessibilityService : AccessibilityService() {
                         nodeVisualProofs.clear()
                         overlayPositionRecheck.cancel()
                         scanHandler.removeCallbacks(overlayPositionDeadline)
-                        com.uberanalyzer.overlay.RideBorderOverlay.clear()
+                        com.uberanalyzer.overlay.RideBorderOverlay.clear(TraceReason.WINDOW_LOST)
                     } else if (overlayPositionRecheck.request(now)) {
                         scanHandler.postDelayed(overlayPositionDeadline,com.uberanalyzer.overlay.OverlayPositionRecheck.GRACE_MS)
                     }
@@ -780,7 +791,11 @@ class UberAccessibilityService : AccessibilityService() {
         if (window == null || !CapturePreviewWatch.visible || revision != regionScreenRevision || !CapturePreviewPolicy.canPublish(
                 observedAt, now, selectionInvalidatedAt, epoch, dismissViewportEpoch, currentCapture,
                 findRideWindow(inDriveOnly = true, exactInDrive = true) == window, gesturePending, pendingSelection != null) ||
-            observedAt < lastPreviewObservedAt || observedAt < capturedAt) return
+            observedAt < lastPreviewObservedAt || observedAt < capturedAt) {
+            if(CapturePreviewWatch.visible && window?.let{isExactInDrivePackage(it.packageName)}==true)
+                AnalyzerDiagnostics.session.event(TraceStage.PREVIEW,TraceReason.REJECTED_STALE,rides.size,generation=generation,revision=regionScreenRevision)
+            return
+        }
         val settings = com.uberanalyzer.settings.SettingsManager(this)
         if(changeRosterAppIfProved(window,context,android.os.SystemClock.elapsedRealtime())) return
         val admission=logicalListSession.admit(window,context)
@@ -791,6 +806,8 @@ class UberAccessibilityService : AccessibilityService() {
         if(admission.rebindPhysical) visualQueue.rebindPhysical(observedAt)
         val known=visualProjection?.confirmed?.mapNotNull{RideVisualQueue.key(it)}.orEmpty().toSet()
         val currentRows=if(admission.allowComplete) rides else rides.filter{RideVisualQueue.key(it) in known}
+        AnalyzerDiagnostics.session.event(TraceStage.PREVIEW,if(admission.allowComplete)TraceReason.ACCEPTED else TraceReason.PARTIAL,
+            currentRows.size,flags=if(fromNodes)1 else 0,generation=generation,revision=regionScreenRevision)
         val direction = settings.getDestinationDirectionFilterEnabled()
         val region = RegionDismissSession.needsVisualScan || RegionDismissSession.active != null
         // OCR previews can omit an entire card. Do not retire stationary
@@ -864,7 +881,20 @@ class UberAccessibilityService : AccessibilityService() {
 
     private fun recordVisualProjection(projection: RideVisualQueue.Snapshot, window: RegionWindow,
         observedAt: Long, generation: Long, settings: com.uberanalyzer.settings.SettingsManager) {
-        if (observedAt<visualProjectionAt) return
+        if (observedAt<visualProjectionAt) {
+            AnalyzerDiagnostics.session.event(TraceStage.QUEUE,TraceReason.REJECTED_STALE,generation=generation)
+            return
+        }
+        if(CapturePreviewWatch.visible && isExactInDrivePackage(window.packageName) && AnalyzerDiagnostics.session.recording()) {
+            // Slot flags only, never any identity, price or address identifier.
+            val confirmed=projection.confirmed.mapNotNull{RideVisualQueue.key(it)}.toSet()
+            val slots=projection.rows.take(3).foldIndexed(0){i,mask,row->
+                val key=RideVisualQueue.key(row)
+                mask or (if(key!=null && key in projection.present)1 shl i else 0) or (if(key!=null && key in confirmed)1 shl (i+3) else 0)
+            }
+            AnalyzerDiagnostics.session.event(TraceStage.QUEUE,if(projection.complete)TraceReason.ACCEPTED else TraceReason.PARTIAL,
+                projection.rows.size,projection.present.size,flags=slots,generation=generation,revision=regionScreenRevision)
+        }
         visualProjection=projection
         visualProjectionWindow=window
         visualProjectionAt=observedAt
@@ -907,6 +937,9 @@ class UberAccessibilityService : AccessibilityService() {
 
     private fun sendReadOnlyProjection(projection: RideVisualQueue.Snapshot, visible: List<InDriverRide>,
         settings: com.uberanalyzer.settings.SettingsManager, observedAt: Long, generation: Long, presenceOnly: Boolean = false) {
+        if(CapturePreviewWatch.visible && visualProjectionWindow?.let{isExactInDrivePackage(it.packageName)}==true)
+            AnalyzerDiagnostics.session.event(TraceStage.BROADCAST,if(presenceOnly)TraceReason.HEARTBEAT else TraceReason.FULL,
+            visible.size,projection.present.size,generation=generation)
         val json = visualProjectionJson(projection,visible,observedAt)
         sendBroadcast(Intent("com.uberanalyzer.ACTION_INDRIVE_ROUTE_DETECTED").apply {
             setPackage(packageName)
@@ -1325,6 +1358,9 @@ class UberAccessibilityService : AccessibilityService() {
         // This protects the native overlay/recentRides as well as the map receiver:
         // even a visual-only fallback may not overwrite a more recent preview.
         if (observedAt < lastPreviewObservedAt || !previewActionGate.canProject(observedAt)) {
+            if(CapturePreviewWatch.visible && capture.window?.let{isExactInDrivePackage(it.packageName)}==true)
+                AnalyzerDiagnostics.session.event(TraceStage.SCAN,TraceReason.REJECTED_STALE,
+                rides.size,generation=capture.token.generation,revision=regionScreenRevision)
             captureCycle.requestAnother(android.os.SystemClock.elapsedRealtime())
             return
         }
@@ -1368,6 +1404,10 @@ class UberAccessibilityService : AccessibilityService() {
             oldKeys.isNotEmpty() && nextKeys.isNotEmpty() &&
             (nextKeys.none{it in oldKeys} || shifted.size>=2 && shifted.all{kotlin.math.abs(it)>24 &&
                 kotlin.math.abs(it-shifted.first())<=10})
+        if(CapturePreviewWatch.visible && isExactInDrivePackage(window.packageName))
+            AnalyzerDiagnostics.session.event(TraceStage.SCAN,if(actualEmpty)TraceReason.CONFIRMED_EMPTY else TraceReason.ACCEPTED,
+            currentRows.size,flags=(if(canAct)1 else 0) or (if(positions)2 else 0) or (if(projectionComplete)4 else 0),
+            generation=capture.token.generation,revision=regionScreenRevision)
         val projection = visualQueue.observe(visualScope, if (positions) currentRows else emptyList(),
             complete = projectionComplete && canAct, observedAt = observedAt,
             confirmedEmpty = actualEmpty, sourceComplete = canAct && positions,tailCoverage=if(canAct) tailCoverage else null,
@@ -1548,6 +1588,7 @@ class UberAccessibilityService : AccessibilityService() {
         if(transition==LogicalListSession.Transition.NONE) return
         val before=visualProjectionWindow ?: return
         val reset=transition==LogicalListSession.Transition.RESET
+        AnalyzerDiagnostics.session.event(TraceStage.LOGICAL_SCOPE,if(reset)TraceReason.RESET else TraceReason.SUSPENDED)
         if(reset) {
             visualQueue.clear()
             visualProjection=null
@@ -1575,7 +1616,7 @@ class UberAccessibilityService : AccessibilityService() {
         invalidateDirectionWork()
         overlayPositionRecheck.cancel()
         scanHandler.removeCallbacks(overlayPositionDeadline)
-        com.uberanalyzer.overlay.RideBorderOverlay.clear()
+        com.uberanalyzer.overlay.RideBorderOverlay.clear(if(reset)TraceReason.RESET else TraceReason.SUSPENDED)
         sendBroadcast(Intent("com.uberanalyzer.ACTION_INDRIVE_ROUTE_DETECTED").apply{
             setPackage(packageName)
             putVisualScope(com.uberanalyzer.settings.SettingsManager(this@UberAccessibilityService),before,oldSession)
@@ -1650,10 +1691,11 @@ class UberAccessibilityService : AccessibilityService() {
         collections:MutableList<RideVisualQueue.CollectionEvidence>?=null,hints:NativeListHints?=null): List<MlKitScreenOcrEngine.OcrLine> {
         check(android.os.Looper.myLooper() == scanHandler.looper)
         val lines = mutableListOf<MlKitScreenOcrEngine.OcrLine>()
+        val tree=if(isExactInDrivePackage(window.packageName) && CapturePreviewWatch.visible) AnalyzerDiagnostics.session.beginTree() else null
         fun readRoot(root: AccessibilityNodeInfo) {
             try {
                 if (root.packageName?.toString() == window.packageName && root.windowId == window.id)
-                    collectPositionedText(root, lines, collections,hints)
+                    collectPositionedText(root, lines, collections,hints,diagnosticTree=tree,diagnosticWindow=window.bounds)
             } finally { root.recycle() }
         }
         return try {
@@ -1666,6 +1708,8 @@ class UberAccessibilityService : AccessibilityService() {
         } catch (e: Exception) {
             Log.w("UberAccessibility", "Leitura dos elementos da tela falhou (${e.javaClass.simpleName}).")
             emptyList()
+        } finally {
+            tree?.let{AnalyzerDiagnostics.session.finishTree(it,lastCommittedGeneration,regionScreenRevision)}
         }
     }
 
@@ -2104,6 +2148,7 @@ class UberAccessibilityService : AccessibilityService() {
     }
 
     private fun sendVisualEmptyProjection() {
+        if(CapturePreviewWatch.visible) AnalyzerDiagnostics.session.event(TraceStage.BROADCAST,TraceReason.VISUAL_EMPTY)
         // A provisional empty projection does not prove the original price rows vanished.
         sendBroadcast(Intent("com.uberanalyzer.ACTION_INDRIVE_ROUTE_DETECTED").apply {
             setPackage(packageName)
@@ -2117,7 +2162,9 @@ class UberAccessibilityService : AccessibilityService() {
 
     private fun sendEmptyProjection(directionVerified: Boolean = false, targetKey: String? = null, target: DirectionPoint? = null,
         listEmpty:Boolean=false) {
-        com.uberanalyzer.overlay.RideBorderOverlay.clear()
+        if(CapturePreviewWatch.visible && visualProjectionWindow?.let{isExactInDrivePackage(it.packageName)}==true)
+            AnalyzerDiagnostics.session.event(TraceStage.BROADCAST,if(listEmpty)TraceReason.CONFIRMED_EMPTY else TraceReason.FILTER_EMPTY)
+        com.uberanalyzer.overlay.RideBorderOverlay.clear(if(listEmpty)TraceReason.CONFIRMED_EMPTY else TraceReason.FILTER_EMPTY)
         sendBroadcast(Intent("com.uberanalyzer.ACTION_INDRIVE_ROUTE_DETECTED").apply {
             setPackage(packageName)
             putVisualScope(com.uberanalyzer.settings.SettingsManager(this@UberAccessibilityService),recentPhysicalWindow)
@@ -2264,9 +2311,41 @@ class UberAccessibilityService : AccessibilityService() {
         node: AccessibilityNodeInfo,
         lines: MutableList<com.uberanalyzer.ocr.MlKitScreenOcrEngine.OcrLine>,
         collections: MutableList<RideVisualQueue.CollectionEvidence>?=null,
-        hints:NativeListHints?=null,selectedClickableParent:Boolean=false
+        hints:NativeListHints?=null,selectedClickableParent:Boolean=false,
+        diagnosticTree:TraceTree?=null,diagnosticWindow:Rect?=null,parent:Int=-1,order:Int=0
     ) {
         if (!node.isVisibleToUser || node.packageName?.toString() == packageName) return
+        val diagnosticIndex=if(diagnosticTree!=null && diagnosticWindow!=null && diagnosticTree.canAdd() &&
+            isExactInDrivePackage(node.packageName?.toString().orEmpty())) runCatching {
+                val bounds=Rect().also(node::getBoundsInScreen)
+                val label=if(node.isPassword) "" else node.text?.toString() ?: node.contentDescription?.toString().orEmpty()
+                val role=when {
+                    node.collectionInfo!=null->NodeRole.COLLECTION
+                    node.collectionItemInfo!=null->NodeRole.COLLECTION_ITEM
+                    RideParser.directFareLabel(label)?.price!=null->NodeRole.FARE
+                    label.contains("R$") && label.contains("/km",true)->NodeRole.RATE
+                    com.uberanalyzer.parser.RideAddressParser.isAddress(label)->NodeRole.ADDRESS
+                    com.uberanalyzer.parser.RideCardLayout.isCardEnd(label)->NodeRole.ACTION
+                    node.isClickable->NodeRole.CONTROL
+                    label.isNotBlank()->NodeRole.LABEL
+                    node.childCount>0->NodeRole.CONTAINER
+                    else->NodeRole.UNKNOWN
+                }
+                fun band(value:Int,start:Int,end:Int,horizontal:Boolean):NodeBand {
+                    if(value !in start until end || end<=start)return NodeBand.OUTSIDE
+                    return when((value-start).toLong()*3/(end-start)){
+                        0L->if(horizontal)NodeBand.LEFT else NodeBand.TOP
+                        1L->NodeBand.CENTER
+                        else->if(horizontal)NodeBand.RIGHT else NodeBand.BOTTOM
+                    }
+                }
+                val flags=(if(node.isClickable)1 else 0) or (if(node.isScrollable)2 else 0) or
+                    (if(node.isEnabled)4 else 0) or (if(node.isSelected)8 else 0) or
+                    (if(node.isFocusable)16 else 0) or (if(node.isPassword)32 else 0)
+                diagnosticTree.node(parent,order,role,
+                    band(bounds.centerX(),diagnosticWindow.left,diagnosticWindow.right,true),
+                    band(bounds.centerY(),diagnosticWindow.top,diagnosticWindow.bottom,false),flags)
+            }.getOrDefault(-1) else -1
         run {
             val text = node.text?.toString()?.takeIf { it.isNotBlank() }
                 ?: node.contentDescription?.toString()?.takeIf { it.isNotBlank() }
@@ -2294,7 +2373,8 @@ class UberAccessibilityService : AccessibilityService() {
                     items.add(RideVisualQueue.CollectionEvidence.Item(item.rowIndex,item.rowSpan,
                         item.columnIndex,item.columnSpan,proofBox(child)))
                 }
-                collectPositionedText(child, lines, collections,hints,node.isSelected && node.isClickable)
+                collectPositionedText(child, lines, collections,hints,node.isSelected && node.isClickable,
+                    diagnosticTree.takeIf{diagnosticIndex>=0},diagnosticWindow,diagnosticIndex,i)
             } finally { child.recycle() }
         }
         if(listCandidate && collectionInfo!=null) {
@@ -2533,6 +2613,9 @@ class UberAccessibilityService : AccessibilityService() {
     }
 
     private fun dispatchHideGesture(itemIndex: Int, target: SwipeTarget.Gesture, logGesture: Boolean = true): Boolean {
+        val traceToken=if(CapturePreviewWatch.visible && recentPhysicalWindow?.let{isExactInDrivePackage(it.packageName)}==true &&
+            AnalyzerDiagnostics.session.recording())AnalyzerDiagnostics.session.activeToken()else null
+        AnalyzerDiagnostics.session.gestureOutcome(traceToken,TraceReason.GESTURE_REQUEST,itemIndex)
         invalidateCaptureForGesture()
         return try {
             val startX = target.startX
@@ -2550,22 +2633,28 @@ class UberAccessibilityService : AccessibilityService() {
             val success = dispatchGesture(gestureBuilder.build(), object : GestureResultCallback() {
                 override fun onCompleted(gestureDescription: android.accessibilityservice.GestureDescription?) {
                     super.onCompleted(gestureDescription)
+                    AnalyzerDiagnostics.session.gestureOutcome(traceToken,TraceReason.GESTURE_COMPLETED,itemIndex)
                     finishHideGesture()
                     if (logGesture) sendDebugLog("🖐️ Gesto de deslizar (item ${itemIndex + 1}) executado no inDrive!")
                 }
 
                 override fun onCancelled(gestureDescription: android.accessibilityservice.GestureDescription?) {
                     super.onCancelled(gestureDescription)
+                    AnalyzerDiagnostics.session.gestureOutcome(traceToken,TraceReason.GESTURE_CANCELLED,itemIndex)
                     finishHideGesture()
                     if (logGesture) sendDebugLog("⚠️ Gesto de deslizar cancelado pelo sistema Android (verifique se em modo split-screen).")
                 }
             }, scanHandler)
 
-            if (!success) finishHideGesture()
+            if (!success) {
+                AnalyzerDiagnostics.session.gestureOutcome(traceToken,TraceReason.GESTURE_FAILED,itemIndex)
+                finishHideGesture()
+            }
 
             if (logGesture) sendDebugLog("👆 Disparando toque/deslize físico na tela para item ${itemIndex + 1} (X: ${startX.toInt()}➔${endX.toInt()}, Y: ${targetY.toInt()})...")
             success
         } catch (e: Exception) {
+            AnalyzerDiagnostics.session.gestureOutcome(traceToken,TraceReason.GESTURE_FAILED,itemIndex)
             finishHideGesture()
             Log.e("UberAccessibility", "Erro ao disparar gesto de ocultar: ${e.message}")
             false
@@ -2692,6 +2781,7 @@ class UberAccessibilityService : AccessibilityService() {
         historyWriter.close()
         destinationFilterExecutor.shutdownNow()
         directionWorkers.shutdownNow()
+        if(AnalyzerDiagnostics.session.recording())AnalyzerDiagnostics.stop()
         super.onDestroy()
         try {
             unregisterReceiver(hideTripReceiver)

@@ -1,5 +1,6 @@
 package com.uberanalyzer
 
+import com.uberanalyzer.diagnostics.*
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.BroadcastReceiver
@@ -176,6 +177,29 @@ class MainActivity : ThemedActivity() {
         val visualFresh: Boolean = true
     )
 
+    private var diagnosticBadge:TextView?=null
+    private val diagnosticHandler=Handler(Looper.getMainLooper())
+    private val diagnosticTick=object:Runnable{
+        override fun run(){
+            if(isDestroyed)return
+            refreshDiagnosticBadge()
+        }
+    }
+    private fun refreshDiagnosticBadge(){
+        diagnosticHandler.removeCallbacks(diagnosticTick)
+        val state=AnalyzerDiagnostics.session.status()
+        diagnosticBadge?.apply{
+            visibility=if(state.recording)View.VISIBLE else View.GONE
+            text=if(state.recording)"● Diagnóstico ativo • ${(state.remainingMs+999)/1000} s" else ""
+        }
+        if(state.recording)diagnosticHandler.postDelayed(diagnosticTick,1000L)
+    }
+    @Deprecated("Android document picker result")
+    override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?){
+        super.onActivityResult(requestCode,resultCode,data)
+        if(requestCode==DiagnosticPanel.EXPORT_REQUEST && resultCode==RESULT_OK)
+            data?.data?.let{DiagnosticPanel.export(this,it)}
+    }
     private var lastDetectedRidesJsonStr: String? = null
     private var activeJsonDialog: androidx.appcompat.app.AlertDialog? = null
 
@@ -192,30 +216,37 @@ class MainActivity : ThemedActivity() {
             val visualOnly = intent?.getBooleanExtra("capture_visual_only", false) == true
             val capturePreview = intent?.getBooleanExtra("capture_preview", false) == true
             val reconciled = intent?.getBooleanExtra("capture_visual_reconciled", false) == true
-            // Notifications are not an original list capture; they cannot
-            // overwrite a live or temporarily suspended split-screen roster.
+            fun outcome(reason:TraceReason,count:Int=0){
+                if(capture>0L)AnalyzerDiagnostics.session.event(TraceStage.RECEIVER,reason,count,
+                    flags=(if(capturePreview)1 else 0) or (if(reconciled)2 else 0),generation=captureGen)
+            }
+            // Notifications are not an original list capture.
             if(capture<=0L && (latestListSession!=null || isInMultiWindowMode)) return
             if (capture>0L) {
-                val scope=intent?.getStringExtra("capture_presence_scope") ?: return
-                val window=intent?.getStringExtra("capture_window_scope") ?: return
-                val session=intent?.getStringExtra("capture_list_session") ?: return
-                if(capture<latestCaptureAt || capture==latestCaptureAt && captureGen<latestCaptureGeneration) return
+                val scope=intent?.getStringExtra("capture_presence_scope") ?: run{outcome(TraceReason.INVALID_PAYLOAD);return}
+                val window=intent?.getStringExtra("capture_window_scope") ?: run{outcome(TraceReason.INVALID_PAYLOAD);return}
+                val session=intent?.getStringExtra("capture_list_session") ?: run{outcome(TraceReason.INVALID_PAYLOAD);return}
+                if(capture<latestCaptureAt || capture==latestCaptureAt && captureGen<latestCaptureGeneration){outcome(TraceReason.REJECTED_STALE);return}
                 if(scopeReset || suspended) {
                     if(session==latestListSession) {
                         latestCaptureAt=capture
                         latestCaptureGeneration=captureGen
+                        outcome(if(scopeReset)TraceReason.RESET else TraceReason.SUSPENDED,if(scopeReset)0 else latestCapturedRoutes.size)
                         if(scopeReset) clearVisibleMembership() else suspendVisibleMembership(capture)
-                    }
+                    }else outcome(TraceReason.REJECTED_SCOPE)
                     return
                 }
-                if(scope!=currentVisualPresenceScope()) return
+                if(scope!=currentVisualPresenceScope()){outcome(TraceReason.REJECTED_SCOPE);return}
                 val changedSession=session!=latestListSession
                 val changedFilter=scope!=latestVisualScope
                 val changedPhysical=window!=latestVisualWindow
                 val delta=intent?.getBooleanExtra("capture_presence_only",false)==true ||
                     intent?.getBooleanExtra("fare_prune_only",false)==true || intent?.getBooleanExtra("direction_partial",false)==true
                 if(changedSession || changedFilter || changedPhysical) {
-                    if(delta) return
+                    if(delta){outcome(TraceReason.REJECTED_SCOPE);return}
+                    AnalyzerDiagnostics.session.event(TraceStage.LOGICAL_SCOPE,when{
+                        changedSession->TraceReason.SESSION_CHANGED;changedFilter->TraceReason.FILTER_CHANGED;else->TraceReason.PHYSICAL_REBOUND},
+                        flags=(if(changedSession)1 else 0) or (if(changedFilter)2 else 0) or (if(changedPhysical)4 else 0),generation=captureGen)
                     latestListSession=session
                     latestVisualScope=scope
                     latestVisualWindow=window
@@ -241,7 +272,7 @@ class MainActivity : ThemedActivity() {
                 if (!settingsManager.getAutoHideEnabled() || settingsManager.getDestinationDirectionFilterEnabled() ||
                     regionCommitted != null || regionPreferences.getBoolean("enabled", false) ||
                     latestCaptureVisualOnly || !FareProjectionPrune.isCurrent(capture, captureGen,
-                        latestCaptureAt, latestCaptureGeneration, android.os.SystemClock.elapsedRealtime())) return
+                        latestCaptureAt, latestCaptureGeneration, android.os.SystemClock.elapsedRealtime())) {outcome(TraceReason.FILTER_REJECTED);return}
                 val proofs = runCatching {
                     val array = JSONArray(intent.getStringExtra("fare_rejected_json") ?: "[]")
                     (0 until array.length()).map { index ->
@@ -249,45 +280,47 @@ class MainActivity : ThemedActivity() {
                         FareProjectionPrune.Proof(RideSelection.Identity(item.getString("pickup"),
                             item.getString("dropoff"), item.getDouble("price")), item.getDouble("rate"))
                     }
-                }.getOrNull() ?: return
+                }.getOrNull() ?: run{outcome(TraceReason.INVALID_PAYLOAD);return}
                 val retained = FareProjectionPrune.retain(latestCapturedRoutes, proofs,
                     settingsManager.getMinKmValue().toDouble(), settingsManager.getProtectHighProfitEnabled(),
                     settingsManager.getProtectHighProfitRate().toDouble()) {
                     RideSelection.Identity(it.pickup, it.dropoff, it.price)
                 }
-                if (retained.size == latestCapturedRoutes.size) return
+                if (retained.size == latestCapturedRoutes.size){outcome(TraceReason.NO_CHANGE,retained.size);return}
                 latestCaptureAt = capture
                 latestCaptureGeneration = captureGen
                 fareProjectionPending = true
                 regionGestureCaptureAt = 0L
                 regionLastOfferAt = 0L
+                outcome(if(retained.isEmpty())TraceReason.FILTER_EMPTY else TraceReason.ACCEPTED,retained.size)
                 displayRoutesOnMap(retained, allowCached = false)
                 scheduleCapturePreviewExpiry(capture)
                 return
             }
             if (visualOnly && (settingsManager.getDestinationDirectionFilterEnabled() || regionCommitted != null ||
-                    regionPreferences.getBoolean("enabled", false))) return
+                    regionPreferences.getBoolean("enabled", false))) {outcome(TraceReason.FILTER_REJECTED);return}
             val directionPending = intent?.getBooleanExtra("direction_pending", false) == true
             val pendingTarget = if (directionPending) intent?.getStringExtra("direction_filter_address") else null
             if (capture > 0L && (capture < latestCaptureAt ||
-                (capture == latestCaptureAt && captureGen < latestCaptureGeneration))) return
+                (capture == latestCaptureAt && captureGen < latestCaptureGeneration))) {outcome(TraceReason.REJECTED_STALE);return}
             if (intent?.getBooleanExtra("capture_presence_only", false) == true) {
                 if (capture <= 0L || intent?.getStringExtra("capture_presence_scope")!=currentVisualPresenceScope() ||
                     directionPending != settingsManager.getDestinationDirectionFilterEnabled() ||
-                    directionPending && pendingTarget != settingsManager.getSelectedDestinationFilterAddress()) return
-                refreshVisualPresence(ridesJsonStr, capture)
+                    directionPending && pendingTarget != settingsManager.getSelectedDestinationFilterAddress()) {outcome(TraceReason.FILTER_REJECTED);return}
+                val accepted=refreshVisualPresence(ridesJsonStr, capture)
+                outcome(accepted,latestCapturedRoutes.size)
                 return
             }
             // A late lightweight result cannot downgrade the same definitive capture.
             if (capturePreview && capture == latestCaptureAt && captureGen == latestCaptureGeneration &&
-                !latestCapturePreview) return
+                !latestCapturePreview) {outcome(TraceReason.REJECTED_STALE);return}
             if (directionPending && (!settingsManager.getDestinationDirectionFilterEnabled() ||
-                    pendingTarget.isNullOrBlank() || pendingTarget != settingsManager.getSelectedDestinationFilterAddress())) return
+                    pendingTarget.isNullOrBlank() || pendingTarget != settingsManager.getSelectedDestinationFilterAddress())) {outcome(TraceReason.FILTER_REJECTED);return}
             val directionPartial = intent?.getBooleanExtra("direction_partial", false) == true
             val directionFilterVerified = intent?.getBooleanExtra("direction_filter_verified", false) == true
             val verifiedTarget = if (directionFilterVerified) intent?.getStringExtra("direction_filter_address") else null
             if (verifiedTarget != null && (!settingsManager.getDestinationDirectionFilterEnabled() ||
-                    verifiedTarget != settingsManager.getSelectedDestinationFilterAddress())) return
+                    verifiedTarget != settingsManager.getSelectedDestinationFilterAddress())) {outcome(TraceReason.FILTER_REJECTED);return}
             if (verifiedTarget != null) {
                 val lat = intent?.getDoubleExtra("direction_target_latitude", Double.NaN) ?: Double.NaN
                 val lng = intent?.getDoubleExtra("direction_target_longitude", Double.NaN) ?: Double.NaN
@@ -387,7 +420,7 @@ class MainActivity : ThemedActivity() {
                 routesList.addAll(merged)
             }
 
-            if ((capturePreview || visualOnly) && routesList.isEmpty() && !reconciled && !confirmedEmpty) return
+            if ((capturePreview || visualOnly) && routesList.isEmpty() && !reconciled && !confirmedEmpty) {outcome(TraceReason.UNCONFIRMED_EMPTY);return}
             if (directionPending) {
                 // Retain only prior confirmed identities present in this fresh capture and order.
                 // New directions are not exposed while their coordinates are being verified.
@@ -404,13 +437,14 @@ class MainActivity : ThemedActivity() {
                 fareProjectionPending = false
                 regionGestureCaptureAt = 0L
                 regionLastOfferAt = if (retained.isEmpty()) 0L else android.os.SystemClock.elapsedRealtime()
+                outcome(if(retained.isEmpty())TraceReason.FILTER_EMPTY else TraceReason.PARTIAL,retained.size)
                 displayRoutesOnMap(retained, allowCached = false)
                 scheduleCapturePreviewExpiry(capture)
                 return
             }
             // A verified empty result clears stale routes; transient, unverified reads do not.
-            if (routesList.isEmpty() && verifiedTarget == null && !confirmedEmpty && !filterEmpty && !visualOnly && !reconciled) return
-            if (directionPartial && (verifiedTarget==null || verifiedTarget!=directionPendingTarget)) return
+            if (routesList.isEmpty() && verifiedTarget == null && !confirmedEmpty && !filterEmpty && !visualOnly && !reconciled){outcome(TraceReason.UNCONFIRMED_EMPTY);return}
+            if (directionPartial && (verifiedTarget==null || verifiedTarget!=directionPendingTarget)){outcome(TraceReason.FILTER_REJECTED);return}
             if (directionPartial && verifiedTarget != null && verifiedTarget == directionPendingTarget) {
                 // An individual direction lookup can finish before the others.
                 // Pending does not refute still-present previously verified routes.
@@ -442,6 +476,8 @@ class MainActivity : ThemedActivity() {
 
             regionGestureCaptureAt = if (visualOnly || directionPartial || capturePreview) 0L else intent?.getLongExtra("region_capture_at", 0L) ?: 0L
             regionLastOfferAt = if (visualOnly || routesList.isEmpty()) 0L else android.os.SystemClock.elapsedRealtime()
+            outcome(when{confirmedEmpty->TraceReason.CONFIRMED_EMPTY;filterEmpty||routesList.isEmpty()&&verifiedTarget!=null->TraceReason.FILTER_EMPTY;
+                routesList.isEmpty()->TraceReason.VISUAL_EMPTY;capturePreview||directionPartial->TraceReason.PARTIAL;else->TraceReason.ACCEPTED},routesList.size)
             displayRoutesOnMap(routesList, allowCached = verifiedTarget == null && !confirmedEmpty && !filterEmpty && !visualOnly && !capturePreview,
                 authoritativeEmpty=confirmedEmpty || filterEmpty || directionFilterVerified && !directionProjectionPending)
             scheduleCapturePreviewExpiry(capture)
@@ -497,13 +533,13 @@ class MainActivity : ThemedActivity() {
         }.filter {it.visualConfirmed || it.visualExpiresAt>now}
     }
 
-    private fun refreshVisualPresence(json: String?, capture: Long) {
+    private fun refreshVisualPresence(json: String?, capture: Long):TraceReason {
         val proofs = runCatching {
             val array=JSONArray(json ?: "[]")
             (0 until array.length()).map { i -> array.getJSONObject(i) }
-        }.getOrNull() ?: return
+        }.getOrNull() ?: return TraceReason.INVALID_PAYLOAD
         val now = android.os.SystemClock.elapsedRealtime()
-        if (capture > now || now-capture >= 5000L || capture<latestVisualPresenceAt) return
+        if (capture > now || now-capture >= 5000L || capture<latestVisualPresenceAt) return TraceReason.REJECTED_STALE
         latestVisualPresenceAt=capture
         fun refresh(rows: List<RouteData>): List<RouteData> = rows.map { row ->
             val proposed=com.uberanalyzer.service.VisualPresenceRefresh.matchingProof(proofs,row.pickup,row.dropoff,row.price)
@@ -518,7 +554,7 @@ class MainActivity : ThemedActivity() {
         directionPendingCandidates=refresh(directionPendingCandidates)
         val previous=latestCapturedRoutes
         val updated=refresh(previous)
-        if (updated==previous) return
+        if (updated==previous) return TraceReason.NO_CHANGE
         latestCapturedRoutes=updated
         if (regionCommitted!=null && updated.zip(previous).any { (a,b)->a.visualFresh && a.visualExpiresAt>b.visualExpiresAt }) {
             regionLastOfferAt=now
@@ -528,6 +564,7 @@ class MainActivity : ThemedActivity() {
         refreshActiveRouteStatus()
         scheduleCapturePreviewExpiry(latestCaptureAt)
         updateReadingHealth()
+        return TraceReason.HEARTBEAT
     }
 
     private fun latestRouteState(route:RouteData):RouteData =
@@ -560,6 +597,7 @@ class MainActivity : ThemedActivity() {
      * confirmed ride disappeared from the original list. Preserve its map
      * geometry and signal historical presence until current capture returns. */
     private fun suspendVisibleMembership(at:Long=android.os.SystemClock.elapsedRealtime()) {
+        AnalyzerDiagnostics.session.event(TraceStage.MAP,TraceReason.SUSPENDED,latestCapturedRoutes.size)
         latestCaptureAt=maxOf(latestCaptureAt,at)
         latestCapturePreview=true
         latestCaptureVisualOnly=false
@@ -575,6 +613,7 @@ class MainActivity : ThemedActivity() {
     }
 
     private fun clearVisibleMembership() {
+        AnalyzerDiagnostics.session.event(TraceStage.MAP,TraceReason.RESET)
         latestCaptureAt=maxOf(latestCaptureAt,android.os.SystemClock.elapsedRealtime())
         latestVisualScope=null
         latestVisualWindow=null
@@ -616,6 +655,7 @@ class MainActivity : ThemedActivity() {
         val now = android.os.SystemClock.elapsedRealtime()
         val retained = latestCapturedRoutes.filter { it.visualConfirmed || it.visualExpiresAt > now }
         if (retained.size == latestCapturedRoutes.size) return
+        AnalyzerDiagnostics.session.event(TraceStage.MAP,TraceReason.EXPIRED,retained.size,latestCapturedRoutes.size)
         // A timed-out visual identity is not a confirmed deletion or fresh gesture proof.
         latestCapturePreview = true
         if (retained.isEmpty()) regionLastOfferAt = 0L
@@ -800,6 +840,9 @@ class MainActivity : ThemedActivity() {
     }
 
     override fun onDestroy() {
+        diagnosticHandler.removeCallbacks(diagnosticTick)
+        diagnosticBadge=null
+        if(isFinishing && AnalyzerDiagnostics.session.recording())AnalyzerDiagnostics.stop()
         filterWheelDialog?.dismiss()
         filterWheelDialog = null
         regionProjectionHandler.removeCallbacks(expireRegionProjection)
@@ -980,6 +1023,13 @@ class MainActivity : ThemedActivity() {
         })
         routesCardsContainer = rendered.cards
         mainLayoutRoot = rendered.root
+        diagnosticBadge=TextView(this).apply{
+            textSize=12f;setTextColor(visual.text);setBackgroundColor(visual.outline)
+            setPadding(dp(8),dp(4),dp(8),dp(4));visibility=View.GONE
+            setOnClickListener{DiagnosticPanel.show(this@MainActivity,this@MainActivity::refreshDiagnosticBadge)}
+        }
+        rendered.root.addView(diagnosticBadge,0)
+        refreshDiagnosticBadge()
         applyCardsDisplayMode()
         return rendered.root
     }
@@ -1110,6 +1160,8 @@ class MainActivity : ThemedActivity() {
                 runOnUiThread {
                     if (isDestroyed || isFinishing || webView.url != MAP_PAGE_URL ||
                         generation != latestCaptureGeneration || captureAt != latestCaptureAt || position !in 0..3 || captureAt <= 0L) return@runOnUiThread
+                    AnalyzerDiagnostics.session.event(TraceStage.MAP,TraceReason.DRAWN,position,
+                        generation=generation)
                     Log.d("AnalyzerTiming", "gen=$generation phase=route_drawn position=$position elapsed_ms=${android.os.SystemClock.elapsedRealtime() - latestCaptureAt}")
                 }
             }
@@ -2440,6 +2492,8 @@ class MainActivity : ThemedActivity() {
     }
 
     private fun displayRoutesOnMap(routes: List<RouteData>, allowCached: Boolean = true, authoritativeEmpty:Boolean=false) {
+        if(regionGestureVisible)AnalyzerDiagnostics.session.event(TraceStage.MAP,TraceReason.OBSERVED,routes.size,currentActiveRoutes.size,
+            generation=latestCaptureGeneration)
         val configuredMaximum = settingsManager.getMaxRoutes()
         val directionEnabled = settingsManager.getDestinationDirectionFilterEnabled()
         val suppressProvisional = latestCaptureVisualOnly && (directionEnabled || regionCommitted != null)
@@ -2463,6 +2517,10 @@ class MainActivity : ThemedActivity() {
         val allowed = (regionFresh || limited.any{it.visualConfirmed}) && limited.isNotEmpty() && (!directionEnabled ||
             (selectedAddress.isNotBlank() && latestRoutesDirectionFilterAddress == selectedAddress))
         if (!allowed) {
+            AnalyzerDiagnostics.session.event(TraceStage.MAP,when{
+                suppressProvisional||directionEnabled->TraceReason.FILTER_EMPTY
+                !regionFresh->TraceReason.EXPIRED
+                else->TraceReason.VISUAL_EMPTY},0,currentActiveRoutes.size,generation=latestCaptureGeneration)
             routeRenderGeneration++
             retainMapLookups(emptySet())
             lastMapInputs = null
@@ -3148,6 +3206,8 @@ class MainActivity : ThemedActivity() {
     }
 
     private fun pushMapRoutes(jsRoutesArray: JSONArray) {
+        if(regionGestureVisible)AnalyzerDiagnostics.session.event(TraceStage.MAP,TraceReason.FULL,jsRoutesArray.length(),
+            generation=latestCaptureGeneration)
         val jsonStr = JSONObject.quote(jsRoutesArray.toString())
         val jsCall = "javascript:updateMultiRouteMap($jsonStr);"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
@@ -3529,8 +3589,13 @@ class MainActivity : ThemedActivity() {
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, 0, 0, dp(16)) }
         }
 
+        val diagnosticsButton=Button(this).apply{
+            text="🔎 Diagnóstico seguro"
+            setOnClickListener{dialog?.dismiss();DiagnosticPanel.show(this@MainActivity,this@MainActivity::refreshDiagnosticBadge)}
+        }
+        toolsContainer.addView(diagnosticsButton)
         val jsonBtn = Button(this).apply {
-            text = "📜 Hierarquia de Acessibilidade"
+            text = "📜 Hierarquia bruta (local)"
             textSize = 13f
             setTextColor(visual.background)
             setBackgroundColor(visual.accent)

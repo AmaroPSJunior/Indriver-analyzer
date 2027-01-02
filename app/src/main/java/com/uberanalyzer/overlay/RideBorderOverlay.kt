@@ -1,5 +1,7 @@
 package com.uberanalyzer.overlay
 
+import com.uberanalyzer.diagnostics.*
+
 import android.accessibilityservice.AccessibilityService
 import android.graphics.Canvas
 import android.graphics.Color
@@ -30,7 +32,7 @@ object RideBorderOverlay {
     private var ledger = BorderProjectionLedger()
     private val expire: Runnable = Runnable {
         val service = ledgerOwner ?: return@Runnable
-        applySnapshot(service, ledger.expire(SystemClock.elapsedRealtime()), 0L, 0L)
+        applySnapshot(service, ledger.expire(SystemClock.elapsedRealtime()), 0L, 0L, TraceReason.EXPIRED)
     }
 
     private fun onMain(action: () -> Unit) {
@@ -67,7 +69,7 @@ object RideBorderOverlay {
         captureAt: Long, windowId: Int, filterKey: String) {
         onMain {
             if (window == null || window.isEmpty) {
-                clearOnMain()
+                clearOnMain(TraceReason.WINDOW_LOST)
                 return@onMain
             }
             selectOwner(service)
@@ -116,8 +118,16 @@ object RideBorderOverlay {
     }
 
     private fun applySnapshot(service: AccessibilityService, snapshot: BorderProjectionLedger.Snapshot,
-        captureGeneration: Long, captureAt: Long) {
+        captureGeneration: Long, captureAt: Long, reason:TraceReason=TraceReason.OBSERVED) {
         handler.removeCallbacks(expire)
+        if(com.uberanalyzer.service.CapturePreviewWatch.visible &&
+            com.uberanalyzer.diagnostics.AnalyzerDiagnostics.session.recording()) {
+            val slots=snapshot.markers.fold(0){mask,marker->mask or (1 shl marker.slot.coerceIn(0,5))}
+            com.uberanalyzer.diagnostics.AnalyzerDiagnostics.session.event(
+                com.uberanalyzer.diagnostics.TraceStage.BORDER,
+                if(snapshot.markers.isEmpty() && reason==TraceReason.OBSERVED)TraceReason.CLEARED else reason,
+                snapshot.markers.size,flags=slots,generation=captureGeneration.takeIf{it>0})
+        }
         val scope = snapshot.scope
         val current = snapshot.markers.map { marker ->
             val b = marker.evidence.box
@@ -152,7 +162,7 @@ object RideBorderOverlay {
             val deadline = snapshot.markers.minOf { it.expiresAt }
             handler.postDelayed(expire, (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(1L))
         } catch (_: Exception) {
-            clearOnMain()
+            clearOnMain(TraceReason.OVERLAY_ERROR)
         }
     }
 
@@ -174,7 +184,7 @@ object RideBorderOverlay {
      * its identity. Never remove or ignore any other overlay. */
     internal fun clearForManualTap() {
         check(Looper.myLooper() == handler.looper)
-        clearOnMain()
+        clearOnMain(TraceReason.MANUAL_TAP)
     }
 
     /** Deadline for a suspected move is measured per marker, not per list. */
@@ -182,29 +192,30 @@ object RideBorderOverlay {
         onMain {
             val service = ledgerOwner ?: return@onMain
             if (requiredAt > 0L) applySnapshot(service,
-                ledger.invalidateBefore(requiredAt, SystemClock.elapsedRealtime()), 0L, 0L)
+                ledger.invalidateBefore(requiredAt, SystemClock.elapsedRealtime()), 0L, 0L, TraceReason.POSITION_INVALIDATED)
         }
     }
 
     internal fun reconcileRanks(expected: List<BorderProjectionLedger.Identity?>, captureAt: Long) {
         onMain {
             val service=ledgerOwner ?: return@onMain
-            applySnapshot(service,ledger.reconcileRanks(expected,captureAt,SystemClock.elapsedRealtime()),0L,0L)
+            applySnapshot(service,ledger.reconcileRanks(expected,captureAt,SystemClock.elapsedRealtime()),0L,0L, TraceReason.RANK_RECHECK)
         }
     }
 
-    fun clear() { onMain { clearOnMain() } }
+    internal fun clear(reason:TraceReason=TraceReason.CLEARED) { onMain { clearOnMain(reason) } }
 
     fun release(service: AccessibilityService) {
         onMain {
             if (ledgerOwner === service) {
-                clearOnMain()
+                clearOnMain(TraceReason.OWNER_RELEASED)
                 ledgerOwner = null
             }
         }
     }
 
-    private fun clearOnMain() {
+    private fun clearOnMain(reason:TraceReason) {
+        if(ledgerOwner!=null) AnalyzerDiagnostics.session.event(TraceStage.BORDER,reason,count=0)
         handler.removeCallbacks(expire)
         ledger.clear(SystemClock.elapsedRealtime())
         detachWindow()

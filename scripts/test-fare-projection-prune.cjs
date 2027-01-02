@@ -13,7 +13,7 @@ assert.match(sender,/putExtra\("capture_presence_scope",scope\.filterKey\)/);
 assert.match(sender,/putExtra\("capture_window_scope",scope\.windowKey\)/);
 assert.doesNotMatch(sender,/recentPhysicalWindow|SettingsManager/);
 assert.match(fast,/val pruneScope = farePruneScope\(settings, window\)[\s\S]*?performSwipeHideItem/);
-assert.match(main,/if\(changedSession \|\| changedFilter \|\| changedPhysical\) \{\s*if\(delta\) return/);
+assert.match(main,/if\(changedSession \|\| changedFilter \|\| changedPhysical\) \{\s*if\(delta\)\{outcome\(TraceReason\.REJECTED_SCOPE\);return\}/);
 assert.doesNotMatch(sender, /capture_empty_confirmed|rides_json/);
 const delta = main.slice(main.indexOf('if (intent?.getBooleanExtra("fare_prune_only"'), main.indexOf('if (visualOnly &&'));
 assert.match(delta, /!settingsManager\.getAutoHideEnabled\(\)/);
