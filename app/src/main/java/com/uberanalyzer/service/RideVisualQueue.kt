@@ -91,7 +91,7 @@ internal class RideVisualQueue<S>(private val ttlMs: Long = 5000L, private val c
         entries=entries.filter { entry ->
             val ttl=if (entry.confirmed) confirmedTtlMs else ttlMs
             observedAt-entry.seenAt<ttl || rows.count { row ->
-                key(row)==key(entry.ride) && samePosition(entry.ride,row)
+                key(row)==key(entry.ride) && hasPosition(row)
             }==1
         }
         if (entries.size!=beforeExpiry) lastMembershipAt=maxOf(lastMembershipAt,observedAt)
@@ -146,6 +146,7 @@ internal class RideVisualQueue<S>(private val ttlMs: Long = 5000L, private val c
         // The prior visible order remains stable while membership is uncertain.
         val next=entries.toMutableList()
         val currentBoxes=mutableSetOf<Int>()
+        val currentPresence=mutableSetOf<Int>()
         for ((i,row) in rows.withIndex()) {
             val k=keys[i] ?: continue
             if (keys.count { it==k }!=1 || !hasPosition(row)) continue
@@ -153,15 +154,23 @@ internal class RideVisualQueue<S>(private val ttlMs: Long = 5000L, private val c
             if (existing.size==1) {
                 val index=existing.single()
                 val old=next[index]
-                if (!samePosition(old.ride,row)) continue
+                val positionMatches=samePosition(old.ride,row)
+                // Presence and price-box placement are independent. A uniquely
+                // recognized card that moved renews its identity, not its old box.
                 val updated=row.copy(
                     screenListIndex=old.ride.screenListIndex,
                     regionOriginalRowIndex=old.ride.regionOriginalRowIndex,
                     explicitRatePerKm=row.explicitRatePerKm ?: old.ride.explicitRatePerKm,
                     fareDismissRateKnown=row.fareDismissRateKnown || old.ride.fareDismissRateKnown,
-                    passengerPhoto=row.passengerPhoto.ifEmpty { old.ride.passengerPhoto })
+                    passengerPhoto=row.passengerPhoto.ifEmpty { old.ride.passengerPhoto },
+                    screenRowY=if(positionMatches) row.screenRowY else old.ride.screenRowY,
+                    screenPriceLeft=if(positionMatches) row.screenPriceLeft else old.ride.screenPriceLeft,
+                    screenPriceTop=if(positionMatches) row.screenPriceTop else old.ride.screenPriceTop,
+                    screenPriceRight=if(positionMatches) row.screenPriceRight else old.ride.screenPriceRight,
+                    screenPriceBottom=if(positionMatches) row.screenPriceBottom else old.ride.screenPriceBottom)
                 next[index]=Entry(updated,old.confirmed,observedAt)
-                currentBoxes.add(index)
+                currentPresence.add(index)
+                if (positionMatches) currentBoxes.add(index)
             } else if (existing.isEmpty() && partialReplacementProof && i<next.size &&
                 key(next[i].ride) !in keys && samePosition(next[i].ride,row)) {
                 // Two coherent reads prove this exact changed occupant, not
@@ -169,16 +178,18 @@ internal class RideVisualQueue<S>(private val ttlMs: Long = 5000L, private val c
                 next[i]=Entry(row,true,observedAt)
                 lastMembershipAt=maxOf(lastMembershipAt,observedAt)
                 currentBoxes.add(i)
+                currentPresence.add(i)
             } else if (existing.isEmpty() && row.screenListIndex==next.size &&
                 next.none { samePosition(it.ride,row) }) {
                 // A new separately positioned tail can be displayed while the
                 // full-list proof is pending, without changing existing colors.
                 next.add(Entry(row,false,observedAt))
                 currentBoxes.add(next.lastIndex)
+                currentPresence.add(next.lastIndex)
             }
         }
         entries=next
-        return snapshot(currentBoxes,false)
+        return snapshot(currentBoxes,false,currentPresence)
     }
 
     /**
@@ -198,17 +209,19 @@ internal class RideVisualQueue<S>(private val ttlMs: Long = 5000L, private val c
 
     fun confirmedSnapshot(): Snapshot = snapshot(entries.indices.toSet(),false)
 
-    private fun snapshot(currentBoxes: Set<Int>, complete: Boolean): Snapshot {
+    private fun snapshot(currentBoxes: Set<Int>, complete: Boolean, currentPresence: Set<Int> = currentBoxes): Snapshot {
         val visible=entries.mapIndexed { index,e ->
             val row=e.ride.copy(screenListIndex=index,regionOriginalRowIndex=index)
-            if (index in currentBoxes) row else row.copy(screenRowY=null, screenPriceLeft=null,
+            // A compacted last-known queue after expiry does not prove a new
+            // physical rank. Require the established original slot as well.
+            if (index in currentBoxes && (complete || e.ride.regionOriginalRowIndex==index)) row else row.copy(screenRowY=null, screenPriceLeft=null,
                 screenPriceRight=null,screenPriceTop=null,screenPriceBottom=null,farePositionVerified=false,
                 regionCaptureComplete=false,selectionPriceLabelVerified=false)
         }
         val deadlines = entries.mapNotNull { e ->
             key(e.ride)?.let { it to e.seenAt + (if (e.confirmed) confirmedTtlMs else ttlMs) }
         }.toMap()
-        val present=visible.filterIndexed { i,_ -> i in currentBoxes }.mapNotNull(::key).toSet()
+        val present=visible.filterIndexed { i,_ -> i in currentPresence }.mapNotNull(::key).toSet()
         return Snapshot(visible,visible.filterIndexed { i,_ -> entries[i].confirmed },complete,deadlines,present)
     }
 }

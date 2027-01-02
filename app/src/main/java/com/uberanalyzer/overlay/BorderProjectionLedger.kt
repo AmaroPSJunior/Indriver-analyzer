@@ -20,6 +20,7 @@ internal class BorderProjectionLedger(private val ttlMs: Long = 4500L) {
     private var rankProofAt=0L
     private var rankProjectionAt=0L
     private var ranks: List<Identity?>?=null
+    private var originalSlots: Map<Identity,Int> = emptyMap()
 
     fun snapshot() = Snapshot(scope, markers.toList())
 
@@ -27,6 +28,7 @@ internal class BorderProjectionLedger(private val ttlMs: Long = 4500L) {
         if (!fresh(observedAt, now)) return expire(now)
         if (scope!=current) {
             ranks=null
+            originalSlots=emptyMap()
             rankProofAt=0L
             rankProjectionAt=0L
         }
@@ -37,6 +39,9 @@ internal class BorderProjectionLedger(private val ttlMs: Long = 4500L) {
             if (slot < 0 || !row.box.valid() || !row.box.intersects(current.bounds)) null
             else Marker(row, slot, observedAt + ttlMs).takeIf { matchesRank(it,observedAt) }
         }
+        originalSlots=markers.mapNotNull { marker ->
+            marker.evidence.identity?.let { id->marker.evidence.originalRow?.let { row->id to row } }
+        }.toMap()
         return expire(now)
     }
 
@@ -50,6 +55,7 @@ internal class BorderProjectionLedger(private val ttlMs: Long = 4500L) {
             latestObservationAt = observedAt
             scope = current
             ranks=null
+            originalSlots=emptyMap()
             rankProofAt=0L
             rankProjectionAt=0L
             markers = emptyList()
@@ -84,6 +90,66 @@ internal class BorderProjectionLedger(private val ttlMs: Long = 4500L) {
         return expire(now)
     }
 
+    /** Merge only actual independently positioned rows. An omission is not
+     * a new position proof: keep an already proved same-rank box only within
+     * its own lifetime and the current position-invalidation boundary. A
+     * mentioned but unproved/moved identity explicitly loses its old box. */
+    fun mergePartial(current: Scope, rows: List<Evidence>, expected: List<Identity?>?,
+        mentioned: List<Identity>, observedAt: Long, invalidatedAt: Long, now: Long,
+        observedBoxes: List<Evidence> = rows): Snapshot {
+        if (!fresh(observedAt, now) || observedAt<invalidatedAt) return expire(now)
+        if (scope!=current) {
+            markers=emptyList()
+            ranks=null
+            originalSlots=emptyMap()
+            rankProofAt=0L
+            rankProjectionAt=0L
+        }
+        scope=current
+        latestObservationAt=observedAt
+        val prior=markers
+        val priorUnique=prior.groupBy{it.evidence.identity}
+        val observations=rows.filter{it.identity!=null}.groupBy{it.identity}
+        val mentionedCounts=mentioned.groupingBy{it}.eachCount()
+        // For direction/region the currently displayed map owns rank;
+        // a raw partial reading cannot assign a new filtered slot.
+        val mapRanks=expected ?: ranks
+        fun provenRank(identity: Identity, slot:Int):Boolean =
+            if(mapRanks!=null) mapRanks.count{it==identity}==1 && mapRanks.getOrNull(slot)==identity
+            else priorUnique[identity]?.singleOrNull()?.slot==slot
+        val next=linkedMapOf<Int,Marker>()
+        prior.forEach { old ->
+            val identity=old.evidence.identity ?: return@forEach
+            if (old.expiresAt>now && old.expiresAt-ttlMs>=invalidatedAt &&
+                priorUnique[identity]?.size==1 && identity !in mentionedCounts &&
+                mentioned.none { it.pickup==identity.pickup && it.dropoff==identity.dropoff && it.cents!=identity.cents } &&
+                observedBoxes.none { it.identity!=identity && it.box.intersects(old.evidence.box) } &&
+                provenRank(identity,old.slot)) next[old.slot]=old
+        }
+        observations.forEach { (id, candidates)->
+            val identity=id ?: return@forEach
+            val row=candidates.singleOrNull() ?: return@forEach
+            if (mentionedCounts[identity]!=1 || !row.box.valid() || !row.box.intersects(current.bounds)) return@forEach
+            val previous=priorUnique[identity]?.singleOrNull()
+            val mapSlot=mapRanks?.indexOf(identity)?.takeIf{it>=0}
+            val slot=row.slot ?: mapSlot ?: previous?.slot ?: return@forEach
+            // The filtered rank is a map decision. The original row proof is
+            // retained separately from a marker, never its stale geometry.
+            if (row.slot==null && (row.originalRow==null || row.originalRow!=originalSlots[identity])) return@forEach
+            if (!provenRank(identity,slot)) return@forEach
+            next[slot]=Marker(row.copy(slot=slot),slot,observedAt+ttlMs)
+        }
+        // A current contradictory price box cannot overlap a retained one.
+        val conflicts=next.values.filter { marker ->
+            next.values.any{other->other!==marker && other.evidence.box.intersects(marker.evidence.box)}
+        }.toSet()
+        markers=next.values.filter{it !in conflicts}.sortedBy{it.slot}
+        originalSlots=(originalSlots+markers.mapNotNull{ marker ->
+            marker.evidence.identity?.let{id->marker.evidence.originalRow?.let{row->id to row}}
+        }).filterKeys{ id->mapRanks?.contains(id) ?: true }
+        return expire(now)
+    }
+
     private inline fun <T> List<T>.takeWhileIndexed(predicate: (Int,T) -> Boolean): List<T> {
         val count = withIndex().takeWhile { predicate(it.index,it.value) }.size
         return take(count)
@@ -109,6 +175,7 @@ internal class BorderProjectionLedger(private val ttlMs: Long = 4500L) {
         rankProjectionAt=projectionAt
         rankProofAt=maxOf(projectionAt,latestObservationAt)
         ranks=expected.toList()
+        originalSlots=originalSlots.filterKeys{it in expected}
         markers=markers.filter { marker ->
             val id=marker.evidence.identity
             id!=null && expected.count { it==id }==1 && expected.getOrNull(marker.slot)==id
@@ -125,6 +192,7 @@ internal class BorderProjectionLedger(private val ttlMs: Long = 4500L) {
     fun clear(at: Long): Snapshot {
         scope = null
         ranks=null
+        originalSlots=emptyMap()
         rankProofAt=0L
         rankProjectionAt=0L
         markers = emptyList()
