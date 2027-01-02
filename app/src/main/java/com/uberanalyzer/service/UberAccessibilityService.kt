@@ -94,7 +94,7 @@ class UberAccessibilityService : AccessibilityService() {
     private val previewRead = Runnable { performVisualProbe() }
     private val overlayPositionRecheck = com.uberanalyzer.overlay.OverlayPositionRecheck()
     private val overlayPositionDeadline = Runnable {
-        val requiredAt = overlayPositionRecheck.takeRequiredAt()
+        val requiredAt = overlayPositionRecheck.finishWithRevalidation(::reprovePositionDeadline)
         if (requiredAt > 0L) com.uberanalyzer.overlay.RideBorderOverlay.invalidateBefore(requiredAt)
     }
     @Volatile private var destroyed = false
@@ -565,6 +565,21 @@ class UberAccessibilityService : AccessibilityService() {
             read.filterScope==overlayFilterScope(com.uberanalyzer.settings.SettingsManager(this)) &&
             findRideWindow(inDriveOnly=true,exactInDrive=true)==read.window
 
+    /** The first safety deadline never moves. Before it removes all older
+     * boxes, make one fresh original read for known individual witnesses.
+     * A newer event on another card is not itself proof of survivor movement. */
+    private fun reprovePositionDeadline(requiredAt:Long) {
+        if(destroyed || gesturePending || pendingSelection!=null || !CapturePreviewWatch.visible ||
+            !nodeVisualProofs.hasWitnesses()) return
+        val window=findRideWindow(inDriveOnly=true,exactInDrive=true) ?: return
+        val read=readNodeVisual(window) ?: return
+        if(read.at<requiredAt || !nodeVisualStillCurrent(read)) return
+        val proved=nodeVisualProofs.revalidate(read.scope,read.groups,read.at)
+        if(proved.isNotEmpty() && nodeVisualStillCurrent(read))
+            publishCapturePreview(proved,window,read.at,read.epoch,read.revision,maxOf(lastCommittedGeneration,1L),
+                currentCapture=true,fromNodes=true)
+    }
+
     private fun performVisualProbe() {
         previewQueued = false
         if (!previewRequested || destroyed || gesturePending || pendingSelection != null || !visibleAnalyzerAndRidePanes()) {
@@ -603,7 +618,22 @@ class UberAccessibilityService : AccessibilityService() {
                         if(fresh!=null && fresh.scope==read.scope && fresh.positionEpoch==read.positionEpoch &&
                             nodeVisualStillCurrent(fresh)) {
                             val revalidated=PositionedCardVisualProof.reprove(witnesses,fresh.groups,fresh.at)
-                            if(revalidated.isNotEmpty()) {
+                            val cachedCurrent=nodeVisualProofs.revalidate(fresh.scope,fresh.groups,fresh.at)
+                            // Both sets refer to this SAME fresh original read.
+                            // Conflicting duplicate proofs are omitted, never
+                            // combined into a new identity or physical rank.
+                            val currentRows=(cachedCurrent+revalidated.map{it.row.copy(regionCaptureComplete=false,selectionPriceLabelVerified=false)})
+                                .groupBy{RideVisualQueue.key(it)}.mapNotNull{(key,rows)->
+                                    if(key==null) null else rows.first().takeIf{first->rows.all{row->
+                                        row.regionOriginalRowIndex==first.regionOriginalRowIndex &&
+                                            row.screenRowY==first.screenRowY && row.screenPriceLeft==first.screenPriceLeft &&
+                                            row.screenPriceRight==first.screenPriceRight && row.screenPriceTop==first.screenPriceTop &&
+                                            row.screenPriceBottom==first.screenPriceBottom
+                                    }}
+                                }.sortedBy{it.screenRowY}
+                            val acceptedKeys=currentRows.mapNotNull{RideVisualQueue.key(it)}.toSet()
+                            nodeVisualProofs.forget((cachedCurrent+revalidated.map{it.row}).mapNotNull{RideVisualQueue.key(it)}.toSet()-acceptedKeys)
+                            if(currentRows.isNotEmpty()) {
                                 // This is never an admitted action snapshot,
                                 // even if every surviving original cluster agrees.
                                 previewActionGate.invalidate(fresh.at)
@@ -612,8 +642,8 @@ class UberAccessibilityService : AccessibilityService() {
                                 recentFareProofKeys=null
                                 recentVisualPositions=false
                                 regionCapture=null
-                                nodeVisualProofs.remember(fresh.scope,revalidated,fresh.at)
-                                publishCapturePreview(revalidated.map{it.row.copy(regionCaptureComplete=false,selectionPriceLabelVerified=false)}.sortedBy{it.screenRowY},window,
+                                nodeVisualProofs.remember(fresh.scope,revalidated.filter{RideVisualQueue.key(it.row) in acceptedKeys},fresh.at)
+                                publishCapturePreview(currentRows,window,
                                     fresh.at,fresh.epoch,fresh.revision,generation,currentCapture=true,fromNodes=true)
                             }
                         }

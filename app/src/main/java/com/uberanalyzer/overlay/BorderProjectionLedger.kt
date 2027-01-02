@@ -228,6 +228,14 @@ internal class OverlayPositionRecheck {
         requiredAt=0L
         return at
     }
+    /** The first deadline is fixed. One bounded current read may prove rows
+     * after the latest event, before invalidating anything still unproved. */
+    fun finishWithRevalidation(revalidate: (Long)->Unit): Long {
+        val required=takeRequiredAt()
+        if(required>0L) runCatching { revalidate(required) }
+        return required
+    }
+
     fun shouldClear(): Boolean {
         val at = requiredAt
         requiredAt = 0L

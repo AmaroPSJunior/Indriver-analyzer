@@ -124,4 +124,32 @@ class IndependentVisualReplayTest {
         assertNotNull(verified.rows.last().screenRowY)
         assertEquals(1,verified.rows.last().regionOriginalRowIndex)
     }
+
+    @Test fun repeatedMiddleContentEventMustNotDiscardRowsFreshlyReprovedAtFixedDeadline() {
+        val ledger=BorderProjectionLedger()
+        val check=OverlayPositionRecheck()
+        val expected=abc.map(::identity)
+        ledger.replace(scope,evidence(abc),1000,1001)
+        assertTrue(check.request(1100))
+        ledger.mergePartial(scope,evidence(listOf(a)),expected,listOf(identity(a)!!),1150,1100,1151)
+        val cEvidence=evidence(listOf(c)).map{it.copy(slot=2)}
+        ledger.mergePartial(scope,cEvidence,expected,listOf(identity(c)!!),1200,1100,1201)
+        // The second event changes only B; original deadline remains t1600.
+        assertFalse(check.request(1500))
+        var reads=0
+        val requiredAt=check.finishWithRevalidation{boundary->
+            reads++
+            assertEquals(1500L,boundary)
+            // One positive fresh proof within the same fixed deadline.
+            ledger.mergePartial(scope,evidence(listOf(a))+cEvidence,expected,listOf(identity(a)!!,identity(c)!!),
+                1600,boundary,1600)
+        }
+        assertEquals(1,reads)
+        assertEquals(1500L,requiredAt)
+        assertEquals(listOf(identity(a),identity(c)),ledger.invalidateBefore(requiredAt,1600).markers.map{it.evidence.identity})
+        assertEquals(0L,check.finishWithRevalidation{fail("deadline prolonged")})
+        assertTrue(check.request(1700))
+        assertEquals(1700L,check.finishWithRevalidation{error("provider unavailable")})
+        assertTrue(ledger.invalidateBefore(1700,2200).markers.isEmpty())
+    }
 }

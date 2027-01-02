@@ -56,4 +56,28 @@ class PositionedCardVisualProofTest {
         cache.clear()
         assertTrue(cache.revalidate("window/filterA",original,6200).isEmpty())
     }
+
+    @Test fun explicitCountdownChangesDoNotDestroyExactIdentityAndGeometryProof() {
+        val withTimer=original.mapIndexed{ i,group -> group+Line("Expira em 00:08",120,160+150*i,230,175+150*i) }
+        val before=PositionedCardVisualProof.build(abc,withTimer,1000)
+        val fresh=withTimer.mapIndexed{i,group -> group.map{line ->
+            val tick=if(line.text.startsWith("Expira em"))line.copy(text="Expira em 00:07") else line
+            if(i==1)tick.copy(left=tick.left+40,right=tick.right+40) else tick
+        }}
+        assertEquals(listOf("A","C"),PositionedCardVisualProof.reprove(before,fresh,1200).map{it.row.id})
+        val movedTimer=withTimer.mapIndexed{i,group -> group.map{line->
+            if(i==0 && line.text.startsWith("Expira em"))line.copy(left=121,right=231) else line}}
+        assertEquals(listOf("B","C"),PositionedCardVisualProof.reprove(before,movedTimer,1200).map{it.row.id})
+        val ambiguous=original.mapIndexed{i,group -> group+Line("00:08",120,160+150*i,230,175+150*i)}
+        val old=PositionedCardVisualProof.build(abc,ambiguous,1000)
+        val tick=ambiguous.map{group->group.map{line->if(line.text=="00:08")line.copy(text="00:07") else line}}
+        assertTrue("unlabelled time is ambiguous",PositionedCardVisualProof.reprove(old,tick,1200).isEmpty())
+        val eta=ambiguous.map{group->group.map{line->if(line.text=="00:08")line.copy(text="Tempo restante 00:08") else line}}
+        val etaWitnesses=PositionedCardVisualProof.build(abc,eta,1000)
+        val etaTick=eta.map{group->group.map{line->if(line.text=="Tempo restante 00:08")line.copy(text="Tempo restante 00:07") else line}}
+        assertTrue("ambiguous remaining travel time is not countdown",PositionedCardVisualProof.reprove(etaWitnesses,etaTick,1200).isEmpty())
+        val addressChanged=withTimer.mapIndexed{i,group->group.map{line->
+            if(i==0 && line.text==abc[0].pickupAddress)line.copy(text="Rua Outra, 100") else line}}
+        assertEquals(listOf("B","C"),PositionedCardVisualProof.reprove(before,addressChanged,1200).map{it.row.id})
+    }
 }
