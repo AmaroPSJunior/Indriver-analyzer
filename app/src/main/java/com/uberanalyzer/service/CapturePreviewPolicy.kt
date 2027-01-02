@@ -36,7 +36,8 @@ internal object CapturePreviewPolicy {
      * An unchanged node sample must not downgrade a definitive projection or
      * repeatedly revoke its gesture proof. Missing fields alone prove no change. */
     fun hasNewVisualEvidence(previous: List<InDriverRide>, current: List<InDriverRide>): Boolean {
-        if (previous.size != current.size) return true
+        // A short read, by itself, is no evidence of a departed offer.
+        if (current.size > previous.size) return true
         return previous.zip(current).any { (before, after) ->
             fun changedAddress(old: String, fresh: String): Boolean =
                 fresh.isNotBlank() && RideSelection.normalize(old) != RideSelection.normalize(fresh)

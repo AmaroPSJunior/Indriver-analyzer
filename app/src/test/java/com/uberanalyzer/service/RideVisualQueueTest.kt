@@ -1,0 +1,101 @@
+package com.uberanalyzer.service
+
+import com.uberanalyzer.model.InDriverRide
+import org.junit.Assert.*
+import org.junit.Test
+
+class RideVisualQueueTest {
+    private fun row(id: String, i: Int, y: Int = 100 + i*150, price: Double = 10.0 + id[0].code) =
+        InDriverRide(id, price=price, pickupAddress="Rua Origem $id, 10", dropoffAddress="Rua Destino $id, 20",
+            screenListIndex=i, regionOriginalRowIndex=i, regionCaptureComplete=true, regionIdentityUnique=true,
+            farePositionVerified=true, screenRowY=y, screenPriceLeft=20, screenPriceRight=80,
+            screenPriceTop=y-10, screenPriceBottom=y+10, explicitRatePerKm=3.0, fareDismissRateKnown=true)
+    private val a=row("A",0); private val b=row("B",1); private val c=row("C",2)
+    private val abc=listOf(a,b,c)
+    @Test fun missingRowsNeverReplaceLastConfirmedQueueOrReuseBoxes() {
+        val q=RideVisualQueue<String>()
+        assertEquals(abc.map { it.id },q.observe("window",abc,true,1000).rows.map { it.id })
+        val onlyA=q.observe("window",listOf(a),false,1100)
+        assertEquals(listOf("A","B","C"),onlyA.rows.map { it.id })
+        assertNotNull(onlyA.rows[0].screenRowY)
+        assertNull(onlyA.rows[1].screenRowY)
+        assertNull(onlyA.rows[2].screenRowY)
+        val ac=q.observe("window",listOf(a,c.copy(screenListIndex=1,regionOriginalRowIndex=1)),false,1200)
+        assertEquals(listOf("A","B","C"),ac.rows.map { it.id })
+        assertEquals(2,ac.rows[2].screenListIndex)
+        assertEquals(c.screenRowY,ac.rows[2].screenRowY)
+        assertEquals(listOf("A","B","C"),q.observe("window",emptyList(),false,1300).rows.map { it.id })
+        assertEquals(listOf("A","B","C"),q.observe("window",abc,true,1400).rows.map { it.id })
+    }
+    @Test fun verifiedReplacementAndPriceUpdateDoNotResurrectCanceledIdentity() {
+        val q=RideVisualQueue<String>()
+        q.observe("window",abc,true,1000)
+        val next=listOf(a.copy(price=a.price+1),row("C",1),row("D",2))
+        assertEquals(listOf("A","C","D"),q.observe("window",next,true,2000).rows.map { it.id })
+        val stale=q.observe("window",abc,true,1500)
+        assertEquals(listOf("A","C","D"),stale.rows.map { it.id })
+        assertEquals(a.price+1,stale.rows.first().price,0.0)
+        assertEquals(listOf("A","C","D"),q.observe("window",listOf(a.copy(price=a.price+1)),false,2100).rows.map { it.id })
+        assertTrue(q.observe("window",emptyList(),true,2200,confirmedEmpty=true).rows.isEmpty())
+    }
+    @Test fun shrinkNeedsTwoConsistentCompleteObservationsButReplacementCanBeImmediate() {
+        val q=RideVisualQueue<String>()
+        q.observe("window",abc,true,1000)
+        assertEquals(3,q.observe("window",listOf(a),true,1200).rows.size)
+        // Another partial read is not corroboration.
+        assertEquals(3,q.observe("window",listOf(a),false,1300).rows.size)
+        assertEquals(1,q.observe("window",listOf(a),true,1400).rows.size)
+    }
+    @Test fun provisionalDeadlineOnlyExpiresUnconfirmedRowsAndScopeChangesClear() {
+        val q=RideVisualQueue<String>(ttlMs=5000)
+        q.observe("window",listOf(a),true,1000)
+        val partial=q.observe("window",listOf(a,b),false,1200)
+        assertEquals(listOf("A","B"),partial.rows.map { it.id })
+        assertEquals(listOf("A"),partial.confirmed.map { it.id })
+        assertEquals(listOf("A"),q.observe("window",emptyList(),false,6300).rows.map { it.id })
+        assertTrue(q.observe("other",emptyList(),false,6400).rows.isEmpty())
+    }
+    @Test fun uncertainReorderAndDuplicateDoNotInventRowsOrMoveExistingProof() {
+        val q=RideVisualQueue<String>()
+        q.observe("window",abc,true,1000)
+        val ambiguous=q.observe("window",listOf(a,a.copy(screenListIndex=1,screenRowY=250)),false,1200)
+        assertEquals(listOf("A","B","C"),ambiguous.rows.map { it.id })
+        assertTrue(ambiguous.rows.all { it.screenRowY==null })
+        val moved=q.observe("window",listOf(c.copy(screenListIndex=0,screenRowY=100)),false,1500)
+        assertEquals(listOf("A","B","C"),moved.rows.map { it.id })
+        assertNull(moved.rows[2].screenRowY)
+    }
+
+    @Test fun coherentSingleReaderCanConfirmPresenceButNotAbsence() {
+        val q=RideVisualQueue<String>()
+        q.observe("window",abc,false,1000)
+        assertTrue(q.confirmCurrent("window",abc,1000))
+        val partial=q.observe("window",listOf(a),false,1200)
+        assertEquals(3,partial.confirmed.size)
+        assertFalse(q.confirmCurrent("window",listOf(a),1200))
+        assertTrue(q.confirmCurrent("window",abc,1300))
+    }
+
+    @Test fun repeatedSameNewOccupantCanReplaceWithoutIndependentNodesButOmissionCannot() {
+        val q=RideVisualQueue<String>()
+        q.observe("window",abc,true,1000)
+        val replacement=listOf(a,row("D",1),c)
+        assertEquals(listOf("A","B","C"),q.observe("window",replacement,false,1200,sourceComplete=true).rows.map { it.id })
+        // Lightweight preview is not a second final read.
+        assertEquals(listOf("A","B","C"),q.observe("window",replacement,false,1300).rows.map { it.id })
+        assertEquals(listOf("A","D","C"),q.observe("window",replacement,false,1500,sourceComplete=true).rows.map { it.id })
+        assertEquals(3,q.observe("window",listOf(a),false,1600,sourceComplete=true).rows.size)
+        assertEquals(3,q.observe("window",listOf(a),false,1800,sourceComplete=true).rows.size)
+    }
+
+    @Test fun independentlyReplacedSlotCannotEraseUnobservedTail() {
+        val q=RideVisualQueue<String>()
+        q.observe("window",abc,true,1000)
+        val ad=listOf(a,row("D",1))
+        q.observe("window",ad,false,1200,sourceComplete=true)
+        val result=q.observe("window",ad,false,1500,sourceComplete=true)
+        assertEquals(listOf("A","D","C"),result.rows.map { it.id })
+        assertFalse(result.complete)
+        assertNull(result.rows.last().screenRowY)
+    }
+}

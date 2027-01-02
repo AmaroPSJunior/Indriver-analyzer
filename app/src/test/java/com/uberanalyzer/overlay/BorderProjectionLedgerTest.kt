@@ -64,7 +64,7 @@ class BorderProjectionLedgerTest {
         assertFalse(OverlayPositionRecheck.hasReportedMovement(-1,-1))
         assertFalse(OverlayPositionRecheck.hasReportedMovement(0,-1))
         assertTrue(OverlayPositionRecheck.hasReportedMovement(0,-30))
-        assertTrue(OverlayPositionRecheck.hasReportedMovement(2,-1))
+        assertFalse("horizontal swipe must revalidate boxes without globally clearing survivors", OverlayPositionRecheck.hasReportedMovement(2,-1))
         assertTrue(check.request(1000L))
         assertFalse("repeated events must not extend first deadline", check.request(1100L))
         check.proof(1200L)
@@ -72,5 +72,28 @@ class BorderProjectionLedgerTest {
         assertTrue(check.request(1300L))
         assertTrue(check.shouldClear())
         assertFalse(check.shouldClear())
+    }
+
+    @Test fun stationaryOmissionKeepsIndependentDeadlineButCurrentConflictRetiresOnlyAffectedBox() {
+        val ledger=BorderProjectionLedger()
+        val a=row("A",0); val b=row("B",1); val c=row("C",2)
+        val expected=listOf(a,b,c).associate { it.identity!! to it.slot!! }
+        ledger.replace(scope,listOf(a,b,c),1000,1050)
+        val partial=ledger.replace(scope,listOf(a,c),2000,2050,expected,listOf(a,c),preserveMissing=true)
+        assertEquals(listOf(a.identity,b.identity,c.identity),partial.markers.map { it.evidence.identity })
+        // B was not renewed by a read of A/C; its own original expiry applies.
+        assertEquals(listOf(a.identity,c.identity),ledger.expire(5501).markers.map { it.evidence.identity })
+        ledger.replace(scope,listOf(a,b,c),6000,6050)
+        val d=row("D",1)
+        val conflict=ledger.replace(scope,listOf(a,c),7000,7050,expected,listOf(a,d,c),preserveMissing=true)
+        assertEquals(listOf(a.identity,c.identity),conflict.markers.map { it.evidence.identity })
+    }
+    @Test fun suspectedMovementDeadlineKeepsRowsIndependentlyReprovedSinceEvent() {
+        val ledger=BorderProjectionLedger()
+        val a=row("A",0); val b=row("B",1)
+        val expected=listOf(a,b).associate { it.identity!! to it.slot!! }
+        ledger.replace(scope,listOf(a,b),1000,1050)
+        ledger.replace(scope,listOf(a),1200,1250,expected,listOf(a),preserveMissing=true)
+        assertEquals(listOf(a.identity),ledger.invalidateBefore(1100,1600).markers.map { it.evidence.identity })
     }
 }

@@ -20,14 +20,29 @@ internal class BorderProjectionLedger(private val ttlMs: Long = 4500L) {
 
     fun snapshot() = Snapshot(scope, markers.toList())
 
-    fun replace(current: Scope, rows: List<Evidence>, observedAt: Long, now: Long): Snapshot {
+    fun replace(current: Scope, rows: List<Evidence>, observedAt: Long, now: Long,
+        expected: Map<Identity,Int> = emptyMap(), observed: List<Evidence> = rows,
+        preserveMissing: Boolean = false): Snapshot {
         if (!fresh(observedAt, now)) return expire(now)
+        val old = if (scope == current) markers else emptyList()
         scope = current
         latestObservationAt = observedAt
         markers = rows.mapNotNull { row ->
             val slot = row.slot ?: return@mapNotNull null
             if (slot < 0 || !row.box.valid() || !row.box.intersects(current.bounds)) null
             else Marker(row, slot, observedAt + ttlMs)
+        }
+        // A missing row in a stationary pane is not movement/absence proof.
+        // Preserve only the existing same-identity same-slot marker until its
+        // original deadline; a conflicting current price box refutes it.
+        if (preserveMissing) {
+            val currentIds=markers.map { it.evidence.identity }.toSet()
+            markers=(markers+old.filter { marker ->
+                val id=marker.evidence.identity
+                id!=null && id !in currentIds && expected[id]==marker.slot &&
+                    old.count { it.evidence.identity==id }==1 &&
+                    observed.none { it.identity==id || it.box.intersects(marker.evidence.box) }
+            }).sortedBy { it.slot }
         }
         return expire(now)
     }
@@ -36,7 +51,8 @@ internal class BorderProjectionLedger(private val ttlMs: Long = 4500L) {
      * at the currently proven slot. It never invents an unconfirmed offer or
      * changes map color without the definitive projection. With async filters,
      * the slot is unknown and the original row must still be the same. */
-    fun retain(current: Scope, rows: List<Evidence>?, observedAt: Long, now: Long): Snapshot {
+    fun retain(current: Scope, rows: List<Evidence>?, observedAt: Long, now: Long,
+        preserveMissing: Boolean = false, observed: List<Evidence> = rows.orEmpty()): Snapshot {
         if (!fresh(observedAt, now)) return expire(now)
         if (scope != current) {
             latestObservationAt = observedAt
@@ -46,14 +62,24 @@ internal class BorderProjectionLedger(private val ttlMs: Long = 4500L) {
         }
         // An unread/failed prefix is not a removal proof and cannot renew any
         // deadline. A real filter/window change above still retires old scope.
-        if (rows == null) return expire(now)
+        if (rows == null) {
+            if (!preserveMissing) markers=markers.filter { marker ->
+                observed.none { it.box.intersects(marker.evidence.box) }
+            }
+            return expire(now)
+        }
         latestObservationAt = observedAt
         val unique = rows.filter { it.identity != null }.groupBy { it.identity }
         val priorCounts = markers.groupingBy { it.evidence.identity }.eachCount()
         val retained = markers.mapNotNull { old ->
             val id = old.evidence.identity ?: return@mapNotNull null
             if (priorCounts[id] != 1) return@mapNotNull null
-            val evidence = unique[id]?.singleOrNull() ?: return@mapNotNull null
+            val matches = unique[id]
+            val evidence = matches?.singleOrNull()
+            if (evidence==null) {
+                return@mapNotNull old.takeIf { preserveMissing && matches==null &&
+                    observed.none { it.identity==id || it.box.intersects(old.evidence.box) } }
+            }
             if (!evidence.box.valid() || !evidence.box.intersects(current.bounds)) return@mapNotNull null
             val sameRank = if (evidence.slot != null) evidence.slot == old.slot
                 else evidence.originalRow != null && evidence.originalRow == old.evidence.originalRow
@@ -79,6 +105,11 @@ internal class BorderProjectionLedger(private val ttlMs: Long = 4500L) {
         return snapshot()
     }
 
+    fun invalidateBefore(requiredAt: Long, now: Long): Snapshot {
+        markers = markers.filter { it.expiresAt-ttlMs >= requiredAt }
+        return expire(now)
+    }
+
     fun clear(at: Long): Snapshot {
         scope = null
         markers = emptyList()
@@ -98,7 +129,7 @@ internal class OverlayPositionRecheck {
         // AccessibilityRecord initializes unspecified deltas to UNDEFINED (-1).
         // A one-pixel negative motion is indistinguishable, so recheck it.
         fun hasReportedMovement(dx: Int, dy: Int): Boolean =
-            listOf(dx,dy).any { it != 0 && it != -1 && it != Int.MIN_VALUE && it != Int.MAX_VALUE }
+            dy != 0 && dy != -1 && dy != Int.MIN_VALUE && dy != Int.MAX_VALUE
     }
     private var requiredAt = 0L
     private var provenAt = 0L
@@ -108,6 +139,12 @@ internal class OverlayPositionRecheck {
         return schedule
     }
     fun proof(at: Long) { provenAt = maxOf(provenAt, at) }
+    fun pending(): Boolean = requiredAt > 0L
+    fun takeRequiredAt(): Long {
+        val at=requiredAt
+        requiredAt=0L
+        return at
+    }
     fun shouldClear(): Boolean {
         val at = requiredAt
         requiredAt = 0L
