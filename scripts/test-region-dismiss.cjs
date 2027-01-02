@@ -41,8 +41,8 @@ assert.match(render, /RegionMatch\.INSIDE/);
 assert.match(main, /regionCommitted == null && currentActiveRoutes\.isEmpty\(\)/);
 assert.match(main, /Diagnóstico bruto indisponível com o filtro Região ligado/);
 assert.match(main, /regionLastOfferAt = if \(visualOnly \|\| routesList\.isEmpty\(\)\) 0L else/);
-assert.match(main, /displayRoutesOnMap\(emptyList\(\), allowCached = false\)/);
-assert.match(render, /val allowed = regionFresh && limited\.isNotEmpty\(\)/);
+assert.match(main, /private fun clearVisibleMembership\(\)[\s\S]*?displayRoutesOnMap\(emptyList\(\),allowCached=false\)/);
+assert.match(render, /val allowed = \(regionFresh \|\| limited.any\{it.visualConfirmed\}\) && limited\.isNotEmpty\(\)/);
 
 const regionSession = file('service/RegionDismissSession.kt');
 assert.match(main, /setVisualWatch\(regionGestureOwner, regionCommitted != null && regionGestureVisible && split\)/);

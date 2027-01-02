@@ -42,7 +42,10 @@ data class InDriverRide(
     // Local-only fare gesture evidence; a clipped trailing card cannot erase a proven earlier row.
     val farePositionVerified: Boolean = false,
     val fareDismissRateKnown: Boolean = false,
-    val selectionPriceLabelVerified: Boolean = false
+    val selectionPriceLabelVerified: Boolean = false,
+    // Local evidence only: original card's observed vertical span, not serialized.
+    val screenCardTop: Int? = null,
+    val screenCardBottom: Int? = null
 ) {
     fun toJsonObject(): JSONObject {
         val json = JSONObject()

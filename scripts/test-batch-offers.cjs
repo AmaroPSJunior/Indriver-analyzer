@@ -44,7 +44,9 @@ check('region cards and map are pruned to identical latest order before waiting 
   assert.match(main,/window\.retainRegionGeometry/);
   assert.match(main,/retainRegionGeometry\(\$retainedIds\)/);
   assert.match(main,/renderRegionCards\(retained,/);
-  assert.match(main,/lastRegionProjectionInputs/);
+  assert.match(main,/lastRegionProjectionInputs: Pair<List<MapInput>, Int>/);
+  assert.match(main,/val projectionInputs = if \(region == null\) null else inputs to maxVisibleRoutes/);
+  assert.match(main,/if \(inputs == lastMapInputs && projectionInputs == lastRegionProjectionInputs && now < nextMapRetryAt\) \{[\s\S]*?refreshActiveRouteStatus\(\)[\s\S]*?showRegionProjection\(currentActiveRoutes\)[\s\S]*?return/);
 });
 check('region overlay is bound to verified projection', () => {
   assert.match(service,/fun showRegionProjection\(/);

@@ -1,6 +1,7 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const root=path.resolve(__dirname,'../app/src/main/java/com/uberanalyzer');
 const read=p=>fs.readFileSync(path.join(root,p),'utf8');
+const main=read('MainActivity.kt');
 const service=read('service/UberAccessibilityService.kt'),overlay=read('overlay/RideBorderOverlay.kt'),
     queue=read('service/RideVisualQueue.kt'),ledger=read('overlay/BorderProjectionLedger.kt'),proof=read('service/PositionedCardVisualProof.kt');
 const events=service.slice(service.indexOf('override fun onAccessibilityEvent('),service.indexOf('private fun performInDriverScan('));
@@ -31,7 +32,12 @@ assert.match(service,/positionInvalidatedAt, direction \|\| region, overlayPosit
 assert.match(overlay,/ledger\.mergePartial\(scope,rows,ranks,mentioned,captureAt,invalidatedAt,now,rawBoxes,graceDeadlineAt\)/);
 assert.match(ledger,/identity !in mentionedCounts/);
 assert.match(queue,/currentPresence\.add\(index\)\s+if \(positionMatches\) currentBoxes\.add\(index\)/);
-assert.match(proof,/stableLines\(it\)==witness\.lines/);
+assert.match(proof,/stableLines\(own\)!=witness\.lines/);
+assert.match(proof,/fun revalidateMembership/);
+assert.match(probe,/observedMembership=membership/);
+assert.match(publish,/observedMembership=observedMembership/);
+assert.match(queue,/entry\.confirmed && key\(entry\.ride\) in observedMembership/);
+assert.match(queue,/val row=e\.ride\.copy\(screenListIndex=index\)/);
 assert.match(proof,/expira em\|oferta expira em\|tempo restante da oferta/);
 assert.match(service,/overlayPositionRecheck\.finishWithRevalidation\(::reprovePositionDeadline\)[\s\S]*?RideBorderOverlay\.invalidateBefore/);
 assert.match(probe,/private fun reprovePositionDeadline\(requiredAt:Long\)[\s\S]*?readNodeVisual\(window\)[\s\S]*?nodeVisualStillCurrent\(read\)[\s\S]*?nodeVisualProofs\.revalidate/);
@@ -41,3 +47,6 @@ console.log('Independent same-window position replay wired through visual probe 
 assert.match(ledger,/const val GRACE_MS=500L/);
 assert.match(ledger,/if\(schedule\) fixedDeadlineAt=at\+GRACE_MS/);
 assert.match(ledger,/requiredAt=0L\s+fixedDeadlineAt=0L/);
+
+assert.match(main,/RideSelection.stabilizeVisualText\(rawIdentity,RideSelection.Identity\(visible.pickup,visible.dropoff,visible.price\)\)/);
+assert.match(commit,/processInDriverRides\(rides, isOcrSource,/);

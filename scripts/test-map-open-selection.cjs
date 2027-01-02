@@ -25,9 +25,10 @@ assert.match(parser,/selectionPriceLabelVerified = priceLine\?\.let \{ directFar
 const bridge=main.slice(main.indexOf('fun openRide(payload:'),main.indexOf('fun hideTopTrip()'));
 assert.match(bridge,/webView.url != MAP_PAGE_URL/);
 assert.match(bridge,/::currentSelectionPane/);
+assert.match(bridge,/VisualPresenceRefresh.presenceUncertain/);
 assert.match(main,/!isInMultiWindowMode \|\| isInPictureInPictureMode/);
 assert.match(bridge,/matches.size != 1 \|\| !com.uberanalyzer.service.RideOpenEvidence.validIdentity/);
 const select=main.slice(main.indexOf('function selectOriginalRide('),main.indexOf('var pickupArrow'));
-assert.match(select,/routeEntries\[idx\] !== entry \|\| r.regionUnverified \|\| pickingDirectionPin \|\| regionEditing/);
+assert.match(select,/routeEntries\[entry.index\] !== entry \|\| entry.uncertain \|\| r.regionUnverified \|\| pickingDirectionPin \|\| regionEditing/);
 assert.doesNotMatch(select,/r.pApprox|r.dApprox|r.pLat|r.dLat/);
 console.log('Map tap uses original identity, fresh split-screen position and manual priority: PASS');

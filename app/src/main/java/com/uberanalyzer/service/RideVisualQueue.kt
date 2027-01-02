@@ -12,7 +12,13 @@ import kotlin.math.abs
  */
 internal class RideVisualQueue<S>(private val ttlMs: Long = 5000L, private val confirmedTtlMs: Long = 8000L) {
     data class Snapshot(val rows: List<InDriverRide>, val confirmed: List<InDriverRide>, val complete: Boolean,
-        val deadlines: Map<Key,Long>, val present: Set<Key>)
+        val deadlines: Map<Key,Long>, val present: Set<Key>) {
+        /** Only for visual analysis. Does not renew proof or authorize actions. */
+        fun readOnlyRows(now:Long):List<InDriverRide> {
+            val confirmedKeys=confirmed.mapNotNull(::key).toSet()
+            return rows.filter{row->key(row)?.let{it in confirmedKeys || deadlines[it]?.let{at->at>now}==true}==true}
+        }
+    }
     private data class Entry(val ride: InDriverRide, val confirmed: Boolean, val seenAt: Long)
     private var entries = emptyList<Entry>()
     private var scope: S? = null
@@ -21,6 +27,90 @@ internal class RideVisualQueue<S>(private val ttlMs: Long = 5000L, private val c
     private var latestRows = emptyList<InDriverRide>()
     private var replacementCandidate = emptyList<InDriverRide>()
     private var replacementAt = 0L
+    private var tailCandidate: List<Key> = emptyList()
+    private var tailRows: List<InDriverRide> = emptyList()
+    private var tailAt = 0L
+    private var tailCaptureId = -1L
+    private var tailEvidenceKind = ""
+
+    data class TailCoverage(val top:Int,val bottom:Int,
+        val ocr:List<com.uberanalyzer.parser.RideCardLayout.Line>,
+        val nodes:List<com.uberanalyzer.parser.RideCardLayout.Line>,
+        val captureId:Long, val collection:CollectionEvidence?=null)
+
+    /** Positive native list structure, never inferred from parsed card count.
+     * Direct, visible, one-column item children must describe the entire list,
+     * with no scroll action and a stable resource ID. No raw addresses stored. */
+    data class CollectionEvidence(val resourceId:String,val rowCount:Int,val bounds:Box,
+        val items:List<Item>,val hasScrollAction:Boolean) {
+        data class Box(val left:Int,val top:Int,val right:Int,val bottom:Int) {
+            fun contains(other:Box)=left<=other.left && top<=other.top && right>=other.right && bottom>=other.bottom
+            fun valid()=right>left && bottom>top
+        }
+        data class Item(val rowIndex:Int,val rowSpan:Int,val columnIndex:Int,val columnSpan:Int,val box:Box)
+        fun matches(rows:List<InDriverRide>):Boolean = resourceId.isNotBlank() && bounds.valid() &&
+            rowCount==rows.size && rowCount>0 && !hasScrollAction && items.size==rowCount &&
+            items.map{it.rowIndex}.sorted()==(0 until rowCount).toList() &&
+            items.all{item->item.rowSpan==1 && item.columnIndex==0 && item.columnSpan==1 &&
+                item.box.valid() && bounds.contains(item.box)} &&
+            items.sortedBy{it.rowIndex}.zipWithNext().all{(a,b)->a.box.bottom<=b.box.top} &&
+            rows.withIndex().all{(i,row)->
+                val item=items.singleOrNull{it.rowIndex==i}
+                item!=null && hasPosition(row) && item.box.contains(Box(row.screenPriceLeft!!,
+                    row.screenPriceTop!!,row.screenPriceRight!!,row.screenPriceBottom!!))
+            }
+    }
+
+    fun clear() {
+        scope=null
+        entries=emptyList()
+        latestRows=emptyList()
+        replacementCandidate=emptyList()
+        tailCandidate=emptyList()
+        tailRows=emptyList()
+        latestAt=0L
+        lastMembershipAt=0L
+    }
+
+    /** Parsed omission is insufficient. A comparable complete dual-reader
+     * blank span OR positive native collection completion can prove a tail.
+     * Native structure is helpful when footer controls occupy the former band
+     * or OCR is unavailable, but loading/contradictory card text is never absence. */
+    private data class TailWitness(val keys:List<Key>,val kind:String)
+    private fun corroboratedTail(rows:List<InDriverRide>,coverage:TailCoverage?,dualComplete:Boolean):TailWitness? {
+        if(coverage==null || !coherent(rows) ||
+            rows.size>=entries.size || !rows.zip(entries).all{(row,old)->key(row)==key(old.ride) &&
+                samePosition(row,old.ride)}) return null
+        val removed=entries.drop(rows.size)
+        if(removed.any{e->!e.confirmed || !hasPosition(e.ride) ||
+            e.ride.screenCardTop?.let{it>=coverage.top}!=true ||
+            e.ride.screenCardBottom?.let{it<=coverage.bottom && it>e.ride.screenPriceBottom!!}!=true}) return null
+        val bandTop=removed.first().ride.screenCardTop!!
+        val bandBottom=removed.last().ride.screenCardBottom!!
+        if(bandTop<=rows.last().screenPriceBottom!! || bandBottom<=bandTop) return null
+        val lines=coverage.ocr+coverage.nodes
+        val band=lines.filter{it.text.isNotBlank() && it.top<bandBottom && it.bottom>bandTop}
+        val loading=Regex("(?i)\\b(carregando|aguarde|buscando\\s+(?:corridas|viagens|solicitações))\\b")
+        if(lines.any{loading.containsMatchIn(it.text)}) return null
+        val maybeCollection=coverage.collection?.takeIf{it.bounds.top>=coverage.top &&
+            it.bounds.bottom<=coverage.bottom && it.matches(rows) && coverage.nodes.isNotEmpty()}
+        // A footer is not a card, but any remaining fare/address/action or
+        // known passenger in the old tail means the sources conflict.
+        val rideResidue=band.any{line->
+            val t=line.text.trim()
+            com.uberanalyzer.parser.RideParser.extractRidePrices(t).isNotEmpty() ||
+                RideAddressParser.isAddress(t) || RideAddressParser.isArea(t) ||
+                com.uberanalyzer.parser.RideCardLayout.isCardEnd(t) ||
+                removed.any{e->e.ride.passenger.isNotBlank() &&
+                    t.equals(e.ride.passenger,ignoreCase=true)}
+        }
+        val kind=when {
+            maybeCollection!=null && !rideResidue -> "collection:"+maybeCollection.resourceId
+            dualComplete && coverage.ocr.isNotEmpty() && coverage.nodes.isNotEmpty() && band.isEmpty() -> "dual-blank"
+            else -> return null
+        }
+        return TailWitness(removed.mapNotNull{key(it.ride)},kind)
+    }
 
     data class Key(val pickup: String, val dropoff: String, val cents: Long)
 
@@ -60,8 +150,18 @@ internal class RideVisualQueue<S>(private val ttlMs: Long = 5000L, private val c
                 rows.zipWithNext().all { (a,b) -> a.screenPriceBottom!!<b.screenPriceTop!! }
     }
 
+    private fun stableVisualRow(row:InDriverRide,prior:Entry?):InDriverRide {
+        if(prior?.confirmed!=true) return row
+        val old=prior.ride
+        val text=RideSelection.stabilizeVisualText(RideSelection.Identity(row.pickupAddress,row.dropoffAddress,row.price),
+            RideSelection.Identity(old.pickupAddress,old.dropoffAddress,old.price))
+        return row.copy(pickupAddress=text.pickup,dropoffAddress=text.dropoff)
+    }
+
     fun observe(current: S, rows: List<InDriverRide>, complete: Boolean,
-        observedAt: Long, confirmedEmpty: Boolean = false, sourceComplete: Boolean = false): Snapshot {
+        observedAt: Long, confirmedEmpty: Boolean = false, sourceComplete: Boolean = false,
+        observedMembership: Set<Key> = emptySet(), tailCoverage:TailCoverage? = null,
+        viewportChanged: Boolean = false): Snapshot {
         if (observedAt<=0) return snapshot(emptySet(),false)
         if (observedAt<latestAt) {
             // A newer independent probe can repeat the same list while OCR
@@ -70,27 +170,32 @@ internal class RideVisualQueue<S>(private val ttlMs: Long = 5000L, private val c
             if (!complete || observedAt<lastMembershipAt || current!=scope || rows.size!=latestRows.size ||
                 rows.zip(latestRows).any { (a,b) -> key(a)!=key(b) || !samePosition(a,b) })
                 return snapshot(emptySet(),false)
-            return applyObservation(current, latestRows, complete, latestAt, confirmedEmpty, false)
+            return applyObservation(current, latestRows, complete, latestAt, confirmedEmpty, false, emptySet(),null,false)
         }
-        return applyObservation(current,rows,complete,observedAt,confirmedEmpty,sourceComplete)
+        return applyObservation(current,rows,complete,observedAt,confirmedEmpty,sourceComplete,observedMembership,tailCoverage,viewportChanged)
     }
 
     private fun applyObservation(current: S, rows: List<InDriverRide>, complete: Boolean,
-        observedAt: Long, confirmedEmpty: Boolean, sourceComplete: Boolean): Snapshot {
-        if (current!=scope) {
+        observedAt: Long, confirmedEmpty: Boolean, sourceComplete: Boolean, observedMembership: Set<Key>, tailCoverage:TailCoverage?,viewportChanged:Boolean): Snapshot {
+        if (current!=scope || viewportChanged && complete && coherent(rows)) {
             scope=current
             entries=emptyList()
             replacementCandidate=emptyList()
+            tailCandidate=emptyList()
+            tailRows=emptyList()
         }
         latestAt=observedAt
         latestRows=rows.toList()
-        // Unknown presence is displayed as last-known, not indefinitely current.
-        // Each row expires from its own last positive proof, never from a timer
-        // attached to a different offer or to the preview as a whole.
+        // A clipped fare during a swipe does not erase a positively observed
+        // route. This renews its confirmed membership only, not box or price.
+        entries=entries.map{entry->if(entry.confirmed && key(entry.ride) in observedMembership)
+            entry.copy(seenAt=observedAt) else entry}
+        // A confirmation persists as last-known membership until positive
+        // removal/scope evidence. The independent proof deadline still expires
+        // for action/health/geometry; only provisional membership ages out.
         val beforeExpiry=entries.size
         entries=entries.filter { entry ->
-            val ttl=if (entry.confirmed) confirmedTtlMs else ttlMs
-            observedAt-entry.seenAt<ttl || rows.count { row ->
+            entry.confirmed || observedAt-entry.seenAt<ttlMs || rows.count { row ->
                 key(row)==key(entry.ride) && hasPosition(row)
             }==1
         }
@@ -98,6 +203,8 @@ internal class RideVisualQueue<S>(private val ttlMs: Long = 5000L, private val c
         if (confirmedEmpty && complete && rows.isEmpty()) {
             entries=emptyList()
             replacementCandidate=emptyList()
+            tailCandidate=emptyList()
+            tailRows=emptyList()
             lastMembershipAt=observedAt
             return snapshot(emptySet(),true)
         }
@@ -132,14 +239,38 @@ internal class RideVisualQueue<S>(private val ttlMs: Long = 5000L, private val c
             replacementCandidate=emptyList()
         }
         // Even two readers can miss the same tail. Require positive physical
-        // occupancy for every departed prior row; otherwise it remains unknown
-        // until its own bounded last-presence lifetime ends.
+        // occupancy for every departed prior row or a corroborated blank
+        // physical suffix. Otherwise confirmed membership remains last-known.
         val partialReplacementProof=accepted || repeatedReplacement
-        if (accepted && departures.isNotEmpty() && !coversDepartures) accepted=false
+        val witness=if(sourceComplete && !compressedRank) corroboratedTail(rows,tailCoverage,complete) else null
+        val tail=witness?.keys.orEmpty()
+        val tailConfirmed=tail.isNotEmpty() && tail==tailCandidate && witness?.kind==tailEvidenceKind &&
+            tailCoverage?.captureId!=tailCaptureId && observedAt-tailAt>=350L && rows.size==tailRows.size && rows.zip(tailRows).all{(a,b)->
+                key(a)==key(b) && samePosition(a,b)}
+        if(tail.isNotEmpty()){
+            if(tail!=tailCandidate || witness?.kind!=tailEvidenceKind || rows.size!=tailRows.size ||
+                rows.zip(tailRows).any{(a,b)->key(a)!=key(b)||!samePosition(a,b)}){
+                tailCandidate=tail
+                tailRows=rows.toList()
+                tailAt=observedAt
+                tailCaptureId=tailCoverage!!.captureId
+                tailEvidenceKind=witness!!.kind
+            }
+        } else if(rows.any{key(it) in tailCandidate} || observedMembership.any{it in tailCandidate} || sourceComplete && (complete || tailCoverage!=null)){
+            tailCandidate=emptyList()
+            tailRows=emptyList()
+        }
+        if(tailConfirmed && witness?.kind?.startsWith("collection:")==true) accepted=true
+        if (accepted && departures.isNotEmpty() && !coversDepartures && !tailConfirmed) accepted=false
         if (accepted) {
-            entries=rows.map { Entry(it,true,observedAt) }
+            entries=rows.map { row->
+                val prior=entries.singleOrNull{key(it.ride)==key(row)}
+                Entry(stableVisualRow(row,prior),true,observedAt)
+            }
             lastMembershipAt=observedAt
             replacementCandidate=emptyList()
+            tailCandidate=emptyList()
+            tailRows=emptyList()
             return snapshot(entries.indices.toSet(),true)
         }
         // A fresh row can renew only its uniquely matching identity and box.
@@ -157,7 +288,7 @@ internal class RideVisualQueue<S>(private val ttlMs: Long = 5000L, private val c
                 val positionMatches=samePosition(old.ride,row)
                 // Presence and price-box placement are independent. A uniquely
                 // recognized card that moved renews its identity, not its old box.
-                val updated=row.copy(
+                val updated=stableVisualRow(row,old).copy(
                     screenListIndex=old.ride.screenListIndex,
                     regionOriginalRowIndex=old.ride.regionOriginalRowIndex,
                     explicitRatePerKm=row.explicitRatePerKm ?: old.ride.explicitRatePerKm,
@@ -167,7 +298,8 @@ internal class RideVisualQueue<S>(private val ttlMs: Long = 5000L, private val c
                     screenPriceLeft=if(positionMatches) row.screenPriceLeft else old.ride.screenPriceLeft,
                     screenPriceTop=if(positionMatches) row.screenPriceTop else old.ride.screenPriceTop,
                     screenPriceRight=if(positionMatches) row.screenPriceRight else old.ride.screenPriceRight,
-                    screenPriceBottom=if(positionMatches) row.screenPriceBottom else old.ride.screenPriceBottom)
+                    screenPriceBottom=if(positionMatches) row.screenPriceBottom else old.ride.screenPriceBottom,
+                    screenCardTop=old.ride.screenCardTop,screenCardBottom=old.ride.screenCardBottom)
                 next[index]=Entry(updated,old.confirmed,observedAt)
                 currentPresence.add(index)
                 if (positionMatches) currentBoxes.add(index)
@@ -211,10 +343,11 @@ internal class RideVisualQueue<S>(private val ttlMs: Long = 5000L, private val c
 
     private fun snapshot(currentBoxes: Set<Int>, complete: Boolean, currentPresence: Set<Int> = currentBoxes): Snapshot {
         val visible=entries.mapIndexed { index,e ->
-            val row=e.ride.copy(screenListIndex=index,regionOriginalRowIndex=index)
-            // A compacted last-known queue after expiry does not prove a new
-            // physical rank. Require the established original slot as well.
-            if (index in currentBoxes && (complete || e.ride.regionOriginalRowIndex==index)) row else row.copy(screenRowY=null, screenPriceLeft=null,
+            val row=e.ride.copy(screenListIndex=index)
+            // Logical map rank/color and original physical row are separate.
+            // A positively proved same box remains valid when another map slot
+            // is removed; do not synthesize a new physical index or action.
+            if (index in currentBoxes) row else row.copy(screenRowY=null, screenPriceLeft=null,
                 screenPriceRight=null,screenPriceTop=null,screenPriceBottom=null,farePositionVerified=false,
                 regionCaptureComplete=false,selectionPriceLabelVerified=false)
         }

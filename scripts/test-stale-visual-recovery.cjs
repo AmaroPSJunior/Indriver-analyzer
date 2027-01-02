@@ -1,7 +1,7 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const root=path.join(__dirname,'../app/src/main/java/com/uberanalyzer/service');
 const svc=fs.readFileSync(path.join(root,'UberAccessibilityService.kt'),'utf8');
-assert.match(svc,/recoverCurrentEvidence\(capture, rides, isOcrSource\)/);
+assert.match(svc,/recoverCurrentEvidence\(capture, rides, isOcrSource,tailCoverage\)/);
 assert.match(svc,/visualAdmission\.observe\(/);
 assert.match(svc,/observedEpoch == dismissViewportEpoch/);
 assert.match(svc,/recentActionable.*RideSelection\.isFresh/);

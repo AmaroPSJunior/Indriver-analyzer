@@ -153,15 +153,19 @@ internal object VisualPresenceRefresh {
         return State(matching.optLong("visual_expires_at",0L),matching.optBoolean("visual_fresh",false))
     }
 
+    fun analysisPending(confirmed:Boolean,fresh:Boolean):Boolean = !confirmed && !fresh
+    fun presenceUncertain(confirmed:Boolean,expiresAt:Long,now:Long):Boolean = confirmed && expiresAt<=now
     data class State(val expiresAt: Long,val fresh: Boolean)
     fun mergeFull(incoming: State, previous: State?, now: Long, preserveNewerPresence: Boolean = false): State =
         if (previous!=null && previous.expiresAt>now &&
             (previous.expiresAt>incoming.expiresAt || preserveNewerPresence && previous.expiresAt==incoming.expiresAt)) previous
         else incoming
 
-    fun merge(previous: State, proposed: State?, now: Long): State {
-        if (proposed==null || previous.expiresAt<=now || proposed.expiresAt<previous.expiresAt) return previous
-        if (!proposed.fresh) return previous.copy(fresh=false)
+    fun merge(previous: State, proposed: State?, now: Long,allowExpiredKnown:Boolean=false): State {
+        if (proposed==null || previous.expiresAt<=now && !allowExpiredKnown || proposed.expiresAt<previous.expiresAt) return previous
+        // A membership-only proof can renew its last-known display
+        // deadline without claiming current price-box or action evidence.
+        if (!proposed.fresh) return proposed
         return proposed
     }
 }
