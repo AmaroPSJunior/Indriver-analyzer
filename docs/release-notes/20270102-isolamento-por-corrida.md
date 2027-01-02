@@ -1,0 +1,2 @@
+- Mantém a análise e o desenho das corridas já confirmadas durante leituras parciais, inclusive enquanto outra oferta é arrastada.
+- Atualiza as cores e posições de forma independente e evita reconstruir as rotas que permanecem iguais. A remoção de uma corrida exige evidência da mudança, sem liberar gestos baseados em leituras antigas.

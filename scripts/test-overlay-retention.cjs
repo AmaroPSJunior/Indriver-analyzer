@@ -28,7 +28,7 @@ assert.match(service,/RideCaptureRecovery\.agrees\(spatial, fallback\)/);
 assert.match(service,/if \(!currentPresenceConfirmed\) \{[\s\S]*?recentActionable = false[\s\S]*?sendReadOnlyProjection/);
 assert.match(service,/RideBorderOverlay\.invalidateBefore\(requiredAt\)/);
 assert.match(overlay,/ledger\.invalidateBefore\(requiredAt/);
-assert.match(main,/private fun expireUnconfirmedRoutes\(\)[\s\S]*?filter \{ it\.visualExpiresAt > now \}/);
+assert.match(main,/private fun expireUnconfirmedRoutes\(\)[\s\S]*?filter \{ it\.visualConfirmed \|\| it\.visualExpiresAt > now \}/);
 assert.doesNotMatch(main.slice(main.indexOf('private fun scheduleCapturePreviewExpiry('),main.indexOf('private fun expireUnconfirmedRoutes(')),/displayRoutesOnMap\(emptyList/);
 
 assert.match(service,/val omittedKnownRow = rides\.size < recentRides\.size[\s\S]*?previewActionGate\.invalidate\(observedAt\)/);

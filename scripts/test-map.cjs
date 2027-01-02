@@ -56,7 +56,7 @@ let delayRoute;
 function overlay(kind, options) {
     const layer = {kind, options, events: {}, addTo() { overlays.push(this); activeOverlays.add(this); return this; },
         getLatLng() { return {lat:this.coords[0],lng:this.coords[1]}; }, setLatLng(coords) { this.coords = coords; return this; }, bindPopup() { return this; }, bindTooltip(text) { this.tooltip = text; return this; },
-        on(event, fn) { this.events[event] = fn; return this; }, setLatLngs(latlngs) { this.latlngs = latlngs; return this; }, setStyle() {}, bringToFront() {}};
+        on(event, fn) { this.events[event] = fn; return this; }, setLatLngs(latlngs) { this.latlngs = latlngs; return this; }, setStyle(style) { Object.assign(this.options, style); return this; }, setIcon(icon) { this.options.icon=icon; return this; }, bringToFront() {}};
     return layer;
 }
 const wheelTimers = [];
@@ -144,17 +144,18 @@ async function selectionTests() {
     overlays.length = 0;
     context.updateMultiRouteMap(JSON.stringify([second, first]));
     await flush();
+    assert.equal(overlays.length,0,'real reorder does not detach and re-add unchanged routes');
     firstMarker.events.click();
-    assert.equal(selections.length, 6, 'a removed marker cannot select a stale trip');
-    overlays[0].events.click();
-    assert.deepEqual(selections.at(-1), {pickup:second.pickup, dropoff:second.dropoff, price:second.price});
-    const fallback = overlays.filter(l => l.kind === 'line');
-    assert.equal(fallback.length, 2);
-    fallback[1].events.click();
-    assert.deepEqual(selections.at(-1), {pickup:first.pickup, dropoff:first.dropoff, price:first.price});
+    assert.equal(selections.length,7,'retained marker selects its original identity in new rank');
+    assert.deepEqual(selections.at(-1), {pickup:first.pickup,dropoff:first.dropoff,price:first.price});
+    assert.match(firstMarker.options.icon.html,/#22C55E/);
+    initial[3].events.click();
+    assert.deepEqual(selections.at(-1), {pickup:second.pickup,dropoff:second.dropoff,price:second.price});
+    assert.match(initial[3].options.icon.html,/#00E5FF/);
     // Initial pinos must not wait for street-routing responses. Empty slots keep index/color.
     failRoute = false;
     delayRoute = [];
+    context.updateMultiRouteMap('[]');
     overlays.length = 0;
     context.updateMultiRouteMap(JSON.stringify([{price:11}, second]));
     const immediate = overlays.filter(layer => layer.kind === 'marker');
@@ -431,8 +432,9 @@ async function independentRouteTests() {
     assert(movedC,'reordering reuses completed geometry synchronously');
     assert.notEqual(movedC.options.color,oldColorC,'moved route uses current card color');
     const clickCount=selections.length;
+    assert.strictEqual(movedC,firstC,'completed geometry survives changed rank without re-adding a line');
     firstC.events.click();
-    assert.equal(selections.length,clickCount,'replaced old-color layer cannot select');
+    assert.equal(selections.length,clickCount+1,'retained layer is updated to new rank and same identity');
     movedC.events.click();
     assert.equal(selections.at(-1).price,C.price);
     delayRoute[3](response(D)); await flush();
@@ -495,7 +497,7 @@ async function nativeOfferAgeReplay() {
             }
             assert(next,'native replay lost C at '+frame.at+' '+frame.reason);
             // A confirmed reorder changes C color, not its geometry availability.
-            if(oldC && frame.reason!=='confirmed-reorder') assert.strictEqual(next,oldC,'C geometry rebuilt at '+frame.at);
+            if(oldC) assert.strictEqual(next,oldC,'C geometry rebuilt at '+frame.at);
             oldC=next;
         }
         if(frame.at>=21000) assert(!lineFor(endpoints[1]),'removed B resurrected');
@@ -506,4 +508,35 @@ async function nativeOfferAgeReplay() {
     console.log('Native synthetic age replay: 33 seconds, two partial cycles, distinct same-price offers, parallel delayed routes and confirmed reorder.');
 }
 
-selectionTests().then(viewportTests).then(regionTests).then(strictGeometryTests).then(strictBatchTests).then(immediateRegionProjectionTests).then(independentRouteTests).then(nativeOfferAgeReplay).catch(error => { console.error(error); process.exitCode = 1; });
+async function nativeSwipeIsolationReplay() {
+    if(!process.env.SWIPE_ISOLATION_TRACE) return;
+    const trace=JSON.parse(fs.readFileSync(process.env.SWIPE_ISOLATION_TRACE,'utf8'));
+    const flush=()=>new Promise(resolve=>setImmediate(resolve));
+    context.setRegionFilter(false,null,0,false);
+    context.updateMultiRouteMap('[]');
+    delayRoute=[];
+    const lineFor=lat=>[...activeOverlays].find(l=>l.kind==='line' && Math.abs((l.latlngs?.[0]?.[0]??0)-lat)<.000001);
+    const lats=[-23.2,-23.21,-23.22], initialLines=[];
+    for(const frame of trace) {
+        context.updateMultiRouteMap(JSON.stringify(frame.map));
+        assert.equal(delayRoute.length,3,'no extra route request after swipe/reproof/absence at '+frame.at);
+        if(frame.reason==='initial') {
+            for(const [i,resolve] of delayRoute.entries()){
+                const lat=lats[i];
+                resolve({json:async()=>({routes:[{geometry:{coordinates:[[-46.2,lat],[-46.205,lat-.005]]}}]})});
+            }
+            await flush();
+            lats.forEach(lat=>initialLines.push(lineFor(lat)));
+            assert(initialLines.every(Boolean));
+        }
+        assert(frame.map.every(row=>!row.analysisPending),'analyzed card became pending');
+        assert.strictEqual(lineFor(lats[0]),initialLines[0]);
+        assert.strictEqual(lineFor(lats[1]),initialLines[1]);
+        if(frame.reason==='confirmed-tail-removal') assert(!lineFor(lats[2]),'real tail removal not reflected');
+        else assert.strictEqual(lineFor(lats[2]),initialLines[2]);
+    }
+    context.updateMultiRouteMap('[]');
+    delayRoute=null;
+    console.log('Native synthetic swipe: all three drawn lines immutable through repeated clipped reads/return; only real tail removal retires its own layer.');
+}
+selectionTests().then(viewportTests).then(regionTests).then(strictGeometryTests).then(strictBatchTests).then(immediateRegionProjectionTests).then(independentRouteTests).then(nativeOfferAgeReplay).then(nativeSwipeIsolationReplay).catch(error => { console.error(error); process.exitCode = 1; });

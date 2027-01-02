@@ -31,7 +31,12 @@ assert.match(service,/positionInvalidatedAt, direction \|\| region, overlayPosit
 assert.match(overlay,/ledger\.mergePartial\(scope,rows,ranks,mentioned,captureAt,invalidatedAt,now,rawBoxes,graceDeadlineAt\)/);
 assert.match(ledger,/identity !in mentionedCounts/);
 assert.match(queue,/currentPresence\.add\(index\)\s+if \(positionMatches\) currentBoxes\.add\(index\)/);
-assert.match(proof,/stableLines\(it\)==witness\.lines/);
+assert.match(proof,/stableLines\(own\)!=witness\.lines/);
+assert.match(proof,/fun revalidateMembership/);
+assert.match(probe,/observedMembership=membership/);
+assert.match(publish,/observedMembership=observedMembership/);
+assert.match(queue,/entry\.confirmed && key\(entry\.ride\) in observedMembership/);
+assert.match(queue,/val row=e\.ride\.copy\(screenListIndex=index\)/);
 assert.match(proof,/expira em\|oferta expira em\|tempo restante da oferta/);
 assert.match(service,/overlayPositionRecheck\.finishWithRevalidation\(::reprovePositionDeadline\)[\s\S]*?RideBorderOverlay\.invalidateBefore/);
 assert.match(probe,/private fun reprovePositionDeadline\(requiredAt:Long\)[\s\S]*?readNodeVisual\(window\)[\s\S]*?nodeVisualStillCurrent\(read\)[\s\S]*?nodeVisualProofs\.revalidate/);

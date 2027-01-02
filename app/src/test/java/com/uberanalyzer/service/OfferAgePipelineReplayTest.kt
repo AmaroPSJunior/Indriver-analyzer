@@ -83,15 +83,15 @@ class OfferAgePipelineReplayTest {
                     val incoming=VisualPresenceRefresh.matchingProof(proofs,row.pickupAddress,row.dropoffAddress,row.price)!!
                     val prior=displayed.singleOrNull{RideVisualQueue.key(it.first)==RideVisualQueue.key(row)}?.second
                     row to VisualPresenceRefresh.mergeFull(incoming,prior,at,at<lastPresence)
-                }.filter{it.second.expiresAt>at}
+                }
             } else {
                 // Actual Activity heartbeat matching and monotonic lifetime rules.
                 assertTrue(at>=lastCapture && at>=lastPresence)
                 lastPresence=at
                 displayed=displayed.map{(row,old)->
                     val proposed=VisualPresenceRefresh.matchingProof(proofs,row.pickupAddress,row.dropoffAddress,row.price)
-                    row to VisualPresenceRefresh.merge(old,proposed,at)
-                }.filter{it.second.expiresAt>at}
+                    row to VisualPresenceRefresh.merge(old,proposed,at,allowExpiredKnown=true)
+                }
             }
             val payload=JSONArray()
             displayed.forEach{(row,state)->
@@ -184,7 +184,11 @@ class OfferAgePipelineReplayTest {
         var late=result
         for(t in now+350..now+8500 step 350){
             val current=cache.revalidate(scope,group(aOnly),t)
-            late=queue.observe(scope,current,false,t)
+            // Comparable complete dual-reader sample of an actually empty
+            // tail; no text remains in the old physical card span.
+            val aOnlyRows=parse(aOnly)
+            val coverage=RideVisualQueue.TailCoverage(0,800,aOnly,aOnly,t)
+            late=queue.observe(scope,aOnlyRows,true,t,sourceComplete=true,tailCoverage=coverage)
             receive(late,t,2,"absence-deadline")
             assertTrue(displayed.any{RideVisualQueue.key(it.first)==keyA})
         }

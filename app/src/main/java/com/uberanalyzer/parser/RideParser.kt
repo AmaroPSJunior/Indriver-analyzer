@@ -321,7 +321,9 @@ object RideParser {
                     corroboratingRatePerKm = corroboratingRate,
                     farePositionVerified = farePrices.size == 1 && priceBox != null,
                     fareDismissRateKnown = knownFareRate != null,
-                    selectionPriceLabelVerified = priceLine?.let { directFareLabel(it.text)?.price == price } == true
+                    selectionPriceLabelVerified = priceLine?.let { directFareLabel(it.text)?.price == price } == true,
+                    screenCardTop = cardTop,
+                    screenCardBottom = cardBottom
                 )
             )
             index++

@@ -1,0 +1,64 @@
+name: QA isolated ride replay (temporary)
+on:
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'app/**'
+      - 'scripts/**'
+      - '.github/workflows/qa-independent-position-temporary.yml'
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Node regressions
+        run: for f in scripts/test-*.cjs; do node "$f" || exit; done
+      - name: QA-only ephemeral key; no publishing
+        run: keytool -genkeypair -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 2 -storepass android -keypass android -keystore debug.keystore -dname 'CN=Temporary QA, O=Tests, C=BR'
+      - name: Gradle Android unit tests, compile and lint
+        run: |
+          wget -q https://services.gradle.org/distributions/gradle-8.5-bin.zip
+          unzip -q gradle-8.5-bin.zip
+          ./gradle-8.5/bin/gradle testDebugUnitTest assembleDebug lintDebug -PbuildNumber=1
+      - name: Verify replay tests executed without skipping
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree
+          for name,count in [("IndependentVisualReplayTest",9),("PositionedCardVisualProofTest",4),("OfferAgePipelineReplayTest",5),("SwipeIsolationTest",4),("RideVisualQueueTest",14)]:
+              path=Path("app/build/test-results/testDebugUnitTest/TEST-com.uberanalyzer.service."+name+".xml")
+              root=ElementTree.parse(path).getroot()
+              cases=root.findall("testcase")
+              assert len(cases)==count,(name,len(cases))
+              for case in cases:
+                  assert not any(case.find(tag) is not None for tag in ("failure","error","skipped")),case.attrib["name"]
+                  print("PASS",case.attrib["name"])
+          PY
+      - name: Replay actual native synthetic age and swipe projections through production map JS
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          from xml.etree import ElementTree
+          report=Path("app/build/test-results/testDebugUnitTest/TEST-com.uberanalyzer.service.OfferAgePipelineReplayTest.xml")
+          root=ElementTree.parse(report).getroot()
+          lines=[line for node in root.iter("system-out") for line in (node.text or "").splitlines() if line.startswith("AGE_REPLAY_TRACE:")]
+          assert len(lines)==1,"expected exactly one native synthetic trace"
+          trace=json.loads(lines[0].split(":",1)[1])
+          assert len(trace)>=95 and trace[-1]["at"]-trace[0]["at"]>=33000
+          Path("/tmp/offer-age-synthetic-trace.json").write_text(json.dumps(trace))
+          report=Path("app/build/test-results/testDebugUnitTest/TEST-com.uberanalyzer.service.SwipeIsolationTest.xml")
+          root=ElementTree.parse(report).getroot()
+          lines=[line for node in root.iter("system-out") for line in (node.text or "").splitlines() if line.startswith("SWIPE_ISOLATION_TRACE:")]
+          assert len(lines)==1,"expected exactly one native swipe trace"
+          trace=json.loads(lines[0].split(":",1)[1])
+          assert len(trace)>=25 and trace[-1]["at"]-trace[0]["at"]>=12000
+          Path("/tmp/swipe-synthetic-trace.json").write_text(json.dumps(trace))
+          PY
+          OFFER_AGE_TRACE=/tmp/offer-age-synthetic-trace.json SWIPE_ISOLATION_TRACE=/tmp/swipe-synthetic-trace.json node scripts/test-map.cjs

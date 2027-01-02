@@ -111,18 +111,20 @@ class IndependentVisualReplayTest {
         assertEquals(listOf(0,1),filtered.markers.map{it.slot})
     }
 
-    @Test fun unknownMiddleExpiryDoesNotPromoteLaterOldPhysicalSlot() {
+    @Test fun unknownMiddleExpiryKeepsPositivelyProvedPhysicalSlotSeparateFromMapRank() {
         val q=RideVisualQueue<String>()
         q.observe("window",abc,true,1000)
         q.observe("window",listOf(a,c),false,8500)
         val after=q.observe("window",listOf(a,c),false,9001)
-        assertEquals(listOf("A","C"),after.rows.map{it.id})
+        assertEquals(listOf("A","B","C"),after.rows.map{it.id})
         assertTrue(RideVisualQueue.key(c) in after.present)
-        assertNull("compaction is not physical slot proof",after.rows.last().screenRowY)
+        assertEquals("positive current box survives independently",c.screenRowY,after.rows.last().screenRowY)
+        assertEquals(2,after.rows.last().regionOriginalRowIndex)
+        assertEquals(2,after.rows.last().screenListIndex)
         val moved=c.copy(screenListIndex=1,regionOriginalRowIndex=1,screenRowY=250,screenPriceTop=240,screenPriceBottom=260)
-        val verified=q.observe("window",listOf(a,moved),true,9200)
-        assertNotNull(verified.rows.last().screenRowY)
-        assertEquals(1,verified.rows.last().regionOriginalRowIndex)
+        val verified=q.observe("window",listOf(a,moved,row("D",2)),true,9200)
+        assertNotNull(verified.rows[1].screenRowY)
+        assertEquals(1,verified.rows[1].regionOriginalRowIndex)
     }
 
     @Test fun repeatedMiddleContentEventMustNotDiscardRowsFreshlyReprovedAtFixedDeadline() {

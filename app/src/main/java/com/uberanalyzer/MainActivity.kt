@@ -125,9 +125,11 @@ class MainActivity : ThemedActivity() {
         if (regionCommitted != null &&
             android.os.SystemClock.elapsedRealtime() - regionLastOfferAt >= 8_000L) {
             regionGestureCaptureAt = 0L
-            displayRoutesOnMap(emptyList(), allowCached = false)
+            expireUnconfirmedRoutes()
+            updateReadingHealth()
         }
     }
+    private val readingHealthDeadline=Runnable { updateReadingHealth() }
     private var lastRegionGps: Location? = null
     private var displayedRegionMarker: RegionUiSafety.MarkerFix? = null
     private val regionMarkerHistory by lazy { getSharedPreferences("region_marker_history", MODE_PRIVATE) }
@@ -176,6 +178,7 @@ class MainActivity : ThemedActivity() {
 
     private val routeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            if(!regionGestureVisible) return
             val ridesJsonStr = intent?.getStringExtra("rides_json")
             val confirmedEmpty = intent?.getBooleanExtra("capture_empty_confirmed", false) == true
             val capture = intent?.getLongExtra("capture_at", 0L) ?: 0L
@@ -188,6 +191,14 @@ class MainActivity : ThemedActivity() {
                 val window=intent?.getStringExtra("capture_window_scope") ?: return
                 if (scope!=currentVisualPresenceScope() ||
                     capture<latestCaptureAt || capture==latestCaptureAt && captureGen<latestCaptureGeneration) return
+                if(intent?.getBooleanExtra("capture_scope_reset",false)==true) {
+                    if(scope==latestVisualScope && window==latestVisualWindow) {
+                        latestCaptureAt=capture
+                        latestCaptureGeneration=captureGen
+                        clearVisibleMembership()
+                    }
+                    return
+                }
                 val changedScope=!FareProjectionPrune.Scope(scope,window).matches(latestVisualScope,latestVisualWindow)
                 val delta=intent?.getBooleanExtra("capture_presence_only",false)==true ||
                     intent?.getBooleanExtra("fare_prune_only",false)==true || intent?.getBooleanExtra("direction_partial",false)==true
@@ -355,7 +366,7 @@ class MainActivity : ThemedActivity() {
                 routesList.addAll(merged)
             }
 
-            if (capturePreview && routesList.isEmpty() && !reconciled) return
+            if ((capturePreview || visualOnly) && routesList.isEmpty() && !reconciled && !confirmedEmpty) return
             if (directionPending) {
                 // Retain only prior confirmed identities present in this fresh capture and order.
                 // New directions are not exposed while their coordinates are being verified.
@@ -392,7 +403,7 @@ class MainActivity : ThemedActivity() {
                         RideSelection.Identity(item.getString("pickup"),item.getString("dropoff"),item.getDouble("price"))
                     }
                 }.getOrDefault(emptyList())
-                val liveCandidates=directionPendingCandidates.filter { it.visualExpiresAt>android.os.SystemClock.elapsedRealtime() }
+                val liveCandidates=directionPendingCandidates.filter { it.visualConfirmed || it.visualExpiresAt>android.os.SystemClock.elapsedRealtime() }
                 val ordered = RideSelection.mergeDirectionProgress(liveCandidates,preferred,prior,evaluated,::identity)
                     .map { it.copy(visualConfirmed=true) }
                 routesList.clear()
@@ -452,7 +463,7 @@ class MainActivity : ThemedActivity() {
                 com.uberanalyzer.service.VisualPresenceRefresh.State(row.visualExpiresAt,row.visualFresh),
                 com.uberanalyzer.service.VisualPresenceRefresh.State(prior.visualExpiresAt,prior.visualFresh),now, capture<latestVisualPresenceAt)
             row.copy(visualExpiresAt=merged.expiresAt,visualFresh=merged.fresh)
-        }.filter {it.visualExpiresAt>now}
+        }.filter {it.visualConfirmed || it.visualExpiresAt>now}
     }
 
     private fun refreshVisualPresence(json: String?, capture: Long) {
@@ -469,7 +480,8 @@ class MainActivity : ThemedActivity() {
             // A heartbeat may only renew a uniquely matched live row. It cannot
             // introduce a route, change rank, or grant any gesture authorization.
             val merged=com.uberanalyzer.service.VisualPresenceRefresh.merge(
-                com.uberanalyzer.service.VisualPresenceRefresh.State(row.visualExpiresAt,row.visualFresh),proposed,now)
+                com.uberanalyzer.service.VisualPresenceRefresh.State(row.visualExpiresAt,row.visualFresh),proposed,now,
+                allowExpiredKnown=row.visualConfirmed)
             row.copy(visualExpiresAt=merged.expiresAt,visualFresh=merged.fresh)
         }
         directionPendingCandidates=refresh(directionPendingCandidates)
@@ -486,12 +498,45 @@ class MainActivity : ThemedActivity() {
             displayRoutesOnMap(updated, allowCached=false)
         }
         scheduleCapturePreviewExpiry(latestCaptureAt)
+        updateReadingHealth()
+    }
+
+    private fun updateReadingHealth() {
+        if(!::titleText.isInitialized || isDestroyed) return
+        regionProjectionHandler.removeCallbacks(readingHealthDeadline)
+        val now=android.os.SystemClock.elapsedRealtime()
+        val confirmed=latestCapturedRoutes.filter{it.visualConfirmed}
+        val deadline=confirmed.maxOfOrNull{it.visualExpiresAt}
+        titleText.text=getAppVersionName() + if(deadline!=null && deadline<=now)
+            " · última leitura confirmada" else ""
+        if(deadline!=null && deadline>now && deadline<Long.MAX_VALUE)
+            regionProjectionHandler.postDelayed(readingHealthDeadline,deadline-now)
+    }
+
+    private fun clearVisibleMembership() {
+        latestCaptureAt=maxOf(latestCaptureAt,android.os.SystemClock.elapsedRealtime())
+        latestVisualScope=null
+        latestVisualWindow=null
+        latestVisualPresenceAt=0L
+        directionPendingCandidates=emptyList()
+        directionPendingTarget=null
+        latestRoutesDirectionFilterAddress=null
+        latestCaptureVisualOnly=false
+        latestCapturePreview=false
+        directionProjectionPending=false
+        fareProjectionPending=false
+        regionGestureCaptureAt=0L
+        regionLastOfferAt=0L
+        capturePreviewExpiry.begin()
+        if(::webView.isInitialized) displayRoutesOnMap(emptyList(),allowCached=false)
+        else latestCapturedRoutes=emptyList()
+        updateReadingHealth()
     }
 
     private fun scheduleCapturePreviewExpiry(capture: Long) {
         if (capture <= 0L) return
         val expiryToken = capturePreviewExpiry.begin()
-        val deadline = latestCapturedRoutes.minOfOrNull { it.visualExpiresAt }
+        val deadline = latestCapturedRoutes.filterNot{it.visualConfirmed}.minOfOrNull { it.visualExpiresAt }
             ?.takeIf { it < Long.MAX_VALUE } ?: return
         val expiresIn = (deadline - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L)
         regionProjectionHandler.postDelayed({
@@ -507,7 +552,7 @@ class MainActivity : ThemedActivity() {
 
     private fun expireUnconfirmedRoutes() {
         val now = android.os.SystemClock.elapsedRealtime()
-        val retained = latestCapturedRoutes.filter { it.visualExpiresAt > now }
+        val retained = latestCapturedRoutes.filter { it.visualConfirmed || it.visualExpiresAt > now }
         if (retained.size == latestCapturedRoutes.size) return
         // A timed-out visual identity is not a confirmed deletion or fresh gesture proof.
         latestCapturePreview = true
@@ -665,12 +710,14 @@ class MainActivity : ThemedActivity() {
     override fun onStop() {
         regionGestureVisible = false
         syncRegionDismissSession()
+        clearVisibleMembership()
         super.onStop()
     }
 
     override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: android.content.res.Configuration) {
         super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
         syncRegionDismissSession(isInMultiWindowMode)
+        if(!isInMultiWindowMode) clearVisibleMembership()
     }
 
     private fun syncRegionDismissSession(split: Boolean = isInMultiWindowMode) {
@@ -692,6 +739,7 @@ class MainActivity : ThemedActivity() {
         filterWheelDialog?.dismiss()
         filterWheelDialog = null
         regionProjectionHandler.removeCallbacks(expireRegionProjection)
+        regionProjectionHandler.removeCallbacks(readingHealthDeadline)
         com.uberanalyzer.service.CapturePreviewWatch.set(regionGestureOwner, false)
         super.onDestroy()
         window.decorView.removeCallbacks(startupSplitCheck)
@@ -1524,70 +1572,78 @@ class MainActivity : ThemedActivity() {
                         var previousEntries = routeEntries;
                         var nextEntries = [];
                         var regionIdentities = [];
-                        // Reconcile against the latest card order before starting any callback.
-                        // Only changed/departed slots are removed; unchanged lines stay on the map.
+                        // Geometry belongs to a unique ride, not its current list slot.
+                        // A real reorder changes rank/color and click index, not the
+                        // completed geometry or already pending lookup of another ride.
+                        var keys = routes.map(function(r) {
+                            return JSON.stringify([r.pickup,r.dropoff,r.price,r.pLat,r.pLng,
+                                r.dLat,r.dLng,r.pApprox,r.dApprox,r.pScope,r.dScope,r.regionUnverified,
+                                approvedGeometry ? r.regionId : null]);
+                        });
                         routeEntries = nextEntries;
                         for (var idx = 0; idx < routes.length; idx++) {
                             (function(idx) {
                                 var r = routes[idx];
                                 var color = ROUTE_COLORS[idx % ROUTE_COLORS.length];
-                                var key = JSON.stringify([r.pickup,r.dropoff,r.price,r.pLat,r.pLng,
-                                    r.dLat,r.dLng,r.pApprox,r.dApprox,r.pScope,r.dScope,r.regionUnverified,
-                                    approvedGeometry ? r.regionId : null]);
-                                var previous = previousEntries[idx];
-                                if (previous && previous.key === key && !previous.failed) {
+                                var key = keys[idx];
+                                var matches = previousEntries.filter(function(entry) { return entry.key === key; });
+                                var previous = keys.filter(function(k) { return k === key; }).length === 1 && matches.length === 1
+                                    ? matches[0] : null;
+                                if (previous && !previous.failed) {
+                                    previous.index = idx;
                                     nextEntries[idx] = previous;
+                                    previous.recolor(color);
                                     if (previous.hasEndpoints) regionIdentities.push(JSON.stringify([r.pickup,r.dropoff,r.price]));
                                     return;
                                 }
-                                var entry = {key:key,layers:[],line:null,failed:false,hasEndpoints:false,lineReady:false,drawReported:false};
+                                var entry = {key:key,index:idx,color:color,layers:[],line:null,failed:false,hasEndpoints:false,lineReady:false,drawReported:false};
                                 function reportDrawn() {
-                                    if (!entry.lineReady || entry.drawReported || routeEntries[idx] !== entry) return;
+                                    if (!entry.lineReady || entry.drawReported || routeEntries[entry.index] !== entry) return;
                                     entry.drawReported = true;
-                                    var current = allRoutesData[idx];
+                                    var current = allRoutesData[entry.index];
                                     if (current && current.captureGeneration && AndroidBridge.onRouteDrawn)
-                                        AndroidBridge.onRouteDrawn(current.captureGeneration, current.captureAt, idx);
+                                        AndroidBridge.onRouteDrawn(current.captureGeneration, current.captureAt, entry.index);
                                 }
                                 entry.reportDrawn = reportDrawn;
                                 nextEntries[idx] = entry;
                                 var fare = Number(r.price).toLocaleString('pt-BR', {style: 'currency', currency: 'BRL'});
-                                var nameHtml = '<div class="ride-price-pill" style="border-color: ' + color + ';">' +
-                                    escapeHtml(fare) + (r.pApprox ? ' · aproximado' : '') + (r.regionUnverified ? ' · Não verificada' : '') + '</div>';
                                 function selectOriginalRide(event) {
                                     if (event && event.originalEvent && event.originalEvent.preventDefault) {
                                         event.originalEvent.preventDefault();
                                     }
-                                    if (routeEntries[idx] !== entry || r.regionUnverified || pickingDirectionPin || regionEditing) return;
+                                    if (routeEntries[entry.index] !== entry || r.regionUnverified || pickingDirectionPin || regionEditing) return;
                                     // Native validation uses ORIGINAL text identity and current list geometry.
                                     // Map coordinates (including approximation or a missing endpoint) cannot identify the offer.
                                     if (window.AndroidBridge && AndroidBridge.openRide) {
                                         AndroidBridge.openRide(JSON.stringify({pickup: r.pickup, dropoff: r.dropoff, price: r.price}));
                                     }
-                                    window.focusRouteByIdx(idx);
+                                    window.focusRouteByIdx(entry.index);
                                 }
 
                                 var pickupArrow = r.pApprox ? '~' : '&#8593;';
                                 var dropoffArrow = r.dApprox ? '~' : '&#8595;';
 
-                                var pickupHtml = '<div class="ride-marker-container">' + 
-                                    nameHtml +
-                                    '<div class="origin-circle" style="background-color: #16A34A; border: 2px solid ' + color + ';">' + pickupArrow + '</div>' +
-                                '</div>';
-
-                                var dropoffHtml = '<div class="destination-circle" style="background-color: #DC2626; border: 2px solid ' + color + ';">' + dropoffArrow + '</div>' + (r.regionUnverified ? '<div class="ride-price-pill">Não verificada</div>' : '');
-
-                                var pickupIcon = L.divIcon({
-                                    className: '',
-                                    html: pickupHtml,
-                                    iconSize: [32, 32],
-                                    iconAnchor: [16, 16]
-                                });
-                                var dropoffIcon = L.divIcon({
-                                    className: '',
-                                    html: dropoffHtml,
-                                    iconSize: [32, 32],
-                                    iconAnchor: [16, 16]
-                                });
+                                function pickupIconFor(newColor) {
+                                    var nameHtml = '<div class="ride-price-pill" style="border-color: ' + newColor + ';">' +
+                                        escapeHtml(fare) + (r.pApprox ? ' · aproximado' : '') + (r.regionUnverified ? ' · Não verificada' : '') + '</div>';
+                                    var pickupHtml = '<div class="ride-marker-container">' + nameHtml +
+                                        '<div class="origin-circle" style="background-color: #16A34A; border: 2px solid ' + newColor + ';">' + pickupArrow + '</div></div>';
+                                    return L.divIcon({className:'',html:pickupHtml,iconSize:[32,32],iconAnchor:[16,16]});
+                                }
+                                function dropoffIconFor(newColor) {
+                                    var dropoffHtml = '<div class="destination-circle" style="background-color: #DC2626; border: 2px solid ' +
+                                        newColor + ';">' + dropoffArrow + '</div>' +
+                                        (r.regionUnverified ? '<div class="ride-price-pill">Não verificada</div>' : '');
+                                    return L.divIcon({className:'',html:dropoffHtml,iconSize:[32,32],iconAnchor:[16,16]});
+                                }
+                                var pMarker = null, dMarker = null;
+                                entry.recolor = function(newColor) {
+                                    if (entry.color === newColor) return;
+                                    entry.color = newColor;
+                                    if (pMarker) pMarker.setIcon(pickupIconFor(newColor));
+                                    if (dMarker) dMarker.setIcon(dropoffIconFor(newColor));
+                                    if (entry.line) entry.line.setStyle({color:newColor});
+                                };
 
                                 var hasPickup = approvedGeometry || (r.pLat && r.pLng && Math.abs(r.pLat) > 0.001 && Math.abs(r.pLng) > 0.001 && isRealAddressJS(r.pickup));
                                 var hasDropoff = approvedGeometry || (r.dLat && r.dLng && Math.abs(r.dLat) > 0.001 && Math.abs(r.dLng) > 0.001 && isRealAddressJS(r.dropoff));
@@ -1595,13 +1651,13 @@ class MainActivity : ThemedActivity() {
                                 entry.hasEndpoints = hasPickup || hasDropoff;
                                 if (entry.hasEndpoints) regionIdentities.push(JSON.stringify([r.pickup,r.dropoff,r.price]));
                                 if (hasPickup) {
-                                    var pMarker = L.marker([r.pLat, r.pLng], {icon: pickupIcon})
+                                    pMarker = L.marker([r.pLat, r.pLng], {icon: pickupIconFor(color)})
                                         .bindTooltip('<b>🟢 EMBARQUE • ' + escapeHtml(fare) + '</b><br>📍 ' + escapeHtml(r.pickup) + (r.pApprox ? (r.pScope === 'rua' ? '<br>Ponto na rua · aproximado, sem número' : '<br>Centro do bairro · aproximado') : ''), {sticky: true}).on('click', selectOriginalRide);
                                     entry.layers.push(pMarker);
                                 }
 
                                 if (hasDropoff) {
-                                    var dMarker = L.marker([r.dLat, r.dLng], {icon: dropoffIcon})
+                                    dMarker = L.marker([r.dLat, r.dLng], {icon: dropoffIconFor(color)})
                                         .bindTooltip('<b>🔴 DESEMBARQUE • ' + escapeHtml(fare) + '</b><br>🏁 ' + escapeHtml(r.dropoff) + (r.dApprox ? (r.dScope === 'rua' ? '<br>Ponto na rua · aproximado, sem número' : '<br>Centro do bairro · aproximado') : ''), {sticky: true}).on('click', selectOriginalRide);
                                     entry.layers.push(dMarker);
                                 }
@@ -1635,7 +1691,7 @@ class MainActivity : ThemedActivity() {
                                     streetGeometry(osrmUrl).then(function(latlngs) {
                                         // An unchanged slot remains valid across other route completions.
                                         // A removed/replaced slot cannot update its obsolete layer.
-                                        if (routeEntries[idx] !== entry) return;
+                                        if (routeEntries[entry.index] !== entry) return;
                                         line.setLatLngs(latlngs);
                                         if (!latlngs.length) { entry.failed = true; needsStreetRetry = true; }
                                         else {
@@ -1649,7 +1705,7 @@ class MainActivity : ThemedActivity() {
                         }
 
                         previousEntries.forEach(function(entry,index) {
-                            if (nextEntries[index] !== entry) entry.layers.forEach(function(layer) { map.removeLayer(layer); });
+                            if (nextEntries.indexOf(entry)<0) entry.layers.forEach(function(layer) { map.removeLayer(layer); });
                         });
                         routeLayers = [];
                         routeLinesMap = {};
@@ -1657,7 +1713,7 @@ class MainActivity : ThemedActivity() {
                         nextEntries.forEach(function(entry,index) {
                             entry.layers.forEach(function(layer) {
                                 routeLayers.push(layer);
-                                if (previousEntries[index] !== entry) layer.addTo(map);
+                                if (previousEntries.indexOf(entry)<0) layer.addTo(map);
                             });
                             if (entry.line) routeLinesMap[index] = entry.line;
                             entry.reportDrawn();
@@ -2321,7 +2377,7 @@ class MainActivity : ThemedActivity() {
             regionProjectionHandler.postAtTime(expireRegionProjection,
                 android.os.SystemClock.uptimeMillis() + (8_000L - (android.os.SystemClock.elapsedRealtime() - regionLastOfferAt)).coerceAtLeast(0L))
         }
-        val allowed = regionFresh && limited.isNotEmpty() && (!directionEnabled ||
+        val allowed = (regionFresh || limited.any{it.visualConfirmed}) && limited.isNotEmpty() && (!directionEnabled ||
             (selectedAddress.isNotBlank() && latestRoutesDirectionFilterAddress == selectedAddress))
         if (!allowed) {
             routeRenderGeneration++
@@ -2330,11 +2386,12 @@ class MainActivity : ThemedActivity() {
             lastRegionProjectionInputs = null
             pendingRoutes = null
             renderNoActiveRoutesState(showingAddressFilterResults = directionEnabled)
+            updateReadingHealth()
             return
         }
 
         // Outside Region, keep cards independent of map/geocoding latency.
-        titleText.text = getAppVersionName()
+        updateReadingHealth()
         if (region == null) {
             regionProof = null
             regionProofSelection = null
@@ -2659,7 +2716,7 @@ class MainActivity : ThemedActivity() {
     }
 
     private fun addUnverifiedRegionLabel(container: LinearLayout, route: RouteData, visual: UiDesign.Palette) {
-        if (!route.visualFresh) container.addView(TextView(this).apply {
+        if (com.uberanalyzer.service.VisualPresenceRefresh.analysisPending(route.visualConfirmed,route.visualFresh)) container.addView(TextView(this).apply {
             text = "Leitura pendente"
             setTextColor(visual.warning)
             textSize = 11f
@@ -2676,7 +2733,11 @@ class MainActivity : ThemedActivity() {
         val started = android.os.SystemClock.elapsedRealtime()
         val dp = { v: Int -> TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt() }
         val visual = UiDesign.palette(this@MainActivity)
-        val key = CardsRenderState(limitedRoutes.toList(), uiLayoutMode, visual, cardsMinimized,
+        // Observation heartbeats are bookkeeping; they must not rebuild an
+        // already analyzed card or reset its map geometry.
+        val key = CardsRenderState(limitedRoutes.map{route ->
+            route.copy(visualExpiresAt=Long.MAX_VALUE,visualFresh=route.visualConfirmed || route.visualFresh)
+        }, uiLayoutMode, visual, cardsMinimized,
             settingsManager.getShowPassengerPhoto(), settingsManager.getShowPassengerName(), settingsManager.getShowRouteMetrics(),
             settingsManager.getMinKmValue(), settingsManager.getHighProfitAlertKm())
         if (skipIfUnchanged && lastRenderedCards == key) {
