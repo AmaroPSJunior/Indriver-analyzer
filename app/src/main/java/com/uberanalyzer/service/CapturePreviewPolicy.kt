@@ -154,6 +154,7 @@ internal object VisualPresenceRefresh {
     }
 
     fun analysisPending(confirmed:Boolean,fresh:Boolean):Boolean = !confirmed && !fresh
+    fun presenceUncertain(confirmed:Boolean,expiresAt:Long,now:Long):Boolean = confirmed && expiresAt<=now
     data class State(val expiresAt: Long,val fresh: Boolean)
     fun mergeFull(incoming: State, previous: State?, now: Long, preserveNewerPresence: Boolean = false): State =
         if (previous!=null && previous.expiresAt>now &&

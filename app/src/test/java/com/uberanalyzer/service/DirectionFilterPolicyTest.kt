@@ -47,4 +47,19 @@ class DirectionFilterPolicyTest {
         assertEquals(null, DirectionFilterPolicy.pointFromKey("map-pin:91.0,-46.53"))
         assertEquals(null, DirectionFilterPolicy.pinKey(DirectionPoint(0.0, 0.0)))
     }
+    @Test fun unknownIsNotARefutationOfPreviouslyVerifiedDirection() {
+        val identityA=RideSelection.Identity("Rua Origem A, 10","Rua Destino A, 20",25.0)
+        val identityB=RideSelection.Identity("Rua Origem B, 10","Rua Destino B, 20",25.0)
+        val candidates=listOf(identityA,identityB)
+        val unknown=DirectionFilterPolicy.evaluate(null,DirectionPoint(-23.0,-46.0),null,null,12000)
+        assertFalse(DirectionFilterPolicy.definitive(unknown))
+        assertFalse(DirectionFilterPolicy.canDismiss(unknown,false))
+        val evaluated=candidates.zip(listOf(unknown,DirectionVerdict.TOWARD)).filter{
+            DirectionFilterPolicy.definitive(it.second)}.map{it.first}
+        assertTrue(DirectionFilterPolicy.hasUnresolved(candidates,evaluated))
+        assertEquals(candidates,RideSelection.mergeDirectionProgress(candidates,listOf(identityB),
+            listOf(identityA),evaluated){it})
+        assertEquals(listOf(identityB),RideSelection.mergeDirectionProgress(candidates,listOf(identityB),
+            listOf(identityA),candidates){it})
+    }
 }

@@ -324,7 +324,10 @@ class UberAccessibilityService : AccessibilityService() {
                     }
                 } else if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
                     val before = recentPhysicalWindow ?: visualProjectionWindow
-                    if (before != null && findRideWindow(inDriveOnly = true, exactInDrive = true) != before) {
+                    val currentWindow=findRideWindow(inDriveOnly = true, exactInDrive = true)
+                    // Null can be a transiently unavailable root on the same
+                    // pane. The window inventory check below handles real loss.
+                    if (before != null && currentWindow != null && currentWindow != before) {
                         positionViewportEpoch++
                         nodeVisualProofs.clear()
                         overlayPositionRecheck.cancel()
@@ -818,9 +821,7 @@ class UberAccessibilityService : AccessibilityService() {
 
     private fun liveVisualRows(now: Long): List<InDriverRide> {
         val projection=visualProjection ?: return emptyList()
-        return projection.rows.filter { row ->
-            RideVisualQueue.key(row)?.let { projection.deadlines[it] }?.let { it>now }==true
-        }
+        return projection.readOnlyRows(now)
     }
 
     private fun recordVisualProjection(projection: RideVisualQueue.Snapshot, window: RegionWindow,
@@ -889,9 +890,8 @@ class UberAccessibilityService : AccessibilityService() {
         settings: com.uberanalyzer.settings.SettingsManager) {
         if (!settings.getDestinationDirectionFilterEnabled() || destinationFilterCheckPending ||
             pendingSelection != null || gesturePending) return
-        val candidates=visibleReadOnlyRows(projection.rows,settings).filter {
-            RideVisualQueue.key(it) in projection.present && RideCaptureRecovery.hasBothAddresses(it)
-        }
+        val candidates=visibleReadOnlyRows(projection.readOnlyRows(android.os.SystemClock.elapsedRealtime()),settings)
+            .filter(RideCaptureRecovery::hasBothAddresses)
         if (candidates.isNotEmpty()) {
             sendReadOnlyProjection(projection,visibleReadOnlyRows(projection.rows,settings),settings,
                 visualProjectionAt,visualProjectionGeneration)
@@ -988,7 +988,8 @@ class UberAccessibilityService : AccessibilityService() {
         val started = android.os.SystemClock.elapsedRealtime()
         val observedEpoch = dismissViewportEpoch
         val observedRevision = regionScreenRevision
-        val lines = capture.window?.let(::readPositionedAccessibilityLines).orEmpty()
+        val collections=mutableListOf<RideVisualQueue.CollectionEvidence>()
+        val lines = capture.window?.let{readPositionedAccessibilityLines(it,collections)}.orEmpty()
         timing(capture, "read_nodes", started, lines.size)
         executor.execute {
             val parsing = android.os.SystemClock.elapsedRealtime()
@@ -1018,10 +1019,12 @@ class UberAccessibilityService : AccessibilityService() {
                         tryOpenRequestedRide(fallback, window, lines, started, observedEpoch, observedRevision)) return@post
                     fun geometry(input:List<MlKitScreenOcrEngine.OcrLine>)=input.mapNotNull{line->
                         line.boundingBox?.let{com.uberanalyzer.parser.RideCardLayout.Line(line.text,it.left,it.top,it.right,it.bottom)}}
-                    val coverage=if(corroborated && window!=null && observedRevision==regionScreenRevision &&
-                        observedEpoch==dismissViewportEpoch &&
-                        ocrLines.isNotEmpty() && lines.isNotEmpty())
-                        RideVisualQueue.TailCoverage(window.bounds.top,window.bounds.bottom,geometry(ocrLines),geometry(lines),capture.token.generation)
+                    val collection=if(rawNodes || corroborated) collections.singleOrNull{it.matches(rides)} else null
+                    val coverage=if(window!=null && observedRevision==regionScreenRevision &&
+                        observedEpoch==dismissViewportEpoch && observedEpoch==capture.viewportEpoch &&
+                        (corroborated && ocrLines.isNotEmpty() && lines.isNotEmpty() || collection!=null))
+                        RideVisualQueue.TailCoverage(window.bounds.top,window.bounds.bottom,geometry(ocrLines),
+                            geometry(lines),capture.token.generation,collection)
                     else null
                     commitScan(capture, rides, isOcrSource = spatial.isNotEmpty(),
                         confirmedEmpty = confirmedEmpty, projectionComplete = corroborated, rawActionable = rawActionable,
@@ -1062,7 +1065,8 @@ class UberAccessibilityService : AccessibilityService() {
         val observedAt = android.os.SystemClock.elapsedRealtime()
         val observedEpoch = dismissViewportEpoch
         val observedRevision = regionScreenRevision
-        val lines = capture.window?.let(::readPositionedAccessibilityLines).orEmpty()
+        val collections=mutableListOf<RideVisualQueue.CollectionEvidence>()
+        val lines = capture.window?.let{readPositionedAccessibilityLines(it,collections)}.orEmpty()
         if (lines.isEmpty()) {
             publishCorroboratedVisual(capture, staleRides, isOcrSource)
             finishScan(capture)
@@ -1096,9 +1100,17 @@ class UberAccessibilityService : AccessibilityService() {
                         // A stale OCR frame may corroborate the same complete
                         // current original read; its raw negative geometry is
                         // usable only within its original viewport and age.
-                        val coverage=priorCoverage?.takeIf{agrees && capture.viewportEpoch==observedEpoch &&
-                            observedAt-capture.token.startedAt in 0L..5000L}?.copy(nodes=lines.mapNotNull{line->
-                            line.boundingBox?.let{com.uberanalyzer.parser.RideCardLayout.Line(line.text,it.left,it.top,it.right,it.bottom)}})
+                        val collection=collections.singleOrNull{it.matches(positioned)}
+                        val nodeGeometry=lines.mapNotNull{line->line.boundingBox?.let{
+                            com.uberanalyzer.parser.RideCardLayout.Line(line.text,it.left,it.top,it.right,it.bottom)}}
+                        val coverage=if(capture.viewportEpoch==observedEpoch &&
+                            observedAt-capture.token.startedAt in 0L..5000L) {
+                            val currentWindow=capture.window
+                            if(collection!=null && currentWindow!=null)
+                                RideVisualQueue.TailCoverage(currentWindow.bounds.top,currentWindow.bounds.bottom,
+                                    priorCoverage?.ocr.orEmpty(),nodeGeometry,capture.token.generation,collection)
+                            else priorCoverage?.takeIf{agrees}?.copy(nodes=nodeGeometry,collection=null)
+                        } else null
                         publishScan(capture, positioned, false, false, observedAt, observedEpoch,
                             actionable = true, positions = true,
                             projectionComplete = agrees,tailCoverage=coverage)
@@ -1516,13 +1528,14 @@ class UberAccessibilityService : AccessibilityService() {
         inDrive.takeUnless { android.graphics.Rect.intersects(it.bounds, analyzer.bounds) }
     }.getOrNull()
 
-    private fun readPositionedAccessibilityLines(window: RegionWindow): List<MlKitScreenOcrEngine.OcrLine> {
+    private fun readPositionedAccessibilityLines(window: RegionWindow,
+        collections:MutableList<RideVisualQueue.CollectionEvidence>?=null): List<MlKitScreenOcrEngine.OcrLine> {
         check(android.os.Looper.myLooper() == scanHandler.looper)
         val lines = mutableListOf<MlKitScreenOcrEngine.OcrLine>()
         fun readRoot(root: AccessibilityNodeInfo) {
             try {
                 if (root.packageName?.toString() == window.packageName && root.windowId == window.id)
-                    collectPositionedText(root, lines)
+                    collectPositionedText(root, lines, collections)
             } finally { root.recycle() }
         }
         return try {
@@ -1714,7 +1727,9 @@ class UberAccessibilityService : AccessibilityService() {
                         val matched = RideSelection.findUnique(identity, keys(latest)) ?: return@forEach
                         val ride = latest[matched]
                         val verdict = DirectionFilterPolicy.evaluate(location, check.target, entry.pickup, entry.dropoff, nowMs)
-                        evaluated.add(ride)
+                        // UNKNOWN (temporarily missing GPS/lookups or margin)
+                        // is not negative proof about an earlier verified ride.
+                        if (DirectionFilterPolicy.definitive(verdict)) evaluated.add(ride)
                         if (verdict == DirectionVerdict.TOWARD) visibleIds.add(ride.id)
                         val protected = currentSettings.getProtectHighProfitEnabled() &&
                             ride.earningsPerKm.isFinite() &&
@@ -1725,13 +1740,16 @@ class UberAccessibilityService : AccessibilityService() {
                         if (final && actualProof && dismissedIndex == null && index != null && index in 0..2 &&
                             isGestureReady(ride) && canAttemptDismiss(ride) && DirectionFilterPolicy.canDismiss(verdict, protected)) dismissedIndex = index
                     }
-                    if (!final || !actualProof) {
+                    val unresolved=DirectionFilterPolicy.hasUnresolved(
+                        candidateSnapshot.mapNotNull{RideVisualQueue.key(it)}.filter{it in normalizedDirectionKeys(latest)},
+                        evaluated.mapNotNull{RideVisualQueue.key(it)})
+                    if (!final || !actualProof || unresolved) {
                         // Prior verified survivors not yet evaluated remain in
                         // their slots; a completed negative result is explicit.
                         val eligible = eligibleFor(latest, currentSettings).filter { it.id in visibleIds }
                             .take(minOf(currentSettings.getMaxRoutes(), 3))
                         sendDirectionProgressProjection(eligible, targetAddress, check.target, evaluated,
-                            final = final, readOnly = !actualProof)
+                            final = final && !unresolved, readOnly = !actualProof)
                         if (final && !actualProof) requestImmediateInDriverScan()
                         return
                     }
@@ -2122,7 +2140,8 @@ class UberAccessibilityService : AccessibilityService() {
 
     private fun collectPositionedText(
         node: AccessibilityNodeInfo,
-        lines: MutableList<com.uberanalyzer.ocr.MlKitScreenOcrEngine.OcrLine>
+        lines: MutableList<com.uberanalyzer.ocr.MlKitScreenOcrEngine.OcrLine>,
+        collections: MutableList<RideVisualQueue.CollectionEvidence>?=null
     ) {
         if (!node.isVisibleToUser || node.packageName?.toString() == packageName) return
         run {
@@ -2134,9 +2153,35 @@ class UberAccessibilityService : AccessibilityService() {
                 if (!box.isEmpty) lines.add(com.uberanalyzer.ocr.MlKitScreenOcrEngine.OcrLine(text, box))
             }
         }
+        val collectionInfo=if(collections!=null) node.collectionInfo else null
+        val collectionId=if(collectionInfo!=null) node.viewIdResourceName.orEmpty() else ""
+        val listCandidate=collectionInfo!=null && collectionInfo.rowCount in 1..100 &&
+            collectionInfo.columnCount==1 && !collectionInfo.isHierarchical && collectionId.isNotBlank()
+        val items=mutableListOf<RideVisualQueue.CollectionEvidence.Item>()
+        fun proofBox(n:AccessibilityNodeInfo):RideVisualQueue.CollectionEvidence.Box {
+            val r=Rect().also(n::getBoundsInScreen)
+            return RideVisualQueue.CollectionEvidence.Box(r.left,r.top,r.right,r.bottom)
+        }
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
-            try { collectPositionedText(child, lines) } finally { child.recycle() }
+            try {
+                if(listCandidate && child.isVisibleToUser) child.collectionItemInfo?.let { item ->
+                    items.add(RideVisualQueue.CollectionEvidence.Item(item.rowIndex,item.rowSpan,
+                        item.columnIndex,item.columnSpan,proofBox(child)))
+                }
+                collectPositionedText(child, lines, collections)
+            } finally { child.recycle() }
+        }
+        if(listCandidate && collectionInfo!=null) {
+            // Do not infer row count from the number of parser results/visible
+            // child nodes. The actual native collection supplies total count,
+            // direct child row indices, scroll capability and item bounds.
+            val scroll=node.isScrollable || node.actionList.any { it.id in setOf(
+                AccessibilityNodeInfo.ACTION_SCROLL_FORWARD,AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD,
+                AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id,
+                AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id) }
+            if(node.childCount==items.size) collections?.add(RideVisualQueue.CollectionEvidence(
+                collectionId,collectionInfo.rowCount,proofBox(node),items.toList(),scroll))
         }
     }
     private fun sendDebugLog(text: String) {

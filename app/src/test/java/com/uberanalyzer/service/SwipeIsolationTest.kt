@@ -52,6 +52,10 @@ class SwipeIsolationTest {
             if (it.top in 261 until 420) it.copy(left = it.left + 8, right = it.right + 8) else it
         }
         assertFalse(OverlayPositionRecheck.hasReportedMovement(8, 0))
+        assertFalse(OverlayPositionRecheck.hasReportedMovement(8, 2))
+        assertFalse(OverlayPositionRecheck.hasReportedMovement(-8, -2))
+        assertFalse(OverlayPositionRecheck.hasReportedMovement(0, 2))
+        assertTrue(OverlayPositionRecheck.hasReportedMovement(2, 8))
         gate.invalidate(1100)
         recheck.request(1100)
         val boundary = recheck.finishWithRevalidation { at ->

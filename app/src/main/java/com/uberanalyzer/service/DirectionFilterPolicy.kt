@@ -37,6 +37,10 @@ internal object DirectionFilterPolicy {
         }
     }
 
+    fun definitive(verdict: DirectionVerdict):Boolean=verdict!=DirectionVerdict.UNKNOWN
+    fun <K> hasUnresolved(candidates:List<K>,evaluated:List<K>):Boolean =
+        candidates.any{it !in evaluated}
+
     fun canDismiss(verdict: DirectionVerdict, protected: Boolean) =
         verdict == DirectionVerdict.AWAY && !protected
 

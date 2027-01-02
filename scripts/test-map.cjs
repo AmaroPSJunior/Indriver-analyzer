@@ -447,6 +447,23 @@ async function independentRouteTests() {
     assert.strictEqual(lineFor(B),unchangedB,'price-only change leaves other routes intact');
     assert.match(repriced.tooltip,/35,00/);
     repriced.events.click(); assert.equal(selections.at(-1).price,35,'updated price identifies the live offer');
+    const beforeStaleClicks=selections.length, stableD=lineFor(D);
+    context.setUncertainRidePresence([[changedC.pickup,changedC.dropoff,changedC.price]]);
+    assert.strictEqual(lineFor(changedC),repriced,'uncertain presence keeps completed map geometry');
+    assert.equal(repriced.options.dashArray,'8 8','only uncertain route is dashed');
+    assert.equal(unchangedB.options.dashArray,null);
+    assert.equal(stableD.options.dashArray,null);
+    repriced.events.click();
+    assert.equal(selections.length,beforeStaleClicks,'uncertain route is non-actionable');
+    for(let i=0;i<3;i++) render([changedC,D,B]);
+    assert.strictEqual(lineFor(B),unchangedB);
+    assert.strictEqual(lineFor(D),stableD);
+    assert.equal(delayRoute.length,4,'presence-only refresh cannot issue street queries');
+    context.setUncertainRidePresence([]);
+    assert.strictEqual(lineFor(changedC),repriced,'confirmation restores style without recreating route');
+    assert.equal(repriced.options.dashArray,null);
+    repriced.events.click();
+    assert.equal(selections.length,beforeStaleClicks+1);
     render([]); assert.equal([...activeOverlays].filter(l=>l.kind==='line').length,0);
     // Bad route response may not delay healthy offers.
     const E=offer('E',-23.501,55), F=offer('F',-23.601,66);

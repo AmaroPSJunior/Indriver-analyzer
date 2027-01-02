@@ -118,7 +118,7 @@ class MainActivity : ThemedActivity() {
     private var directionPendingCandidates: List<RouteData> = emptyList()
     private var directionPendingTarget: String? = null
     private var fareProjectionPending = false
-    private var lastRegionProjectionInputs: Pair<List<RouteData>, Int>? = null
+    private var lastRegionProjectionInputs: Pair<List<MapInput>, Int>? = null
     private var regionLastOfferAt = 0L
     private val regionProjectionHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val expireRegionProjection = Runnable {
@@ -129,7 +129,10 @@ class MainActivity : ThemedActivity() {
             updateReadingHealth()
         }
     }
-    private val readingHealthDeadline=Runnable { updateReadingHealth() }
+    private val readingHealthDeadline=Runnable {
+        updateReadingHealth()
+        refreshActiveRouteStatus()
+    }
     private var lastRegionGps: Location? = null
     private var displayedRegionMarker: RegionUiSafety.MarkerFix? = null
     private val regionMarkerHistory by lazy { getSharedPreferences("region_marker_history", MODE_PRIVATE) }
@@ -494,11 +497,18 @@ class MainActivity : ThemedActivity() {
             regionProjectionHandler.removeCallbacks(expireRegionProjection)
             regionProjectionHandler.postDelayed(expireRegionProjection,8000L)
         }
-        if (previous.zip(updated).any { (a,b)->a.visualFresh!=b.visualFresh }) {
-            displayRoutesOnMap(updated, allowCached=false)
-        }
+        refreshActiveRouteStatus()
         scheduleCapturePreviewExpiry(latestCaptureAt)
         updateReadingHealth()
+    }
+
+    private fun latestRouteState(route:RouteData):RouteData =
+        latestCapturedRoutes.singleOrNull{it.pickup==route.pickup && it.dropoff==route.dropoff && it.price==route.price} ?: route
+
+    private fun refreshActiveRouteStatus() {
+        if(currentActiveRoutes.isEmpty() || !::routesCardsContainer.isInitialized) return
+        currentActiveRoutes=currentActiveRoutes.map(::latestRouteState).toMutableList()
+        renderCardsUi(currentActiveRoutes,notifyProfit=false,skipIfUnchanged=true)
     }
 
     private fun updateReadingHealth() {
@@ -506,11 +516,16 @@ class MainActivity : ThemedActivity() {
         regionProjectionHandler.removeCallbacks(readingHealthDeadline)
         val now=android.os.SystemClock.elapsedRealtime()
         val confirmed=latestCapturedRoutes.filter{it.visualConfirmed}
-        val deadline=confirmed.maxOfOrNull{it.visualExpiresAt}
-        titleText.text=getAppVersionName() + if(deadline!=null && deadline<=now)
-            " · última leitura confirmada" else ""
-        if(deadline!=null && deadline>now && deadline<Long.MAX_VALUE)
-            regionProjectionHandler.postDelayed(readingHealthDeadline,deadline-now)
+        val uncertain=confirmed.filter{com.uberanalyzer.service.VisualPresenceRefresh.presenceUncertain(it.visualConfirmed,it.visualExpiresAt,now)}
+        titleText.text=getAppVersionName() + if(uncertain.isNotEmpty())
+            " · ${uncertain.size} sem confirmação recente" else ""
+        val next=confirmed.map{it.visualExpiresAt}.filter{it>now && it<Long.MAX_VALUE}.minOrNull()
+        if(next!=null) regionProjectionHandler.postDelayed(readingHealthDeadline,next-now)
+        if(::webView.isInitialized && isMapLoaded) {
+            val ids=JSONArray()
+            uncertain.forEach{ids.put(JSONArray().put(it.pickup).put(it.dropoff).put(it.price))}
+            webView.evaluateJavascript("if(window.setUncertainRidePresence)window.setUncertainRidePresence($ids);",null)
+        }
     }
 
     private fun clearVisibleMembership() {
@@ -1103,6 +1118,9 @@ class MainActivity : ThemedActivity() {
                             android.widget.Toast.makeText(this@MainActivity, "Corrida indisponível ou ambígua. Atualize o mapa.", android.widget.Toast.LENGTH_SHORT).show()
                             return@runOnUiThread
                         }
+                        val selected=latestRouteState(matches.single())
+                        if(com.uberanalyzer.service.VisualPresenceRefresh.presenceUncertain(selected.visualConfirmed,
+                                selected.visualExpiresAt,android.os.SystemClock.elapsedRealtime())) return@runOnUiThread
                         if (pickingDirectionPoint || regionDraft != null ||
                             (regionCommitted != null && matches.single() in unverifiedRegionRoutes)) return@runOnUiThread
                         val service = com.uberanalyzer.service.UberAccessibilityService.instance
@@ -1229,6 +1247,13 @@ class MainActivity : ThemedActivity() {
                     var routeEntries = [];
                     var ROUTE_COLORS = ['#00E5FF', '#22C55E', '#F59E0B', '#EC4899', '#A855F7', '#EAB308', '#14B8A6', '#3B82F6', '#F43F5E'];
                     var allRoutesData = [];
+                    var uncertainRideKeys = new Set();
+                    window.setUncertainRidePresence = function(items) {
+                        uncertainRideKeys = new Set((items || []).map(function(identity){return JSON.stringify(identity);}));
+                        routeEntries.forEach(function(entry) {
+                            if (entry.setPresenceUncertain) entry.setPresenceUncertain(uncertainRideKeys.has(entry.identity));
+                        });
+                    };
                     var routeLinesMap = {};
                     var driverLocationMarker = null;
                     var directionPin = null;
@@ -1596,7 +1621,9 @@ class MainActivity : ThemedActivity() {
                                     if (previous.hasEndpoints) regionIdentities.push(JSON.stringify([r.pickup,r.dropoff,r.price]));
                                     return;
                                 }
-                                var entry = {key:key,index:idx,color:color,layers:[],line:null,failed:false,hasEndpoints:false,lineReady:false,drawReported:false};
+                                var identity = JSON.stringify([r.pickup,r.dropoff,r.price]);
+                                var entry = {key:key,index:idx,color:color,layers:[],line:null,failed:false,hasEndpoints:false,lineReady:false,drawReported:false,
+                                    identity:identity,uncertain:uncertainRideKeys.has(identity)};
                                 function reportDrawn() {
                                     if (!entry.lineReady || entry.drawReported || routeEntries[entry.index] !== entry) return;
                                     entry.drawReported = true;
@@ -1611,7 +1638,7 @@ class MainActivity : ThemedActivity() {
                                     if (event && event.originalEvent && event.originalEvent.preventDefault) {
                                         event.originalEvent.preventDefault();
                                     }
-                                    if (routeEntries[entry.index] !== entry || r.regionUnverified || pickingDirectionPin || regionEditing) return;
+                                    if (routeEntries[entry.index] !== entry || entry.uncertain || r.regionUnverified || pickingDirectionPin || regionEditing) return;
                                     // Native validation uses ORIGINAL text identity and current list geometry.
                                     // Map coordinates (including approximation or a missing endpoint) cannot identify the offer.
                                     if (window.AndroidBridge && AndroidBridge.openRide) {
@@ -1625,7 +1652,7 @@ class MainActivity : ThemedActivity() {
 
                                 function pickupIconFor(newColor) {
                                     var nameHtml = '<div class="ride-price-pill" style="border-color: ' + newColor + ';">' +
-                                        escapeHtml(fare) + (r.pApprox ? ' · aproximado' : '') + (r.regionUnverified ? ' · Não verificada' : '') + '</div>';
+                                        escapeHtml(fare) + (r.pApprox ? ' · aproximado' : '') + (r.regionUnverified ? ' · Não verificada' : '') + (entry.uncertain ? ' · Presença incerta' : '') + '</div>';
                                     var pickupHtml = '<div class="ride-marker-container">' + nameHtml +
                                         '<div class="origin-circle" style="background-color: #16A34A; border: 2px solid ' + newColor + ';">' + pickupArrow + '</div></div>';
                                     return L.divIcon({className:'',html:pickupHtml,iconSize:[32,32],iconAnchor:[16,16]});
@@ -1645,6 +1672,12 @@ class MainActivity : ThemedActivity() {
                                     if (entry.line) entry.line.setStyle({color:newColor});
                                 };
 
+                                entry.setPresenceUncertain = function(uncertain) {
+                                    if (entry.uncertain === uncertain) return;
+                                    entry.uncertain = uncertain;
+                                    if (pMarker) pMarker.setIcon(pickupIconFor(entry.color));
+                                    if (entry.line) entry.line.setStyle({dashArray: uncertain ? '8 8' : null,opacity: uncertain ? 0.60 : 0.95});
+                                };
                                 var hasPickup = approvedGeometry || (r.pLat && r.pLng && Math.abs(r.pLat) > 0.001 && Math.abs(r.pLng) > 0.001 && isRealAddressJS(r.pickup));
                                 var hasDropoff = approvedGeometry || (r.dLat && r.dLng && Math.abs(r.dLat) > 0.001 && Math.abs(r.dLng) > 0.001 && isRealAddressJS(r.dropoff));
 
@@ -1670,7 +1703,8 @@ class MainActivity : ThemedActivity() {
                                     var line = L.polyline([], {
                                         color: color,
                                         weight: 8,
-                                        opacity: 0.95,
+                                        opacity: entry.uncertain ? 0.60 : 0.95,
+                                        dashArray: entry.uncertain ? '8 8' : null,
                                         smoothFactor: 1
                                     });
                                     line.bindTooltip(escapeHtml(fare) + (r.regionUnverified ? ' · Não verificada' : ''), {permanent: false, sticky: true}).on('click', selectOriginalRide);
@@ -2410,9 +2444,12 @@ class MainActivity : ThemedActivity() {
 
         val inputs = limited.map { MapInput(it.pickup, it.dropoff, it.price) }
         val now = android.os.SystemClock.elapsedRealtime()
-        val projectionInputs = if (region == null) null else limited to maxVisibleRoutes
+        val projectionInputs = if (region == null) null else inputs to maxVisibleRoutes
         if (inputs == lastMapInputs && projectionInputs == lastRegionProjectionInputs && now < nextMapRetryAt) {
-            if (region != null) showRegionProjection(currentActiveRoutes)
+            if (region != null) {
+                refreshActiveRouteStatus()
+                showRegionProjection(currentActiveRoutes)
+            }
             return
         }
         lastMapInputs = inputs
@@ -2434,7 +2471,8 @@ class MainActivity : ThemedActivity() {
         var regionHasPendingGeometry = false
         var regionEverAnnounced = false
         var displayedRegionStatus: Pair<List<RouteData>, Boolean>? = null
-        fun renderRegionCards(confirmed: List<RouteData>, waiting: Boolean) {
+        fun renderRegionCards(verified: List<RouteData>, waiting: Boolean) {
+            val confirmed=verified.map(::latestRouteState)
             if (displayedRegionStatus == (confirmed to waiting)) return
             displayedRegionStatus = confirmed to waiting
             reconcileVisibleRanks(confirmed)
@@ -2621,7 +2659,12 @@ class MainActivity : ThemedActivity() {
         }
 
         val minKm = settingsManager.getMinKmValue().toDouble()
-        val targetRide = currentActiveRoutes.getOrNull(rideIndex) ?: return
+        val targetRide = currentActiveRoutes.getOrNull(rideIndex)?.let(::latestRouteState) ?: return
+        if(com.uberanalyzer.service.VisualPresenceRefresh.presenceUncertain(targetRide.visualConfirmed,
+                targetRide.visualExpiresAt,android.os.SystemClock.elapsedRealtime())) {
+            Toast.makeText(this,"Presença não reconfirmada. Aguarde a leitura da corrida.",Toast.LENGTH_SHORT).show()
+            return
+        }
 
         if (targetRide != null) {
             val valuePerKm = if (targetRide.earningsPerKm > 0) targetRide.earningsPerKm else (if (targetRide.distanceKm > 0) targetRide.price / targetRide.distanceKm else 0.0)
@@ -2721,6 +2764,12 @@ class MainActivity : ThemedActivity() {
             setTextColor(visual.warning)
             textSize = 11f
         })
+        if (com.uberanalyzer.service.VisualPresenceRefresh.presenceUncertain(route.visualConfirmed,route.visualExpiresAt,
+                android.os.SystemClock.elapsedRealtime())) container.addView(TextView(this).apply {
+            text = "Presença não reconfirmada"
+            setTextColor(visual.warning)
+            textSize = 11f
+        })
         if (route !in unverifiedRegionRoutes) return
         container.addView(TextView(this).apply {
             text = "Região não verificada"
@@ -2736,7 +2785,8 @@ class MainActivity : ThemedActivity() {
         // Observation heartbeats are bookkeeping; they must not rebuild an
         // already analyzed card or reset its map geometry.
         val key = CardsRenderState(limitedRoutes.map{route ->
-            route.copy(visualExpiresAt=Long.MAX_VALUE,visualFresh=route.visualConfirmed || route.visualFresh)
+            val uncertain=com.uberanalyzer.service.VisualPresenceRefresh.presenceUncertain(route.visualConfirmed,route.visualExpiresAt,started)
+            route.copy(visualExpiresAt=if(uncertain) 0L else Long.MAX_VALUE,visualFresh=route.visualConfirmed || route.visualFresh)
         }, uiLayoutMode, visual, cardsMinimized,
             settingsManager.getShowPassengerPhoto(), settingsManager.getShowPassengerName(), settingsManager.getShowRouteMetrics(),
             settingsManager.getMinKmValue(), settingsManager.getHighProfitAlertKm())
@@ -2749,7 +2799,8 @@ class MainActivity : ThemedActivity() {
         val minKm = settingsManager.getMinKmValue().toDouble()
 
         val highProfitKmThreshold = settingsManager.getHighProfitAlertKm().toDouble()
-        val hasHighProfitRide = limitedRoutes.any { route -> route.earningsPerKm >= highProfitKmThreshold && route.earningsPerKm > 0.0 }
+        val hasHighProfitRide = limitedRoutes.any { route -> route.earningsPerKm >= highProfitKmThreshold && route.earningsPerKm > 0.0 &&
+            !com.uberanalyzer.service.VisualPresenceRefresh.presenceUncertain(route.visualConfirmed,route.visualExpiresAt,started) }
         if (notifyProfit && hasHighProfitRide) {
             com.uberanalyzer.audio.SoundManager(this).playHighProfitAlert()
         }

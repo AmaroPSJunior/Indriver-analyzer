@@ -81,6 +81,63 @@ class RideVisualQueueTest {
         assertEquals(3,q.observe("window",listOf(a,b),true,1500,sourceComplete=true,tailCoverage=clipped).rows.size)
         assertEquals(3,q.observe("window",listOf(a,b),true,2000,sourceComplete=true,tailCoverage=clipped.copy(captureId=2L)).rows.size)
     }
+    private fun completeCollection(id:String="synthetic:list")=RideVisualQueue.CollectionEvidence(
+        id,2,RideVisualQueue.CollectionEvidence.Box(0,0,400,500),
+        listOf(RideVisualQueue.CollectionEvidence.Item(0,1,0,1,RideVisualQueue.CollectionEvidence.Box(0,80,400,190)),
+            RideVisualQueue.CollectionEvidence.Item(1,1,0,1,RideVisualQueue.CollectionEvidence.Box(0,230,400,340))),false)
+    @Test fun duplicateMissingTailWithFooterOrOcrOnlyBecomesUncertainNotPending() {
+        // QA's independent footer/one-reader sequences: without positive
+        // structural evidence, actual disappearance cannot be inferred.
+        val full=listOf(Line("R$ 75",20,90,80,110),Line("R$ 76",20,240,80,260),Line("Atualizar",120,430,240,450))
+        for(dual in listOf(true,false)) {
+            val q=RideVisualQueue<String>()
+            q.observe("window",abc,true,1000)
+            repeat(20){i->
+                val at=2000+i*1000L
+                val coverage=if(dual) RideVisualQueue.TailCoverage(0,700,full,full,i+1L) else null
+                val state=q.observe("window",listOf(a,b),dual,at,sourceComplete=true,tailCoverage=coverage)
+                if(i==19) {
+                    assertEquals(listOf("A","B","C"),state.rows.map{it.id})
+                    assertEquals(listOf("A","B","C"),state.readOnlyRows(at).map{it.id})
+                    assertEquals(setOf(RideVisualQueue.key(a),RideVisualQueue.key(b)),state.present)
+                    val uncertain=state.confirmed.filter{row->VisualPresenceRefresh.presenceUncertain(true,
+                        state.deadlines.getValue(RideVisualQueue.key(row)!!),at)}
+                    assertEquals(listOf("C"),uncertain.map{it.id})
+                    assertFalse(VisualPresenceRefresh.analysisPending(true,false))
+                    assertFalse(q.confirmCurrent("window",listOf(a,b),at))
+                }
+            }
+        }
+    }
+    @Test fun structuralTailCountProvesActualAbsenceWithFooterAndSingleReader() {
+        val full=listOf(Line("R$ 75",20,90,80,110),Line("R$ 76",20,240,80,260),Line("Atualizar",120,430,240,450))
+        for(dual in listOf(true,false)) {
+            val q=RideVisualQueue<String>()
+            q.observe("window",abc,true,1000)
+            val sample=RideVisualQueue.TailCoverage(0,700,if(dual)full else emptyList(),full,1L,completeCollection())
+            assertEquals(3,q.observe("window",listOf(a,b),dual,1500,sourceComplete=true,tailCoverage=sample).rows.size)
+            assertEquals(3,q.observe("window",listOf(a,b),dual,2000,sourceComplete=true,tailCoverage=sample).rows.size)
+            assertEquals(listOf("A","B"),q.observe("window",listOf(a,b),dual,2100,sourceComplete=true,
+                tailCoverage=sample.copy(captureId=2L)).rows.map{it.id})
+        }
+    }
+    @Test fun structuralTailRejectsLoadingCardResidueAndNonCompleteCollections() {
+        val full=listOf(Line("R$ 75",20,90,80,110),Line("R$ 76",20,240,80,260),Line("Atualizar",120,430,240,450))
+        val collection=completeCollection()
+        val cases=listOf(
+            RideVisualQueue.TailCoverage(0,700,emptyList(),full+Line("Carregando",120,430,240,450),1L,collection),
+            RideVisualQueue.TailCoverage(0,700,listOf(Line(c.dropoffAddress,40,415,250,435)),full,1L,collection),
+            RideVisualQueue.TailCoverage(0,700,emptyList(),full,1L,collection.copy(hasScrollAction=true)),
+            RideVisualQueue.TailCoverage(0,700,emptyList(),full,1L,collection.copy(rowCount=3)),
+            RideVisualQueue.TailCoverage(0,700,emptyList(),full,1L,collection.copy(items=collection.items.map{it.copy(rowIndex=0)})))
+        for(sample in cases) {
+            val q=RideVisualQueue<String>()
+            q.observe("window",abc,true,1000)
+            q.observe("window",listOf(a,b),false,1500,sourceComplete=true,tailCoverage=sample)
+            assertEquals(3,q.observe("window",listOf(a,b),false,2100,sourceComplete=true,
+                tailCoverage=sample.copy(captureId=2L)).rows.size)
+        }
+    }
     @Test fun compressedRankAgreementCannotEraseMiddleRow() {
         val q=RideVisualQueue<String>()
         q.observe("window",abc,true,1000)

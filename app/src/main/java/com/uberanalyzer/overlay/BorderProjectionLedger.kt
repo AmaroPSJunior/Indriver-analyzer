@@ -218,7 +218,9 @@ internal class OverlayPositionRecheck {
         // A one-pixel negative motion is indistinguishable, so recheck it.
         const val GRACE_MS=500L
         fun hasReportedMovement(dx: Int, dy: Int): Boolean =
-            dy != 0 && dy != -1 && dy != Int.MIN_VALUE && dy != Int.MAX_VALUE
+            kotlin.math.abs(dy.toLong())>=4L && dy != Int.MIN_VALUE && dy != Int.MAX_VALUE &&
+                (dx == -1 || dx == Int.MIN_VALUE || dx == Int.MAX_VALUE ||
+                    kotlin.math.abs(dy.toLong())>=kotlin.math.abs(dx.toLong()))
     }
     private var requiredAt = 0L
     private var fixedDeadlineAt=0L
