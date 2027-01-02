@@ -89,5 +89,17 @@ class BorderProjectionLedgerTest {
         ledger.replace(scope,listOf(a,b),1000,1050)
         ledger.replace(scope,listOf(a),1200,1250)
         assertEquals(listOf(a.identity),ledger.invalidateBefore(1100,1600).markers.map { it.evidence.identity })
+        assertEquals(listOf(a.identity),ledger.replace(scope,listOf(a,b),1050,1650).markers.map { it.evidence.identity })
+    }
+
+    @Test fun middlePresenceExpiryCannotLeaveSurvivorInOldColor() {
+        val ledger=BorderProjectionLedger()
+        val a=row("A",0);val b=row("B",1);val c=row("C",2)
+        ledger.replace(scope,listOf(a,b,c),1000,1050)
+        ledger.replace(scope,listOf(a,c),8000,8050)
+        val pruned=ledger.invalidateChangedRanks(setOf(b.identity!!,c.identity!!),9001)
+        assertEquals(listOf(a.identity),pruned.markers.map { it.evidence.identity })
+        val reordered=ledger.replace(scope,listOf(a,c.copy(slot=1)),9100,9150)
+        assertEquals(listOf(0,1),reordered.markers.map { it.slot })
     }
 }

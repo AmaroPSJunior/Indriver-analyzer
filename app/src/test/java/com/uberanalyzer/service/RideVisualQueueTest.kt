@@ -108,4 +108,34 @@ class RideVisualQueueTest {
         assertFalse(result.complete)
         assertNull(result.rows.last().screenRowY)
     }
+
+    @Test fun lateCompleteReadCannotResurrectIdentityReplacedIndependently() {
+        val q=RideVisualQueue<String>()
+        q.observe("window",abc,true,1000)
+        val ad=listOf(a,row("D",1))
+        q.observe("window",ad,false,1200,sourceComplete=true)
+        q.observe("window",ad,false,1500,sourceComplete=true)
+        // A later inconclusive read may itself contain obsolete OCR data.
+        q.observe("window",abc,false,1600)
+        val old=q.observe("window",abc,true,1100)
+        assertEquals(listOf("A","D","C"),old.rows.map { it.id })
+    }
+
+    @Test fun repeatedPresenceRenewsOnlyProvedIdentitiesWhileOcrIsBlocked() {
+        val q=RideVisualQueue<String>()
+        val first=q.observe("w",abc,true,1000)
+        var ui=first.deadlines.mapValues { VisualPresenceRefresh.State(it.value,true) }
+        for (at in listOf(3000L,5000L,7000L,9000L,11000L)) {
+            val observed=q.observe("w",abc,false,at)
+            ui=ui.mapValues { (id,state)->VisualPresenceRefresh.merge(state,
+                VisualPresenceRefresh.State(observed.deadlines.getValue(id),id in observed.present),at) }
+            assertTrue(ui.values.all { it.expiresAt>at })
+        }
+        val partial=q.observe("w",listOf(a,c),false,12000)
+        ui=ui.mapValues { (id,state)->VisualPresenceRefresh.merge(state,
+            VisualPresenceRefresh.State(partial.deadlines.getValue(id),id in partial.present),12000) }
+        assertEquals(19000L,ui[RideVisualQueue.key(b)]!!.expiresAt)
+        assertFalse(ui[RideVisualQueue.key(b)]!!.fresh)
+        assertEquals(20000L,ui[RideVisualQueue.key(c)]!!.expiresAt)
+    }
 }

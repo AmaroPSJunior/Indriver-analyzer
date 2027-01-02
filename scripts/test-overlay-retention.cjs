@@ -33,7 +33,7 @@ assert.doesNotMatch(main.slice(main.indexOf('private fun scheduleCapturePreviewE
 
 assert.match(service,/val omittedKnownRow = rides\.size < recentRides\.size[\s\S]*?previewActionGate\.invalidate\(observedAt\)/);
 
-assert.match(service,/val actualProof = recentActionable/);
+assert.match(service,/val actualProof = !visualDirectionOnly && recentActionable/);
 assert.match(service,/if \(final && actualProof && dismissedIndex/);
 assert.match(main,/RideSelection\.mergeDirectionProgress/);
 assert.doesNotMatch(service,/preserveMissing = true/);

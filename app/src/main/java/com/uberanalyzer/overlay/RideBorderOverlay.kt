@@ -163,6 +163,13 @@ object RideBorderOverlay {
         }
     }
 
+    internal fun invalidateChangedRanks(affected: Set<BorderProjectionLedger.Identity>) {
+        onMain {
+            val service=ledgerOwner ?: return@onMain
+            applySnapshot(service,ledger.invalidateChangedRanks(affected,SystemClock.elapsedRealtime()),0L,0L)
+        }
+    }
+
     fun clear() { onMain { clearOnMain() } }
 
     fun release(service: AccessibilityService) {

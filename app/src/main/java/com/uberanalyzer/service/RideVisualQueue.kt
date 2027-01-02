@@ -17,7 +17,7 @@ internal class RideVisualQueue<S>(private val ttlMs: Long = 5000L, private val c
     private var entries = emptyList<Entry>()
     private var scope: S? = null
     private var latestAt = 0L
-    private var lastCompleteAt = 0L
+    private var lastMembershipAt = 0L
     private var latestRows = emptyList<InDriverRide>()
     private var replacementCandidate = emptyList<InDriverRide>()
     private var replacementAt = 0L
@@ -67,7 +67,7 @@ internal class RideVisualQueue<S>(private val ttlMs: Long = 5000L, private val c
             // A newer independent probe can repeat the same list while OCR
             // finishes. It may corroborate that exact older result, but cannot
             // revive different membership, order, price or geometry.
-            if (!complete || observedAt<lastCompleteAt || current!=scope || rows.size!=latestRows.size ||
+            if (!complete || observedAt<lastMembershipAt || current!=scope || rows.size!=latestRows.size ||
                 rows.zip(latestRows).any { (a,b) -> key(a)!=key(b) || !samePosition(a,b) })
                 return snapshot(emptySet(),false)
             return applyObservation(current, latestRows, complete, latestAt, confirmedEmpty, false)
@@ -87,16 +87,18 @@ internal class RideVisualQueue<S>(private val ttlMs: Long = 5000L, private val c
         // Unknown presence is displayed as last-known, not indefinitely current.
         // Each row expires from its own last positive proof, never from a timer
         // attached to a different offer or to the preview as a whole.
+        val beforeExpiry=entries.size
         entries=entries.filter { entry ->
             val ttl=if (entry.confirmed) confirmedTtlMs else ttlMs
             observedAt-entry.seenAt<ttl || rows.count { row ->
                 key(row)==key(entry.ride) && samePosition(entry.ride,row)
             }==1
         }
+        if (entries.size!=beforeExpiry) lastMembershipAt=maxOf(lastMembershipAt,observedAt)
         if (confirmedEmpty && complete && rows.isEmpty()) {
             entries=emptyList()
             replacementCandidate=emptyList()
-            lastCompleteAt=observedAt
+            lastMembershipAt=observedAt
             return snapshot(emptySet(),true)
         }
 
@@ -136,7 +138,7 @@ internal class RideVisualQueue<S>(private val ttlMs: Long = 5000L, private val c
         if (accepted && departures.isNotEmpty() && !coversDepartures) accepted=false
         if (accepted) {
             entries=rows.map { Entry(it,true,observedAt) }
-            lastCompleteAt=observedAt
+            lastMembershipAt=observedAt
             replacementCandidate=emptyList()
             return snapshot(entries.indices.toSet(),true)
         }
@@ -165,6 +167,7 @@ internal class RideVisualQueue<S>(private val ttlMs: Long = 5000L, private val c
                 // Two coherent reads prove this exact changed occupant, not
                 // an unrelated missing tail. Replace only its own slot.
                 next[i]=Entry(row,true,observedAt)
+                lastMembershipAt=maxOf(lastMembershipAt,observedAt)
                 currentBoxes.add(i)
             } else if (existing.isEmpty() && row.screenListIndex==next.size &&
                 next.none { samePosition(it.ride,row) }) {
@@ -184,7 +187,7 @@ internal class RideVisualQueue<S>(private val ttlMs: Long = 5000L, private val c
      * It cannot remove or replace membership, and never grants action itself.
      */
     fun confirmCurrent(current: S, rows: List<InDriverRide>, observedAt: Long): Boolean {
-        if (current!=scope || observedAt<lastCompleteAt || !coherent(rows) || rows.size!=entries.size ||
+        if (current!=scope || observedAt<lastMembershipAt || !coherent(rows) || rows.size!=entries.size ||
             (observedAt<latestAt && (rows.size!=latestRows.size ||
                 rows.zip(latestRows).any { (a,b) -> key(a)!=key(b) || !samePosition(a,b) })) ||
             rows.zip(entries).any { (row,e) -> key(row)!=key(e.ride) || !samePosition(row,e.ride) ||

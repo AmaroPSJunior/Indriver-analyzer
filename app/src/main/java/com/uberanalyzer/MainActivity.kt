@@ -219,6 +219,13 @@ class MainActivity : ThemedActivity() {
             val pendingTarget = if (directionPending) intent?.getStringExtra("direction_filter_address") else null
             if (capture > 0L && (capture < latestCaptureAt ||
                 (capture == latestCaptureAt && captureGen < latestCaptureGeneration))) return
+            if (intent?.getBooleanExtra("capture_presence_only", false) == true) {
+                if (capture <= 0L || intent?.getStringExtra("capture_presence_scope")!=currentVisualPresenceScope() ||
+                    directionPending != settingsManager.getDestinationDirectionFilterEnabled() ||
+                    directionPending && pendingTarget != settingsManager.getSelectedDestinationFilterAddress()) return
+                refreshVisualPresence(ridesJsonStr, capture)
+                return
+            }
             // A late lightweight result cannot downgrade the same definitive capture.
             if (capturePreview && capture == latestCaptureAt && captureGen == latestCaptureGeneration &&
                 !latestCapturePreview) return
@@ -391,6 +398,56 @@ class MainActivity : ThemedActivity() {
         }
     }
 
+    private fun currentVisualPresenceScope(): String {
+        val regionKey=if (RegionDismissSession.needsVisualScan || RegionDismissSession.active!=null)
+            listOf(regionPreferences.getString("latitude",null),regionPreferences.getString("longitude",null),regionPreferences.getString("radius_km",null))
+        else null
+        return listOf(settingsManager.getMaxRoutes(),settingsManager.getAutoHideEnabled(),settingsManager.getMinKmValue(),
+            settingsManager.getProtectHighProfitEnabled(),settingsManager.getProtectHighProfitRate(),
+            settingsManager.getSelectedDestinationFilterAddress().takeIf { settingsManager.getDestinationDirectionFilterEnabled() },regionKey).toString()
+    }
+
+    private var latestVisualPresenceAt=0L
+
+    private fun refreshVisualPresence(json: String?, capture: Long) {
+        val proofs = runCatching {
+            val array=JSONArray(json ?: "[]")
+            (0 until array.length()).map { i -> array.getJSONObject(i) }
+        }.getOrNull() ?: return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (capture > now || now-capture >= 5000L || capture<latestVisualPresenceAt) return
+        latestVisualPresenceAt=capture
+        fun refresh(rows: List<RouteData>): List<RouteData> = rows.map { row ->
+            val matching=proofs.singleOrNull { item ->
+                RideSelection.normalize(item.optString("pickup_address"))==RideSelection.normalize(row.pickup) &&
+                RideSelection.normalize(item.optString("dropoff_address"))==RideSelection.normalize(row.dropoff) &&
+                kotlin.math.round(item.optDouble("price_brl",0.0)*100)==kotlin.math.round(row.price*100)
+            } ?: return@map row
+            val deadline=matching.optLong("visual_expires_at",0L)
+            val fresh=matching.optBoolean("visual_fresh",false)
+            // A heartbeat may only renew a uniquely matched live row. It cannot
+            // introduce a route, change rank, or grant any gesture authorization.
+            val merged=com.uberanalyzer.service.VisualPresenceRefresh.merge(
+                com.uberanalyzer.service.VisualPresenceRefresh.State(row.visualExpiresAt,row.visualFresh),
+                com.uberanalyzer.service.VisualPresenceRefresh.State(deadline,fresh),now)
+            row.copy(visualExpiresAt=merged.expiresAt,visualFresh=merged.fresh)
+        }
+        directionPendingCandidates=refresh(directionPendingCandidates)
+        val previous=latestCapturedRoutes
+        val updated=refresh(previous)
+        if (updated==previous) return
+        latestCapturedRoutes=updated
+        if (regionCommitted!=null && updated.zip(previous).any { (a,b)->a.visualFresh && a.visualExpiresAt>b.visualExpiresAt }) {
+            regionLastOfferAt=now
+            regionProjectionHandler.removeCallbacks(expireRegionProjection)
+            regionProjectionHandler.postDelayed(expireRegionProjection,8000L)
+        }
+        if (previous.zip(updated).any { (a,b)->a.visualFresh!=b.visualFresh }) {
+            displayRoutesOnMap(updated, allowCached=false)
+        }
+        scheduleCapturePreviewExpiry(latestCaptureAt)
+    }
+
     private fun scheduleCapturePreviewExpiry(capture: Long) {
         if (capture <= 0L) return
         val expiryToken = capturePreviewExpiry.begin()
@@ -414,6 +471,14 @@ class MainActivity : ThemedActivity() {
         if (retained.size == latestCapturedRoutes.size) return
         // A timed-out visual identity is not a confirmed deletion or fresh gesture proof.
         latestCapturePreview = true
+        val firstExpired=latestCapturedRoutes.indexOfFirst { it.visualExpiresAt<=now }
+        val possiblyChanged=latestCapturedRoutes.drop(firstExpired).map { row ->
+            com.uberanalyzer.overlay.BorderProjectionLedger.Identity(
+                RideSelection.normalize(row.pickup),RideSelection.normalize(row.dropoff),kotlin.math.round(row.price*100).toLong())
+        }.toSet()
+        // Unknown tail expiry can change following map ranks. Hide only the
+        // affected old-colored markers until fresh, consistent geometry/rank.
+        com.uberanalyzer.overlay.RideBorderOverlay.invalidateChangedRanks(possiblyChanged)
         if (retained.isEmpty()) regionLastOfferAt = 0L
         displayRoutesOnMap(retained, allowCached = false)
     }

@@ -126,3 +126,14 @@ internal class CapturePreviewDedup {
         key == value && now - observedAt in 0 until 2500L
     fun clear() { key = null }
 }
+
+/** Pure presence delta contract: only a non-expired known identity can be
+ * renewed; missing/ambiguous proof never extends a deadline. */
+internal object VisualPresenceRefresh {
+    data class State(val expiresAt: Long,val fresh: Boolean)
+    fun merge(previous: State, proposed: State?, now: Long): State {
+        if (proposed==null || previous.expiresAt<=now || proposed.expiresAt<previous.expiresAt) return previous
+        if (!proposed.fresh) return previous.copy(fresh=false)
+        return proposed
+    }
+}

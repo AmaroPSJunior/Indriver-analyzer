@@ -83,8 +83,15 @@ internal class BorderProjectionLedger(private val ttlMs: Long = 4500L) {
         return snapshot()
     }
 
+    fun invalidateChangedRanks(affected: Set<Identity>, now: Long): Snapshot {
+        markers=markers.filter { it.evidence.identity !in affected }
+        latestObservationAt=maxOf(latestObservationAt,now)
+        return expire(now)
+    }
+
     fun invalidateBefore(requiredAt: Long, now: Long): Snapshot {
         markers = markers.filter { it.expiresAt-ttlMs >= requiredAt }
+        latestObservationAt=maxOf(latestObservationAt,requiredAt)
         return expire(now)
     }
 
