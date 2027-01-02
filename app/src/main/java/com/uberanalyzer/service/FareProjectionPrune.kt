@@ -2,6 +2,12 @@ package com.uberanalyzer.service
 
 /** Removal-only partial evidence. Never adds or reorders, never treats a missing row as absent. */
 internal object FareProjectionPrune {
+    /** Immutable visual-only context of the fare examination. A successful
+     * gesture deliberately invalidates its actionable accessibility snapshot. */
+    data class Scope(val filterKey: String, val windowKey: String) {
+        fun matches(filter: String?,window: String?) = filterKey==filter && windowKey==window
+    }
+
     data class Proof(val identity: RideSelection.Identity, val rate: Double)
 
     fun isCurrent(captureAt: Long, generation: Long, latestAt: Long, latestGeneration: Long, now: Long): Boolean =

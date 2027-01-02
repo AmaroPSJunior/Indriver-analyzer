@@ -96,7 +96,7 @@ class CapturePreviewPolicyTest {
         assertTrue(CapturePreviewPolicy.hasNewVisualEvidence(previous,previous.mapIndexed { i,r ->
             if(i==1) r.copy(dropoffAddress="Rua Alternativa, 400") else r
         }))
-        assertTrue(CapturePreviewPolicy.hasNewVisualEvidence(previous,previous.take(2)))
+        assertFalse("omitted tail alone is not a queue change", CapturePreviewPolicy.hasNewVisualEvidence(previous,previous.take(2)))
     }
 
     @Test fun returningToPreviousPreviewAfterDefinitiveChangeIsNotSuppressed() {

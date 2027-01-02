@@ -6,9 +6,14 @@ const service = fs.readFileSync(path.join(root, 'service/UberAccessibilityServic
 const main = fs.readFileSync(path.join(root, 'MainActivity.kt'), 'utf8');
 const fast = service.slice(service.indexOf('private fun tryFreshFareOnly('), service.indexOf('private fun isFareKeyAdmitted('));
 assert.match(fast, /val rejected = fresh\.filter[\s\S]*?belowCurrentRule/);
-assert.match(fast, /if \(attempted \|\| !captureCycle\.isCurrent\(capture\.token\)\) \{[\s\S]*?sendFarePruneProjection\(capture\.token\.generation, observedAt, rejected\)/);
+assert.match(fast, /if \(attempted \|\| !captureCycle\.isCurrent\(capture\.token\)\) \{[\s\S]*?sendFarePruneProjection\(capture\.token\.generation, observedAt, rejected, pruneScope\)/);
 const sender = service.slice(service.indexOf('private fun sendFarePruneProjection('), service.indexOf('private fun sendPendingDirectionProjection('));
 assert.match(sender, /putExtra\("fare_prune_only", true\)/);
+assert.match(sender,/putExtra\("capture_presence_scope",scope\.filterKey\)/);
+assert.match(sender,/putExtra\("capture_window_scope",scope\.windowKey\)/);
+assert.doesNotMatch(sender,/recentPhysicalWindow|SettingsManager/);
+assert.match(fast,/val pruneScope = farePruneScope\(settings, window\)[\s\S]*?performSwipeHideItem/);
+assert.match(main,/FareProjectionPrune\.Scope\(scope,window\)\.matches/);
 assert.doesNotMatch(sender, /capture_empty_confirmed|rides_json/);
 const delta = main.slice(main.indexOf('if (intent?.getBooleanExtra("fare_prune_only"'), main.indexOf('if (visualOnly &&'));
 assert.match(delta, /!settingsManager\.getAutoHideEnabled\(\)/);

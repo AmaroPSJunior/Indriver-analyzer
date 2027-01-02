@@ -64,4 +64,27 @@ class RideSelectionTest {
         assertEquals(emptyList<Card>(), RideSelection.retainPreviouslyVerified(listOf(card(4)), old) { it.identity })
         assertEquals(emptyList<Card>(), RideSelection.retainPreviouslyVerified(listOf(card(2), card(2)), old) { it.identity })
     }
+
+    @Test fun directionProgressKeepsUnresolvedSurvivorButDropsOnlyEvaluatedNegative() {
+        fun id(name: String) = RideSelection.Identity("Rua Origem $name, 10","Rua Destino $name, 20",20.0)
+        val a=id("A"); val b=id("B"); val c=id("C")
+        assertEquals(listOf(a,c),RideSelection.mergeDirectionProgress(
+            listOf(a,b,c),listOf(c),listOf(a,b),listOf(b,c)) { it })
+        assertEquals(listOf(a,b,c),RideSelection.mergeDirectionProgress(
+            listOf(a,b,c),listOf(c),listOf(a,b),listOf(c)) { it })
+        assertEquals(listOf(a,c),RideSelection.mergeDirectionProgress(
+            listOf(a,c),listOf(b,c),listOf(a,b),listOf(b,c)) { it })
+    }
+
+    @Test fun heartbeatRestartDirectionWorkerKeepsPreviouslyVerifiedBUntilExplicitDecision() {
+        val a=ride(pickup="Rua A, 10");val b=ride(pickup="Rua B, 20")
+        val pending=listOf(a,b)
+        val initial=RideSelection.retainPreviouslyVerified(pending,listOf(a,b)) { it }
+        assertEquals(pending, initial)
+        val emptyProgress=RideSelection.mergeDirectionProgress(pending,emptyList(),initial,emptyList()) { it }
+        assertEquals(pending,emptyProgress)
+        val firstProgress=RideSelection.mergeDirectionProgress(pending,listOf(a),emptyProgress,listOf(a)) { it }
+        assertEquals(pending,firstProgress)
+        assertEquals(pending,RideSelection.mergeDirectionProgress(pending,pending,firstProgress,pending) { it })
+    }
 }

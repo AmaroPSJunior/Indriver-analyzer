@@ -21,6 +21,22 @@ internal object RideSelection {
         }
     }
 
+    /** Direction lookup results are cumulative per identity. Omission from
+     * progress means unresolved, not rejected; an evaluated nonaccepted row
+     * removes only that identity. No result survives outside current candidates. */
+    fun <T> mergeDirectionProgress(candidates: List<T>, accepted: List<T>, previous: List<T>,
+        evaluated: List<Identity>, identity: (T) -> Identity): List<T> {
+        val currentKeys=candidates.map(identity)
+        val acceptedKeys=accepted.map(identity)
+        val previousKeys=previous.map(identity)
+        return candidates.mapNotNull { item ->
+            val key=identity(item)
+            if (findUnique(key,currentKeys)==null) return@mapNotNull null
+            findUnique(key,acceptedKeys)?.let(accepted::get)
+                ?: item.takeIf { evaluated.none { findUnique(key,listOf(it))!=null } && findUnique(key,previousKeys)!=null }
+        }
+    }
+
     fun normalize(address: String): String = Normalizer.normalize(address, Normalizer.Form.NFD)
         .replace(Regex("\\p{M}+"), "")
         .lowercase(Locale.ROOT)

@@ -37,4 +37,15 @@ class FareProjectionPruneTest {
         assertFalse(FareProjectionPrune.isCurrent(110, 11, 100, 10, 5111))
         assertFalse(FareProjectionPrune.isCurrent(110, 11, 100, 10, 109))
     }
+
+    @Test fun visualPruneScopeSurvivesDeliberateActionInvalidationButNotActualScopeChange() {
+        var liveActionWindow:String?="window:7"
+        val examined=FareProjectionPrune.Scope("min-3.00",liveActionWindow!!)
+        // Successful swipe invalidates action proof, not the captured visual context.
+        liveActionWindow=null
+        assertFalse(examined.matches("min-3.00",liveActionWindow))
+        assertTrue(examined.matches("min-3.00","window:7"))
+        assertFalse(examined.matches("min-4.00","window:7"))
+        assertFalse(examined.matches("min-3.00","window:8"))
+    }
 }

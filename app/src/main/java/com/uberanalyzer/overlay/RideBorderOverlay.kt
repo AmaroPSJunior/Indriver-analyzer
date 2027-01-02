@@ -47,17 +47,19 @@ object RideBorderOverlay {
 
     private fun box(rect: Rect) = BorderProjectionLedger.Box(rect.left, rect.top, rect.right, rect.bottom)
 
+    private fun identity(ride: InDriverRide): BorderProjectionLedger.Identity? =
+        if (ride.regionIdentityUnique)
+            com.uberanalyzer.service.RideVisualQueue.key(ride)?.let {
+                BorderProjectionLedger.Identity(it.pickup,it.dropoff,it.cents)
+            } else null
+
     private fun evidence(ride: InDriverRide, slot: Int?): BorderProjectionLedger.Evidence? {
+        if (ride.screenRowY == null || !ride.farePositionVerified) return null
         val left = ride.screenPriceLeft ?: return null
         val top = ride.screenPriceTop ?: return null
         val right = ride.screenPriceRight ?: return null
         val bottom = ride.screenPriceBottom ?: return null
-        val identity = if (com.uberanalyzer.service.RideCaptureRecovery.hasBothAddresses(ride) &&
-            ride.regionIdentityUnique && ride.price.isFinite() && ride.price > 0.0)
-            BorderProjectionLedger.Identity(com.uberanalyzer.service.RideSelection.normalize(ride.pickupAddress),
-                com.uberanalyzer.service.RideSelection.normalize(ride.dropoffAddress),
-                kotlin.math.round(ride.price * 100).toLong()) else null
-        return BorderProjectionLedger.Evidence(identity, ride.regionOriginalRowIndex, slot,
+        return BorderProjectionLedger.Evidence(identity(ride), ride.regionOriginalRowIndex, slot,
             BorderProjectionLedger.Box(left, top, right, bottom))
     }
 
@@ -86,7 +88,7 @@ object RideBorderOverlay {
             val now = SystemClock.elapsedRealtime()
             val scope = BorderProjectionLedger.Scope(windowId, box(window), filterKey)
             val rows = rides?.mapIndexedNotNull { index, ride -> evidence(ride, if (asyncFilter) null else index) }
-            applySnapshot(service, ledger.retain(scope, rows, captureAt, now), captureGeneration, captureAt)
+            applySnapshot(service, ledger.retain(scope, rows, captureAt, now),captureGeneration,captureAt)
         }
     }
 
@@ -150,6 +152,22 @@ object RideBorderOverlay {
     internal fun clearForManualTap() {
         check(Looper.myLooper() == handler.looper)
         clearOnMain()
+    }
+
+    /** Deadline for a suspected move is measured per marker, not per list. */
+    fun invalidateBefore(requiredAt: Long) {
+        onMain {
+            val service = ledgerOwner ?: return@onMain
+            if (requiredAt > 0L) applySnapshot(service,
+                ledger.invalidateBefore(requiredAt, SystemClock.elapsedRealtime()), 0L, 0L)
+        }
+    }
+
+    internal fun reconcileRanks(expected: List<BorderProjectionLedger.Identity?>, captureAt: Long) {
+        onMain {
+            val service=ledgerOwner ?: return@onMain
+            applySnapshot(service,ledger.reconcileRanks(expected,captureAt,SystemClock.elapsedRealtime()),0L,0L)
+        }
     }
 
     fun clear() { onMain { clearOnMain() } }

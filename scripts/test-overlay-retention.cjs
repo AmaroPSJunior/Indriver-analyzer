@@ -11,7 +11,7 @@ assert.doesNotMatch(process,/if \(rides\.isEmpty\(\)\) com\.uberanalyzer\.overla
 assert.doesNotMatch(process,/if \(RegionDismissSession\.needsVisualScan\) com\.uberanalyzer\.overlay\.RideBorderOverlay\.clear\(\)/);
 const proof=service.slice(service.indexOf('private fun publishCapturePreview('),service.indexOf('private fun tryImmediateFareOnly('));
 assert.ok(proof.indexOf('retainOverlayForCurrentProof(')>=0);
-assert.ok(proof.indexOf('retainOverlayForCurrentProof(')<proof.indexOf('CapturePreviewPolicy.hasStableRows('));
+assert.ok(proof.indexOf('retainOverlayForCurrentProof(')<proof.indexOf('visualQueue.observe('));
 const pending=service.slice(service.indexOf('private fun sendPendingDirectionProjection('),service.indexOf('private fun sendDirectionProgressProjection('));
 assert.doesNotMatch(pending,/RideBorderOverlay\.clear\(\)/);
 assert.match(service,/if \(event\.eventType == AccessibilityEvent\.TYPE_VIEW_SCROLLED\) \{[\s\S]*?if \(moved\) \{[\s\S]*?RideBorderOverlay\.clear\(\)/);
@@ -22,3 +22,18 @@ assert.doesNotMatch(empty,/RideBorderOverlay\.clear\(\)/);
 assert.match(process,/if \(valueEligible\.isEmpty\(\)\)[\s\S]*?if \(!recentActionable\) \{[\s\S]*?retainOverlayForCurrentProof\([\s\S]*?sendVisualEmptyProjection\(\)/);
 assert.match(process,/else if \(recentVisualPositions\) \{[\s\S]*?if \(!recentActionable && capturedRides\.isEmpty\(\)\)[\s\S]*?retainOverlayForCurrentProof\(/);
 console.log('PASS overlay retention wired before whole-preview admission, transient reads and async proofs; verified scroll still clears');
+
+const main=read('MainActivity.kt');
+assert.match(service,/RideCaptureRecovery\.agrees\(spatial, fallback\)/);
+assert.match(service,/if \(!currentPresenceConfirmed\) \{[\s\S]*?recentActionable = false[\s\S]*?sendReadOnlyProjection/);
+assert.match(service,/RideBorderOverlay\.invalidateBefore\(requiredAt\)/);
+assert.match(overlay,/ledger\.invalidateBefore\(requiredAt/);
+assert.match(main,/private fun expireUnconfirmedRoutes\(\)[\s\S]*?filter \{ it\.visualExpiresAt > now \}/);
+assert.doesNotMatch(main.slice(main.indexOf('private fun scheduleCapturePreviewExpiry('),main.indexOf('private fun expireUnconfirmedRoutes(')),/displayRoutesOnMap\(emptyList/);
+
+assert.match(service,/val omittedKnownRow = rides\.size < recentRides\.size[\s\S]*?previewActionGate\.invalidate\(observedAt\)/);
+
+assert.match(service,/val actualProof = !visualDirectionOnly && recentActionable/);
+assert.match(service,/if \(final && actualProof && dismissedIndex/);
+assert.match(main,/RideSelection\.mergeDirectionProgress/);
+assert.doesNotMatch(service,/preserveMissing = true/);

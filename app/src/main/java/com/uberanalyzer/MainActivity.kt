@@ -115,6 +115,8 @@ class MainActivity : ThemedActivity() {
         java.util.concurrent.TimeUnit.MILLISECONDS, java.util.concurrent.ArrayBlockingQueue<Runnable>(8))
     private val avatarCache = android.util.LruCache<String, android.graphics.Bitmap>(8)
     private var directionProjectionPending = false
+    private var directionPendingCandidates: List<RouteData> = emptyList()
+    private var directionPendingTarget: String? = null
     private var fareProjectionPending = false
     private var lastRegionProjectionInputs: Pair<List<RouteData>, Int>? = null
     private var regionLastOfferAt = 0L
@@ -163,7 +165,10 @@ class MainActivity : ThemedActivity() {
         val earningsPerKm: Double,
         val score: Double,
         val passenger: String = "Passageiro",
-        val passengerPhoto: String = ""
+        val passengerPhoto: String = "",
+        val visualConfirmed: Boolean = true,
+        val visualExpiresAt: Long = Long.MAX_VALUE,
+        val visualFresh: Boolean = true
     )
 
     private var lastDetectedRidesJsonStr: String? = null
@@ -177,6 +182,27 @@ class MainActivity : ThemedActivity() {
             val captureGen = intent?.getLongExtra("capture_generation", 0L) ?: 0L
             val visualOnly = intent?.getBooleanExtra("capture_visual_only", false) == true
             val capturePreview = intent?.getBooleanExtra("capture_preview", false) == true
+            val reconciled = intent?.getBooleanExtra("capture_visual_reconciled", false) == true
+            if (capture>0L) {
+                val scope=intent?.getStringExtra("capture_presence_scope") ?: return
+                val window=intent?.getStringExtra("capture_window_scope") ?: return
+                if (scope!=currentVisualPresenceScope() ||
+                    capture<latestCaptureAt || capture==latestCaptureAt && captureGen<latestCaptureGeneration) return
+                val changedScope=!FareProjectionPrune.Scope(scope,window).matches(latestVisualScope,latestVisualWindow)
+                val delta=intent?.getBooleanExtra("capture_presence_only",false)==true ||
+                    intent?.getBooleanExtra("fare_prune_only",false)==true || intent?.getBooleanExtra("direction_partial",false)==true
+                if (changedScope) {
+                    if (delta) return
+                    latestVisualScope=scope
+                    latestVisualWindow=window
+                    latestVisualPresenceAt=0L
+                    latestCapturedRoutes=emptyList()
+                    directionPendingCandidates=emptyList()
+                    directionPendingTarget=null
+                    latestRoutesDirectionFilterAddress=null
+                    regionGestureCaptureAt=0L
+                }
+            }
             if (intent?.getBooleanExtra("fare_prune_only", false) == true) {
                 // This is a removal-only delta, not a new or an empty capture. Recheck
                 // current settings and generation before touching the previous projection.
@@ -204,6 +230,7 @@ class MainActivity : ThemedActivity() {
                 regionGestureCaptureAt = 0L
                 regionLastOfferAt = 0L
                 displayRoutesOnMap(retained, allowCached = false)
+                scheduleCapturePreviewExpiry(capture)
                 return
             }
             if (visualOnly && (settingsManager.getDestinationDirectionFilterEnabled() || regionCommitted != null ||
@@ -212,6 +239,13 @@ class MainActivity : ThemedActivity() {
             val pendingTarget = if (directionPending) intent?.getStringExtra("direction_filter_address") else null
             if (capture > 0L && (capture < latestCaptureAt ||
                 (capture == latestCaptureAt && captureGen < latestCaptureGeneration))) return
+            if (intent?.getBooleanExtra("capture_presence_only", false) == true) {
+                if (capture <= 0L || intent?.getStringExtra("capture_presence_scope")!=currentVisualPresenceScope() ||
+                    directionPending != settingsManager.getDestinationDirectionFilterEnabled() ||
+                    directionPending && pendingTarget != settingsManager.getSelectedDestinationFilterAddress()) return
+                refreshVisualPresence(ridesJsonStr, capture)
+                return
+            }
             // A late lightweight result cannot downgrade the same definitive capture.
             if (capturePreview && capture == latestCaptureAt && captureGen == latestCaptureGeneration &&
                 !latestCapturePreview) return
@@ -269,7 +303,10 @@ class MainActivity : ThemedActivity() {
                             RideAddressParser.isArea(pickup) || RideAddressParser.isArea(dropoff)
 
                         if (price > 0.0 && price.isFinite() && dist >= 0.0 && dist.isFinite() && (hasAnyAddress || capturePreview)) {
-                            routesList.add(RouteData(pickup, dropoff, price, dist, time, earningsKm, score, displayPassenger, passPhoto))
+                            routesList.add(RouteData(pickup, dropoff, price, dist, time, earningsKm, score, displayPassenger, passPhoto,
+                                visualConfirmed = obj.optBoolean("visual_confirmed", !capturePreview && !visualOnly),
+                                visualExpiresAt = obj.optLong("visual_expires_at", if (capture > 0L) capture + (if (capturePreview || visualOnly) 5000L else 8000L) else Long.MAX_VALUE),
+                                visualFresh = obj.optBoolean("visual_fresh", true)))
                         }
                     }
                 } catch (e: Exception) {
@@ -312,14 +349,22 @@ class MainActivity : ThemedActivity() {
                 }
             }
 
-            if (capturePreview && routesList.isEmpty()) return
+            if (capture>0L) {
+                val merged=mergeIncomingVisualPresence(routesList,capture)
+                routesList.clear()
+                routesList.addAll(merged)
+            }
+
+            if (capturePreview && routesList.isEmpty() && !reconciled) return
             if (directionPending) {
                 // Retain only prior confirmed identities present in this fresh capture and order.
                 // New directions are not exposed while their coordinates are being verified.
                 val previouslyVerified = if (latestRoutesDirectionFilterAddress == pendingTarget) latestCapturedRoutes else emptyList()
+                directionPendingCandidates = routesList.toList()
+                directionPendingTarget = pendingTarget
                 val retained = RideSelection.retainPreviouslyVerified(routesList, previouslyVerified) {
                     RideSelection.Identity(it.pickup, it.dropoff, it.price)
-                }
+                }.map { it.copy(visualConfirmed = true) }
                 if (capture > 0L) { latestCaptureAt = capture; latestCaptureGeneration = captureGen }
                 latestCaptureVisualOnly = false
                 latestCapturePreview = capturePreview
@@ -328,11 +373,34 @@ class MainActivity : ThemedActivity() {
                 regionGestureCaptureAt = 0L
                 regionLastOfferAt = if (retained.isEmpty()) 0L else android.os.SystemClock.elapsedRealtime()
                 displayRoutesOnMap(retained, allowCached = false)
-                if (capturePreview) scheduleCapturePreviewExpiry(capture)
+                scheduleCapturePreviewExpiry(capture)
                 return
             }
             // A verified empty result clears stale routes; transient, unverified reads do not.
-            if (routesList.isEmpty() && verifiedTarget == null && !confirmedEmpty && !visualOnly) return
+            if (routesList.isEmpty() && verifiedTarget == null && !confirmedEmpty && !visualOnly && !reconciled) return
+            if (directionPartial && (verifiedTarget==null || verifiedTarget!=directionPendingTarget)) return
+            if (directionPartial && verifiedTarget != null && verifiedTarget == directionPendingTarget) {
+                // An individual direction lookup can finish before the others.
+                // Pending does not refute still-present previously verified routes.
+                fun identity(r: RouteData)=RideSelection.Identity(r.pickup,r.dropoff,r.price)
+                val preferred = routesList.toList()
+                val prior = if (latestRoutesDirectionFilterAddress==verifiedTarget) latestCapturedRoutes else emptyList()
+                val evaluated = runCatching {
+                    val json = JSONArray(intent?.getStringExtra("direction_evaluated_json") ?: "[]")
+                    (0 until json.length()).map { i ->
+                        val item=json.getJSONObject(i)
+                        RideSelection.Identity(item.getString("pickup"),item.getString("dropoff"),item.getDouble("price"))
+                    }
+                }.getOrDefault(emptyList())
+                val liveCandidates=directionPendingCandidates.filter { it.visualExpiresAt>android.os.SystemClock.elapsedRealtime() }
+                val ordered = RideSelection.mergeDirectionProgress(liveCandidates,preferred,prior,evaluated,::identity)
+                    .map { it.copy(visualConfirmed=true) }
+                routesList.clear()
+                routesList.addAll(ordered)
+            } else if (!directionPartial) {
+                directionPendingCandidates = emptyList()
+                directionPendingTarget = null
+            }
             directionProjectionPending = directionPartial
             fareProjectionPending = false
             latestCaptureVisualOnly = visualOnly
@@ -343,7 +411,7 @@ class MainActivity : ThemedActivity() {
             regionGestureCaptureAt = if (visualOnly || directionPartial || capturePreview) 0L else intent?.getLongExtra("region_capture_at", 0L) ?: 0L
             regionLastOfferAt = if (visualOnly || routesList.isEmpty()) 0L else android.os.SystemClock.elapsedRealtime()
             displayRoutesOnMap(routesList, allowCached = verifiedTarget == null && !confirmedEmpty && !visualOnly && !capturePreview)
-            if (capturePreview) scheduleCapturePreviewExpiry(capture)
+            scheduleCapturePreviewExpiry(capture)
             if (visualOnly && capture > 0L) {
                 // This corroborated display is provisional, not a confirmed empty screen or a gesture proof.
                 val expiresIn = (capture + 5000L - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L)
@@ -351,25 +419,106 @@ class MainActivity : ThemedActivity() {
                     if (!isDestroyed && !isFinishing && latestCaptureVisualOnly && latestCaptureAt == capture && latestCaptureGeneration == captureGen) {
                         regionGestureCaptureAt = 0L
                         regionLastOfferAt = 0L
-                        displayRoutesOnMap(emptyList(), allowCached = false)
+                        expireUnconfirmedRoutes()
                     }
                 }, expiresIn)
             }
         }
     }
 
+    private fun currentVisualPresenceScope(): String {
+        val regionKey=if (RegionDismissSession.needsVisualScan || RegionDismissSession.active!=null)
+            listOf(regionPreferences.getString("latitude",null),regionPreferences.getString("longitude",null),regionPreferences.getString("radius_km",null))
+        else null
+        return listOf(settingsManager.getMaxRoutes(),settingsManager.getAutoHideEnabled(),settingsManager.getMinKmValue(),
+            settingsManager.getProtectHighProfitEnabled(),settingsManager.getProtectHighProfitRate(),
+            settingsManager.getSelectedDestinationFilterAddress().takeIf { settingsManager.getDestinationDirectionFilterEnabled() },regionKey).toString()
+    }
+
+    private var latestVisualPresenceAt=0L
+    private var latestVisualScope:String?=null
+    private var latestVisualWindow:String?=null
+
+    private fun mergeIncomingVisualPresence(rows: List<RouteData>,capture: Long): List<RouteData> {
+        val now=android.os.SystemClock.elapsedRealtime()
+        fun key(row: RouteData)=Triple(RideSelection.normalize(row.pickup),RideSelection.normalize(row.dropoff),
+            kotlin.math.round(row.price*100).toLong())
+        return rows.map { row ->
+            if (rows.count { key(it)==key(row) }!=1) return@map row
+            val prior=listOf(latestCapturedRoutes,directionPendingCandidates).mapNotNull { list->
+                list.singleOrNull { key(it)==key(row) }
+            }.maxByOrNull { it.visualExpiresAt } ?: return@map row
+            val merged=com.uberanalyzer.service.VisualPresenceRefresh.mergeFull(
+                com.uberanalyzer.service.VisualPresenceRefresh.State(row.visualExpiresAt,row.visualFresh),
+                com.uberanalyzer.service.VisualPresenceRefresh.State(prior.visualExpiresAt,prior.visualFresh),now, capture<latestVisualPresenceAt)
+            row.copy(visualExpiresAt=merged.expiresAt,visualFresh=merged.fresh)
+        }.filter {it.visualExpiresAt>now}
+    }
+
+    private fun refreshVisualPresence(json: String?, capture: Long) {
+        val proofs = runCatching {
+            val array=JSONArray(json ?: "[]")
+            (0 until array.length()).map { i -> array.getJSONObject(i) }
+        }.getOrNull() ?: return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (capture > now || now-capture >= 5000L || capture<latestVisualPresenceAt) return
+        latestVisualPresenceAt=capture
+        fun refresh(rows: List<RouteData>): List<RouteData> = rows.map { row ->
+            val matching=proofs.singleOrNull { item ->
+                RideSelection.normalize(item.optString("pickup_address"))==RideSelection.normalize(row.pickup) &&
+                RideSelection.normalize(item.optString("dropoff_address"))==RideSelection.normalize(row.dropoff) &&
+                kotlin.math.round(item.optDouble("price_brl",0.0)*100)==kotlin.math.round(row.price*100)
+            } ?: return@map row
+            val deadline=matching.optLong("visual_expires_at",0L)
+            val fresh=matching.optBoolean("visual_fresh",false)
+            // A heartbeat may only renew a uniquely matched live row. It cannot
+            // introduce a route, change rank, or grant any gesture authorization.
+            val merged=com.uberanalyzer.service.VisualPresenceRefresh.merge(
+                com.uberanalyzer.service.VisualPresenceRefresh.State(row.visualExpiresAt,row.visualFresh),
+                com.uberanalyzer.service.VisualPresenceRefresh.State(deadline,fresh),now)
+            row.copy(visualExpiresAt=merged.expiresAt,visualFresh=merged.fresh)
+        }
+        directionPendingCandidates=refresh(directionPendingCandidates)
+        val previous=latestCapturedRoutes
+        val updated=refresh(previous)
+        if (updated==previous) return
+        latestCapturedRoutes=updated
+        if (regionCommitted!=null && updated.zip(previous).any { (a,b)->a.visualFresh && a.visualExpiresAt>b.visualExpiresAt }) {
+            regionLastOfferAt=now
+            regionProjectionHandler.removeCallbacks(expireRegionProjection)
+            regionProjectionHandler.postDelayed(expireRegionProjection,8000L)
+        }
+        if (previous.zip(updated).any { (a,b)->a.visualFresh!=b.visualFresh }) {
+            displayRoutesOnMap(updated, allowCached=false)
+        }
+        scheduleCapturePreviewExpiry(latestCaptureAt)
+    }
+
     private fun scheduleCapturePreviewExpiry(capture: Long) {
         if (capture <= 0L) return
         val expiryToken = capturePreviewExpiry.begin()
-        val expiresIn = (capture + 5000L - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+        val deadline = latestCapturedRoutes.minOfOrNull { it.visualExpiresAt }
+            ?.takeIf { it < Long.MAX_VALUE } ?: return
+        val expiresIn = (deadline - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L)
         regionProjectionHandler.postDelayed({
-            if (!isDestroyed && !isFinishing && capturePreviewExpiry.canExpire(expiryToken, latestCapturePreview)) {
-                latestCapturePreview = false
+            if (!isDestroyed && !isFinishing && capturePreviewExpiry.canExpire(expiryToken, latestCapturePreview || latestCaptureAt == capture)) {
+                // Each identity has its own last positive proof deadline.
+                // Never remove another still-fresh row merely because one expires.
                 regionGestureCaptureAt = 0L
-                regionLastOfferAt = 0L
-                displayRoutesOnMap(emptyList(), allowCached = false)
+                expireUnconfirmedRoutes()
+                scheduleCapturePreviewExpiry(capture)
             }
         }, expiresIn)
+    }
+
+    private fun expireUnconfirmedRoutes() {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val retained = latestCapturedRoutes.filter { it.visualExpiresAt > now }
+        if (retained.size == latestCapturedRoutes.size) return
+        // A timed-out visual identity is not a confirmed deletion or fresh gesture proof.
+        latestCapturePreview = true
+        if (retained.isEmpty()) regionLastOfferAt = 0L
+        displayRoutesOnMap(retained, allowCached = false)
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -2149,6 +2298,14 @@ class MainActivity : ThemedActivity() {
         if (evidence.isNotEmpty()) service.requestRegionDismiss(session, regionGestureCaptureAt, evidence)
     }
 
+    private fun reconcileVisibleRanks(routes: List<RouteData>) {
+        val identities=routes.map { row ->
+            com.uberanalyzer.overlay.BorderProjectionLedger.Identity(
+                RideSelection.normalize(row.pickup),RideSelection.normalize(row.dropoff),kotlin.math.round(row.price*100).toLong())
+        }
+        com.uberanalyzer.overlay.RideBorderOverlay.reconcileRanks(identities,latestCaptureAt)
+    }
+
     private fun displayRoutesOnMap(routes: List<RouteData>, allowCached: Boolean = true) {
         val configuredMaximum = settingsManager.getMaxRoutes()
         val directionEnabled = settingsManager.getDestinationDirectionFilterEnabled()
@@ -2188,6 +2345,7 @@ class MainActivity : ThemedActivity() {
             regionProof = null
             regionProofSelection = null
             regionVisibleProofIds = emptySet()
+            reconcileVisibleRanks(limited)
             currentActiveRoutes = limited.toMutableList()
             unverifiedRegionRoutes = emptySet()
             renderCardsUi(limited, notifyProfit = !latestCaptureVisualOnly && !latestCapturePreview && !fareProjectionPending, skipIfUnchanged = true)
@@ -2228,6 +2386,7 @@ class MainActivity : ThemedActivity() {
         fun renderRegionCards(confirmed: List<RouteData>, waiting: Boolean) {
             if (displayedRegionStatus == (confirmed to waiting)) return
             displayedRegionStatus = confirmed to waiting
+            reconcileVisibleRanks(confirmed)
             currentActiveRoutes = confirmed.toMutableList()
             unverifiedRegionRoutes = emptySet()
             renderCardsUi(confirmed, notifyProfit = confirmed.isNotEmpty() && !regionEverAnnounced && !latestCapturePreview, skipIfUnchanged = confirmed.isNotEmpty())
@@ -2362,6 +2521,7 @@ class MainActivity : ThemedActivity() {
         regionProof = null
         regionProofSelection = null
         regionVisibleProofIds = emptySet()
+        reconcileVisibleRanks(emptyList())
         currentActiveRoutes = mutableListOf()
         lastRenderedCards = null
         unverifiedRegionRoutes = emptySet()
@@ -2505,6 +2665,11 @@ class MainActivity : ThemedActivity() {
     }
 
     private fun addUnverifiedRegionLabel(container: LinearLayout, route: RouteData, visual: UiDesign.Palette) {
+        if (!route.visualFresh) container.addView(TextView(this).apply {
+            text = "Leitura pendente"
+            setTextColor(visual.warning)
+            textSize = 11f
+        })
         if (route !in unverifiedRegionRoutes) return
         container.addView(TextView(this).apply {
             text = "Região não verificada"

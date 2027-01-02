@@ -36,7 +36,8 @@ internal object CapturePreviewPolicy {
      * An unchanged node sample must not downgrade a definitive projection or
      * repeatedly revoke its gesture proof. Missing fields alone prove no change. */
     fun hasNewVisualEvidence(previous: List<InDriverRide>, current: List<InDriverRide>): Boolean {
-        if (previous.size != current.size) return true
+        // A short read, by itself, is no evidence of a departed offer.
+        if (current.size > previous.size) return true
         return previous.zip(current).any { (before, after) ->
             fun changedAddress(old: String, fresh: String): Boolean =
                 fresh.isNotBlank() && RideSelection.normalize(old) != RideSelection.normalize(fresh)
@@ -124,4 +125,20 @@ internal class CapturePreviewDedup {
     fun isRecent(value: List<List<Any?>>, now: Long): Boolean =
         key == value && now - observedAt in 0 until 2500L
     fun clear() { key = null }
+}
+
+/** Pure presence delta contract: only a non-expired known identity can be
+ * renewed; missing/ambiguous proof never extends a deadline. */
+internal object VisualPresenceRefresh {
+    data class State(val expiresAt: Long,val fresh: Boolean)
+    fun mergeFull(incoming: State, previous: State?, now: Long, preserveNewerPresence: Boolean = false): State =
+        if (previous!=null && previous.expiresAt>now &&
+            (previous.expiresAt>incoming.expiresAt || preserveNewerPresence && previous.expiresAt==incoming.expiresAt)) previous
+        else incoming
+
+    fun merge(previous: State, proposed: State?, now: Long): State {
+        if (proposed==null || previous.expiresAt<=now || proposed.expiresAt<previous.expiresAt) return previous
+        if (!proposed.fresh) return previous.copy(fresh=false)
+        return proposed
+    }
 }
