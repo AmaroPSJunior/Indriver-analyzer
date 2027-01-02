@@ -15,7 +15,7 @@ assert.doesNotMatch(preview,/processInDriverRides\(|publishScan\(|dispatchGestur
 assert.doesNotMatch(preview,/sendEmptyProjection\(/);
 assert.match(main,/latestCapturePreview/);
 assert.match(main,/if \(latestCapturePreview\) return@runOnUiThread/);
-assert.match(main,/capturePreviewExpiry\.canExpire\(expiryToken, latestCapturePreview\)/);
+assert.match(main,/capturePreviewExpiry\.canExpire\(expiryToken, latestCapturePreview \|\| latestCaptureAt == capture\)/);
 assert.match(preview,/previewActionGate\.invalidate\(observedAt\)/);
 assert.match(preview,/recentActionable = false\s+recentFareActionable = false/);
 assert.match(preview,/regionCapture = null/);

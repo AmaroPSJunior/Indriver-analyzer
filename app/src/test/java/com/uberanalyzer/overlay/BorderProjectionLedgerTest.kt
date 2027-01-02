@@ -54,7 +54,7 @@ class BorderProjectionLedgerTest {
     @Test fun unreadRowsDoNotRefreshOrProveRemovalButFilterChangeClears() {
         val ledger=BorderProjectionLedger(); val a=row("A",0); val b=row("B",1)
         ledger.replace(scope,listOf(a,b),1000,1050)
-        assertEquals(2,ledger.retain(scope,null,2000,2050).markers.size)
+        assertTrue("current box proof missing: no stale marker",ledger.retain(scope,null,2000,2050).markers.isEmpty())
         assertTrue(ledger.expire(5501).markers.isEmpty())
         ledger.replace(scope,listOf(a,b),6000,6050)
         assertTrue(ledger.retain(scope.copy(filterKey="value"),null,6100,6150).markers.isEmpty())
@@ -74,26 +74,20 @@ class BorderProjectionLedgerTest {
         assertFalse(check.shouldClear())
     }
 
-    @Test fun stationaryOmissionKeepsIndependentDeadlineButCurrentConflictRetiresOnlyAffectedBox() {
+    @Test fun stationaryOmissionRetiresOnlyUnprovedBoxEvenWithoutScroll() {
         val ledger=BorderProjectionLedger()
         val a=row("A",0); val b=row("B",1); val c=row("C",2)
-        val expected=listOf(a,b,c).associate { it.identity!! to it.slot!! }
         ledger.replace(scope,listOf(a,b,c),1000,1050)
-        val partial=ledger.replace(scope,listOf(a,c),2000,2050,expected,listOf(a,c),preserveMissing=true)
-        assertEquals(listOf(a.identity,b.identity,c.identity),partial.markers.map { it.evidence.identity })
-        // B was not renewed by a read of A/C; its own original expiry applies.
-        assertEquals(listOf(a.identity,c.identity),ledger.expire(5501).markers.map { it.evidence.identity })
-        ledger.replace(scope,listOf(a,b,c),6000,6050)
-        val d=row("D",1)
-        val conflict=ledger.replace(scope,listOf(a,c),7000,7050,expected,listOf(a,d,c),preserveMissing=true)
-        assertEquals(listOf(a.identity,c.identity),conflict.markers.map { it.evidence.identity })
+        val partial=ledger.replace(scope,listOf(a,c),2000,2050)
+        assertEquals(listOf(a.identity,c.identity),partial.markers.map { it.evidence.identity })
+        val renewed=ledger.replace(scope,listOf(a,b,c),2100,2150)
+        assertEquals(listOf(a.identity,b.identity,c.identity),renewed.markers.map { it.evidence.identity })
     }
     @Test fun suspectedMovementDeadlineKeepsRowsIndependentlyReprovedSinceEvent() {
         val ledger=BorderProjectionLedger()
         val a=row("A",0); val b=row("B",1)
-        val expected=listOf(a,b).associate { it.identity!! to it.slot!! }
         ledger.replace(scope,listOf(a,b),1000,1050)
-        ledger.replace(scope,listOf(a),1200,1250,expected,listOf(a),preserveMissing=true)
+        ledger.replace(scope,listOf(a),1200,1250)
         assertEquals(listOf(a.identity),ledger.invalidateBefore(1100,1600).markers.map { it.evidence.identity })
     }
 }

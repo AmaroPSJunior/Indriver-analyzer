@@ -1,2 +1,2 @@
-- Mantém as corridas confirmadas no mapa quando uma leitura temporária deixa de reconhecer outras.
+- Mantém as corridas confirmadas no mapa quando uma leitura temporária deixa de reconhecer outras, sinalizando quando aguardam nova leitura.
 - Atualiza os contornos individualmente e revalida suas posições ao ocultar ou mover uma corrida.

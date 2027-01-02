@@ -64,8 +64,7 @@ object RideBorderOverlay {
     }
 
     fun show(service: AccessibilityService, rides: List<InDriverRide>, window: Rect?, captureGeneration: Long,
-        captureAt: Long, windowId: Int, filterKey: String,
-        preserveMissing: Boolean = false, observedRows: List<InDriverRide> = rides) {
+        captureAt: Long, windowId: Int, filterKey: String) {
         onMain {
             if (window == null || window.isEmpty) {
                 clearOnMain()
@@ -75,11 +74,7 @@ object RideBorderOverlay {
             val now = SystemClock.elapsedRealtime()
             val scope = BorderProjectionLedger.Scope(windowId, box(window), filterKey)
             val rows = rides.mapIndexedNotNull { index, ride -> evidence(ride, index) }
-            val expected = rides.mapIndexedNotNull { index, ride -> identity(ride)?.let { it to index } }
-                .groupBy({it.first},{it.second}).mapNotNull { (id,slots) -> slots.singleOrNull()?.let { id to it } }.toMap()
-            val observed = observedRows.mapNotNull { evidence(it,null) }
-            applySnapshot(service, ledger.replace(scope, rows, captureAt, now, expected, observed, preserveMissing),
-                captureGeneration, captureAt)
+            applySnapshot(service, ledger.replace(scope, rows, captureAt, now), captureGeneration, captureAt)
         }
     }
 
@@ -87,16 +82,13 @@ object RideBorderOverlay {
      * before the whole projection is ready. Never create a border for an unconfirmed
      * map slot, and never recycle the window merely because another row disappeared. */
     fun retain(service: AccessibilityService, rides: List<InDriverRide>?, window: Rect,
-        captureGeneration: Long, captureAt: Long, windowId: Int, filterKey: String, asyncFilter: Boolean,
-        preserveMissing: Boolean = false, observedRows: List<InDriverRide> = rides.orEmpty()) {
+        captureGeneration: Long, captureAt: Long, windowId: Int, filterKey: String, asyncFilter: Boolean) {
         onMain {
             selectOwner(service)
             val now = SystemClock.elapsedRealtime()
             val scope = BorderProjectionLedger.Scope(windowId, box(window), filterKey)
             val rows = rides?.mapIndexedNotNull { index, ride -> evidence(ride, if (asyncFilter) null else index) }
-            val observed = observedRows.mapNotNull { evidence(it,null) }
-            applySnapshot(service, ledger.retain(scope, rows, captureAt, now, preserveMissing, observed),
-                captureGeneration, captureAt)
+            applySnapshot(service, ledger.retain(scope, rows, captureAt, now),captureGeneration,captureAt)
         }
     }
 

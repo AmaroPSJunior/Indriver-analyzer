@@ -57,4 +57,10 @@ class RideCaptureRecoveryTest {
             assertEquals(listOf(13.0,28.0,35.0), recovered.map { it.price })
         }
     }
+
+    @Test fun internalIncompleteRowsCannotCorroborateWholeQueue() {
+        val a=ride("A").copy(regionIdentityUnique=true, farePositionVerified=true,
+            screenListIndex=0,regionOriginalRowIndex=0,screenPriceLeft=20,screenPriceRight=80,regionCaptureComplete=false)
+        assertFalse(RideCaptureRecovery.agrees(listOf(a),listOf(a)))
+    }
 }

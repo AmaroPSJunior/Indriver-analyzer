@@ -38,13 +38,23 @@ class RideVisualQueueTest {
         assertEquals(listOf("A","C","D"),q.observe("window",listOf(a.copy(price=a.price+1)),false,2100).rows.map { it.id })
         assertTrue(q.observe("window",emptyList(),true,2200,confirmedEmpty=true).rows.isEmpty())
     }
-    @Test fun shrinkNeedsTwoConsistentCompleteObservationsButReplacementCanBeImmediate() {
+    @Test fun omittedTailStaysUnknownThenExpiresIndividuallyEvenWhenReadersAgree() {
         val q=RideVisualQueue<String>()
         q.observe("window",abc,true,1000)
-        assertEquals(3,q.observe("window",listOf(a),true,1200).rows.size)
-        // Another partial read is not corroboration.
-        assertEquals(3,q.observe("window",listOf(a),false,1300).rows.size)
-        assertEquals(1,q.observe("window",listOf(a),true,1400).rows.size)
+        val shorter=q.observe("window",listOf(a,b),true,1200)
+        assertEquals(3,shorter.rows.size)
+        assertEquals(setOf(RideVisualQueue.key(a),RideVisualQueue.key(b)),shorter.present)
+        assertEquals(9000L,shorter.deadlines[RideVisualQueue.key(c)])
+        assertEquals(3,q.observe("window",listOf(a,b),true,1400).rows.size)
+        assertEquals(listOf("A","B"),q.observe("window",listOf(a,b),true,9001).rows.map { it.id })
+    }
+    @Test fun compressedRankAgreementCannotEraseMiddleRow() {
+        val q=RideVisualQueue<String>()
+        q.observe("window",abc,true,1000)
+        val compressed=listOf(a,c.copy(regionOriginalRowIndex=1,screenListIndex=1))
+        assertEquals(listOf("A","B","C"),q.observe("window",compressed,true,1200).rows.map { it.id })
+        assertEquals(listOf("A","B","C"),q.observe("window",compressed,true,1400).rows.map { it.id })
+        assertFalse(q.confirmCurrent("window",compressed,1400))
     }
     @Test fun provisionalDeadlineOnlyExpiresUnconfirmedRowsAndScopeChangesClear() {
         val q=RideVisualQueue<String>(ttlMs=5000)

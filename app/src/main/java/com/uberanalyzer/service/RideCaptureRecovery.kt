@@ -12,7 +12,7 @@ internal object RideCaptureRecovery {
     /** Two independent readers must agree on identity, order and price geometry.
      * An empty/missing reader is not whole-queue evidence. */
     fun agrees(ocr: List<InDriverRide>, nodes: List<InDriverRide>): Boolean =
-        RideVisualQueue.coherent(ocr, requireComplete=false) && RideVisualQueue.coherent(nodes, requireComplete=false) &&
+        RideVisualQueue.coherent(ocr) && RideVisualQueue.coherent(nodes) &&
             ocr.size == nodes.size && ocr.zip(nodes).all { (a,b) ->
                 RideVisualQueue.key(a)==RideVisualQueue.key(b) && RideVisualQueue.samePosition(a,b)
             }

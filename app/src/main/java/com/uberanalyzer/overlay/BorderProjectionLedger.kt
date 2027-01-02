@@ -20,29 +20,14 @@ internal class BorderProjectionLedger(private val ttlMs: Long = 4500L) {
 
     fun snapshot() = Snapshot(scope, markers.toList())
 
-    fun replace(current: Scope, rows: List<Evidence>, observedAt: Long, now: Long,
-        expected: Map<Identity,Int> = emptyMap(), observed: List<Evidence> = rows,
-        preserveMissing: Boolean = false): Snapshot {
+    fun replace(current: Scope, rows: List<Evidence>, observedAt: Long, now: Long): Snapshot {
         if (!fresh(observedAt, now)) return expire(now)
-        val old = if (scope == current) markers else emptyList()
         scope = current
         latestObservationAt = observedAt
         markers = rows.mapNotNull { row ->
             val slot = row.slot ?: return@mapNotNull null
             if (slot < 0 || !row.box.valid() || !row.box.intersects(current.bounds)) null
             else Marker(row, slot, observedAt + ttlMs)
-        }
-        // A missing row in a stationary pane is not movement/absence proof.
-        // Preserve only the existing same-identity same-slot marker until its
-        // original deadline; a conflicting current price box refutes it.
-        if (preserveMissing) {
-            val currentIds=markers.map { it.evidence.identity }.toSet()
-            markers=(markers+old.filter { marker ->
-                val id=marker.evidence.identity
-                id!=null && id !in currentIds && expected[id]==marker.slot &&
-                    old.count { it.evidence.identity==id }==1 &&
-                    observed.none { it.identity==id || it.box.intersects(marker.evidence.box) }
-            }).sortedBy { it.slot }
         }
         return expire(now)
     }
@@ -51,8 +36,7 @@ internal class BorderProjectionLedger(private val ttlMs: Long = 4500L) {
      * at the currently proven slot. It never invents an unconfirmed offer or
      * changes map color without the definitive projection. With async filters,
      * the slot is unknown and the original row must still be the same. */
-    fun retain(current: Scope, rows: List<Evidence>?, observedAt: Long, now: Long,
-        preserveMissing: Boolean = false, observed: List<Evidence> = rows.orEmpty()): Snapshot {
+    fun retain(current: Scope, rows: List<Evidence>?, observedAt: Long, now: Long): Snapshot {
         if (!fresh(observedAt, now)) return expire(now)
         if (scope != current) {
             latestObservationAt = observedAt
@@ -60,13 +44,12 @@ internal class BorderProjectionLedger(private val ttlMs: Long = 4500L) {
             markers = emptyList()
             return snapshot()
         }
-        // An unread/failed prefix is not a removal proof and cannot renew any
-        // deadline. A real filter/window change above still retires old scope.
+        // A current observation without positive box evidence cannot
+        // authorize painting stale geometry. No map membership is changed.
         if (rows == null) {
-            if (!preserveMissing) markers=markers.filter { marker ->
-                observed.none { it.box.intersects(marker.evidence.box) }
-            }
-            return expire(now)
+            latestObservationAt = observedAt
+            markers=emptyList()
+            return snapshot()
         }
         latestObservationAt = observedAt
         val unique = rows.filter { it.identity != null }.groupBy { it.identity }
@@ -74,12 +57,7 @@ internal class BorderProjectionLedger(private val ttlMs: Long = 4500L) {
         val retained = markers.mapNotNull { old ->
             val id = old.evidence.identity ?: return@mapNotNull null
             if (priorCounts[id] != 1) return@mapNotNull null
-            val matches = unique[id]
-            val evidence = matches?.singleOrNull()
-            if (evidence==null) {
-                return@mapNotNull old.takeIf { preserveMissing && matches==null &&
-                    observed.none { it.identity==id || it.box.intersects(old.evidence.box) } }
-            }
+            val evidence = unique[id]?.singleOrNull() ?: return@mapNotNull null
             if (!evidence.box.valid() || !evidence.box.intersects(current.bounds)) return@mapNotNull null
             val sameRank = if (evidence.slot != null) evidence.slot == old.slot
                 else evidence.originalRow != null && evidence.originalRow == old.evidence.originalRow
