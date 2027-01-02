@@ -31,7 +31,7 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
           from xml.etree import ElementTree
-          for name,count in [("IndependentVisualReplayTest",9),("PositionedCardVisualProofTest",4),("OfferAgePipelineReplayTest",4)]:
+          for name,count in [("IndependentVisualReplayTest",9),("PositionedCardVisualProofTest",4),("OfferAgePipelineReplayTest",5)]:
               path=Path("app/build/test-results/testDebugUnitTest/TEST-com.uberanalyzer.service."+name+".xml")
               root=ElementTree.parse(path).getroot()
               cases=root.findall("testcase")

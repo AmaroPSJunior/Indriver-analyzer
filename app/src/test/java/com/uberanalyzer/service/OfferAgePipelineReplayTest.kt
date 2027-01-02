@@ -11,7 +11,7 @@ import org.json.JSONObject
 
 class OfferAgePipelineReplayTest {
     private val start=1000L
-    private fun fixture(age:String, eta:String?=null, names:List<String> = listOf("Azul","Verde","Lilas"), offsetY:Int=0):List<Line> = names.flatMapIndexed { i,n ->
+    private fun fixture(age:String, eta:String?=null, names:List<String> = listOf("Azul","Verde","Lilas"), offsetY:Int=0, ratingContext:Boolean=true):List<Line> = names.flatMapIndexed { i,n ->
         val y=100+i*160+offsetY
         listOfNotNull(
             Line(if(n=="Lilas")"R$ 30" else if(n=="Dourado")"R$ 41" else "R$ 22",20,y,80,y+20),
@@ -22,6 +22,7 @@ class OfferAgePipelineReplayTest {
             Line("4 km",315,y+55,375,y+71),
             eta?.let{Line(it,290,y+20,375,y+30)},
             Line(age,if(age=="Agora mesmo")270 else if(age.endsWith("min."))320 else 310,y+85,375,y+100),
+            if(ratingContext) Line("★ 4,9 (32)",24,y+85,125,y+100) else null,
             Line("Recusar",20,y+110,100,y+128))
     }
     private fun group(lines:List<Line>)=RideCardLayout.group(lines).map{indices->indices.map(lines::get)}
@@ -125,7 +126,14 @@ class OfferAgePipelineReplayTest {
             val scopeChange=nextScope && t-350<25000
             val partial=!afterRemoval && (t in 3100L..8000L || t in 13500L..17000L)
             // A/C retain their original physical boxes. An unread B is not negative evidence.
-            val currentInput=if(partial) input.filter{it.top<260 || it.top>=420} else input
+            // The first manual swipe moves B horizontally without removing it.
+            // Later incomplete samples omit only B, then a second swipe repeats.
+            val horizontal=!afterRemoval && (t in 2750L..3100L || t in 12800L..13500L)
+            val currentInput=when {
+                horizontal->input.map{if(it.top in 260 until 420)it.copy(left=it.left+40,right=it.right+40)else it}
+                partial->input.filter{it.top<260 || it.top>=420}
+                else->input
+            }
             val groups=group(currentInput)
             val result=if(firstRemoval || firstMovement || scopeChange){
                 if(firstMovement || scopeChange) {
@@ -147,10 +155,13 @@ class OfferAgePipelineReplayTest {
                 val combined=witnesses+reproved.map{it.row}.filter{p->witnesses.none{RideVisualQueue.key(it)==RideVisualQueue.key(p)}}
                 assertTrue(CapturePreviewPolicy.canPublish(t,t,t,1,1,true,true,false,false))
                 assertFalse(CapturePreviewPolicy.canPublish(t-1000,t,t,1,1,true,true,false,false))
+                assertFalse(CapturePreviewPolicy.canPublish(t,t,t,0,1,true,true,false,false))
+                assertFalse(CapturePreviewPolicy.canPublish(t,t,t,1,1,true,false,false,false))
+                assertFalse(CapturePreviewPolicy.canPublish(t,t,t,1,1,false,true,false,false))
                 queue.observe(scope,combined,false,t)
             }
             val limit=if(nextScope)2 else 3
-            val reason=when{firstRemoval->"confirmed-reorder";firstMovement->"vertical-fresh";scopeChange->"scope";partial->"partial";else->"age"}
+            val reason=when{firstRemoval->"confirmed-reorder";firstMovement->"vertical-fresh";scopeChange->"scope";horizontal->"horizontal";partial->"partial";else->"age"}
             receive(result,t,limit,reason)
             val ids=displayed.map{RideVisualQueue.key(it.first)}
             assertTrue("A lacks current proof in "+reason+" at "+t,keyA in result.present)
@@ -160,6 +171,7 @@ class OfferAgePipelineReplayTest {
             assertTrue("A lost in "+reason+" at "+t,keyA in ids)
             assertTrue("C lost in "+reason+" at "+t,keyC in ids)
             assertFalse(gate.canUseProof(t))
+            if(horizontal)assertTrue(result.rows.single{RideVisualQueue.key(it)==RideVisualQueue.key(rows[1])}.screenRowY==null)
             if(afterRemoval) assertFalse(RideVisualQueue.key(rows[1]) in ids)
         }
         // True absence is not refreshed from the old proofs. It expires at
@@ -207,6 +219,26 @@ class OfferAgePipelineReplayTest {
         assertEquals(3,bodyWitness.size)
         assertTrue(PositionedCardVisualProof.reprove(bodyWitness,group(body.map{if(it.text=="Agora mesmo")it.copy(text="33 seg.") else it}),1350).isEmpty())
     }
+    @Test fun isolatedMinuteFooterWithoutPassengerRatingRemainsAmbiguousEta() {
+        val prior=fixture("59 seg.",ratingContext=false)
+        val ambiguous=fixture("7 min.",ratingContext=false)
+        assertEquals(listOf(7,7,7),parse(ambiguous).map{it.estimatedTimeMin})
+        assertEquals(listOf(7,7,7),parse(fixture("7 min",ratingContext=false)).map{it.estimatedTimeMin})
+        val old=PositionedCardVisualProof.build(parse(prior),group(prior),start)
+        assertEquals(3,old.size)
+        assertEquals(3,PositionedCardVisualProof.reprove(old,group(fixture("58 seg.",ratingContext=false)),1350).size)
+        assertTrue(PositionedCardVisualProof.reprove(old,group(ambiguous),1350).isEmpty())
+        val ambiguousOld=PositionedCardVisualProof.build(parse(ambiguous),group(ambiguous),start)
+        assertTrue(PositionedCardVisualProof.reprove(ambiguousOld,group(fixture("8 min.",ratingContext=false)),1350).isEmpty())
+        // A rating in the body or elsewhere on screen is not footer context.
+        val displacedRating=fixture("7 min.").map{if(it.text.startsWith("★"))it.copy(top=it.top-65,bottom=it.bottom-65)else it}
+        assertEquals(listOf(7,7,7),parse(displacedRating).map{it.estimatedTimeMin})
+        assertEquals(listOf(7,7,7),parse(fixture("7 min.").map{if(it.text.startsWith("★"))it.copy(text="7 km")else it}).map{it.estimatedTimeMin})
+        val minuteWithCount=fixture("1 min.").map{if(it.text.startsWith("★"))it.copy(text="4,9 (32)")else it}
+        assertEquals(listOf(12,12,12),parse(minuteWithCount).map{it.estimatedTimeMin})
+        val duplicateRating=fixture("7 min.").let{g->g+g.filter{it.text.startsWith("★")}.map{it.copy(left=135,right=225)}}
+        assertEquals(listOf(7,7,7),parse(duplicateRating).map{it.estimatedTimeMin})
+    }
     @Test fun footerMinuteDoesNotBecomeTripDuration() {
         val secs=parse(fixture("59 seg."))
         val mins=parse(fixture("1 min."))
@@ -214,5 +246,6 @@ class OfferAgePipelineReplayTest {
         assertEquals(secs.map{it.earningsPerHour},mins.map{it.earningsPerHour})
         assertEquals(secs.map{it.score},mins.map{it.score})
         assertEquals(listOf(7,7,7),parse(fixture("1 min.","7 min")).map{it.estimatedTimeMin})
+        assertEquals(listOf(7,7,7),parse(fixture("1 min.","7 min.")).map{it.estimatedTimeMin})
     }
 }
