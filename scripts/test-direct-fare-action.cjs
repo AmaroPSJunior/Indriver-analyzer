@@ -9,11 +9,12 @@ assert.match(scan, /readPositionedAccessibilityLines[\s\S]*?tryImmediateFareOnly
 assert.match(scan, /tryImmediateFareOnly\(capture, spatial[\s\S]*?recoverScan\(capture, spatial, visibleText\)/);
 const direct = service.slice(service.indexOf('private fun tryImmediateFareOnly('), service.indexOf('private fun validateScanWindow('));
 assert.match(direct, /FareDismissEvidence\.freshForDirectAction/);
+assert.match(direct,/val pruneScope = farePruneScope\(settings, window\)[\s\S]*?performSwipeHideItem/);
 assert.match(direct, /FareDismissEvidence\.rejectedRows/);
 assert.match(direct, /findRideWindow\(inDriveOnly = true, exactInDrive = true\)/);
 assert.match(direct, /performSwipeHideItem\(index, automatic = true, directFreshFare = true\)/);
 assert.doesNotMatch(direct, /getDestinationDirectionFilterEnabled|resolveDirectionCandidates|canPublishProvisional|RegionDismissSession/);
-assert.match(direct, /sendFarePruneProjection\(capture\.token\.generation, observedAt, rejected\)/);
+assert.match(direct, /sendFarePruneProjection\(capture\.token\.generation, observedAt, rejected, pruneScope\)/);
 const knownRate = evidence.slice(evidence.indexOf('fun knownRate('), evidence.indexOf('fun sameRateEvidence('));
 assert.doesNotMatch(knownRate, /corroboratingRatePerKm/);
 assert.match(knownRate, /explicitRatePerKm/);

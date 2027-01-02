@@ -785,6 +785,7 @@ class UberAccessibilityService : AccessibilityService() {
         val verified = FareDismissEvidence.verifiedRows(positioned).filter {
             FareBadgeGeometry.compactPrice(it, geometry, window.bounds.height()) != null
         }
+        val pruneScope = farePruneScope(settings, window)
         val rejected = FareDismissEvidence.rejectedRows(positioned, settings.getMinKmValue().toDouble(),
             settings.getProtectHighProfitEnabled(), settings.getProtectHighProfitRate().toDouble()).filter {
             FareBadgeGeometry.proves(it, geometry, window.bounds.height())
@@ -821,7 +822,7 @@ class UberAccessibilityService : AccessibilityService() {
         val attempted = performSwipeHideItem(index, automatic = true, directFreshFare = true)
         if (attempted || !captureCycle.isCurrent(capture.token)) {
             directFareCycle.requireProjection()
-            sendFarePruneProjection(capture.token.generation, observedAt, rejected)
+            sendFarePruneProjection(capture.token.generation, observedAt, rejected, pruneScope)
             timing(capture, "direct_fare_action", observedAt, rejected.size)
             return true
         }
@@ -995,6 +996,7 @@ class UberAccessibilityService : AccessibilityService() {
         recentFareProofKeys = keys
         recentVisualPositions = false
         observeDismissEvidence(window, positioned)
+        val pruneScope = farePruneScope(settings, window)
         fun belowCurrentRule(row: InDriverRide) = FareDismissEvidence.canDismiss(row, settings.getMinKmValue().toDouble(),
             settings.getProtectHighProfitEnabled(), settings.getProtectHighProfitRate().toDouble())
         val rejected = fresh.filter { row -> isFareKeyAdmitted(row) && belowCurrentRule(row) &&
@@ -1007,7 +1009,7 @@ class UberAccessibilityService : AccessibilityService() {
             directFareCycle.requireProjection()
             // The fast action path skips publishScan. Prune only proven rejected identities
             // from the old visual projection now; a partial read never replaces that list.
-            sendFarePruneProjection(capture.token.generation, observedAt, rejected)
+            sendFarePruneProjection(capture.token.generation, observedAt, rejected, pruneScope)
             timing(capture, "fresh_node_fare_action", observedAt, 1)
             return true
         }
@@ -1678,7 +1680,11 @@ class UberAccessibilityService : AccessibilityService() {
         return false
     }
 
-    private fun sendFarePruneProjection(generation: Long, observedAt: Long, rejected: List<InDriverRide>) {
+    private fun farePruneScope(settings: com.uberanalyzer.settings.SettingsManager,window: RegionWindow) =
+        FareProjectionPrune.Scope(overlayFilterScope(settings),"${window.id}:${window.bounds.flattenToString()}")
+
+    private fun sendFarePruneProjection(generation: Long, observedAt: Long, rejected: List<InDriverRide>,
+        scope: FareProjectionPrune.Scope) {
         val payload = org.json.JSONArray()
         rejected.forEach { ride ->
             val rate = FareDismissEvidence.knownRate(ride) ?: return@forEach
@@ -1692,7 +1698,8 @@ class UberAccessibilityService : AccessibilityService() {
         if (payload.length() == 0) return
         sendBroadcast(Intent("com.uberanalyzer.ACTION_INDRIVE_ROUTE_DETECTED").apply {
             setPackage(packageName)
-            putVisualScope(com.uberanalyzer.settings.SettingsManager(this@UberAccessibilityService),recentPhysicalWindow)
+            putExtra("capture_presence_scope",scope.filterKey)
+            putExtra("capture_window_scope",scope.windowKey)
             putExtra("fare_prune_only", true)
             putExtra("fare_rejected_json", payload.toString())
             putExtra("capture_at", observedAt)

@@ -188,7 +188,7 @@ class MainActivity : ThemedActivity() {
                 val window=intent?.getStringExtra("capture_window_scope") ?: return
                 if (scope!=currentVisualPresenceScope() ||
                     capture<latestCaptureAt || capture==latestCaptureAt && captureGen<latestCaptureGeneration) return
-                val changedScope=scope!=latestVisualScope || window!=latestVisualWindow
+                val changedScope=!FareProjectionPrune.Scope(scope,window).matches(latestVisualScope,latestVisualWindow)
                 val delta=intent?.getBooleanExtra("capture_presence_only",false)==true ||
                     intent?.getBooleanExtra("fare_prune_only",false)==true || intent?.getBooleanExtra("direction_partial",false)==true
                 if (changedScope) {
@@ -350,7 +350,7 @@ class MainActivity : ThemedActivity() {
             }
 
             if (capture>0L) {
-                val merged=mergeIncomingVisualPresence(routesList)
+                val merged=mergeIncomingVisualPresence(routesList,capture)
                 routesList.clear()
                 routesList.addAll(merged)
             }
@@ -439,7 +439,7 @@ class MainActivity : ThemedActivity() {
     private var latestVisualScope:String?=null
     private var latestVisualWindow:String?=null
 
-    private fun mergeIncomingVisualPresence(rows: List<RouteData>): List<RouteData> {
+    private fun mergeIncomingVisualPresence(rows: List<RouteData>,capture: Long): List<RouteData> {
         val now=android.os.SystemClock.elapsedRealtime()
         fun key(row: RouteData)=Triple(RideSelection.normalize(row.pickup),RideSelection.normalize(row.dropoff),
             kotlin.math.round(row.price*100).toLong())
@@ -450,7 +450,7 @@ class MainActivity : ThemedActivity() {
             }.maxByOrNull { it.visualExpiresAt } ?: return@map row
             val merged=com.uberanalyzer.service.VisualPresenceRefresh.mergeFull(
                 com.uberanalyzer.service.VisualPresenceRefresh.State(row.visualExpiresAt,row.visualFresh),
-                com.uberanalyzer.service.VisualPresenceRefresh.State(prior.visualExpiresAt,prior.visualFresh),now)
+                com.uberanalyzer.service.VisualPresenceRefresh.State(prior.visualExpiresAt,prior.visualFresh),now, capture<latestVisualPresenceAt)
             row.copy(visualExpiresAt=merged.expiresAt,visualFresh=merged.fresh)
         }.filter {it.visualExpiresAt>now}
     }

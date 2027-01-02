@@ -143,6 +143,8 @@ class RideVisualQueueTest {
         val previous=VisualPresenceRefresh.State(12000,true)
         val older=VisualPresenceRefresh.State(10000,false)
         assertEquals(previous,VisualPresenceRefresh.mergeFull(older,previous,4000))
+        val newerOmission=VisualPresenceRefresh.State(12000,false)
+        assertEquals(newerOmission,VisualPresenceRefresh.mergeFull(previous,newerOmission,4000,preserveNewerPresence=true))
         assertEquals(older,VisualPresenceRefresh.mergeFull(older,null,4000))
         assertEquals(older,VisualPresenceRefresh.mergeFull(older,previous,12001))
         val queue=RideVisualQueue<Pair<String,String>>()
