@@ -1,0 +1,81 @@
+[
+  {
+    "code": 17201,
+    "commitSha": "8f94cf75526eb2afa1a6cfd6759058a5e3211969",
+    "pr": 71,
+    "source": "https://github.com/AmaroPSJunior/Indriver-analyzer/pull/71",
+    "notes": [
+      "Antecipa a atualização do mapa e dos cartões usando a leitura original, antes de concluir a recuperação dos endereços e fotos.",
+      "Descarta resultados e posições antigas quando uma leitura mais recente detecta mudanças."
+    ]
+  },
+  {
+    "code": 17101,
+    "commitSha": "48886e3751a5a377ef45b33f67830b4f248a6a7e",
+    "pr": 70,
+    "source": "https://github.com/AmaroPSJunior/Indriver-analyzer/pull/70",
+    "notes": [
+      "Atualiza cada rota conforme seu cálculo fica pronto e mantém as rotas válidas enquanto outras são processadas.",
+      "O filtro de direção mostra resultados parciais já verificados."
+    ]
+  },
+  {
+    "code": 17001,
+    "commitSha": "f7e1c9da63426778d19ed55bbc413e8653b89587",
+    "pr": 69,
+    "source": "https://github.com/AmaroPSJunior/Indriver-analyzer/pull/69",
+    "notes": [
+      "Simplifica o filtro Valor/km para dois seletores de dígitos (reais e décimos).",
+      "O raio de Região tem uma coluna de 1 a 15 km e começa sempre em 5 km; cancelar não altera a configuração."
+    ]
+  },
+  {
+    "code": 16901,
+    "commitSha": "ea7eaf01d20799e5b850b52a4af2bc3c0eb95e04",
+    "pr": 68,
+    "source": "https://github.com/AmaroPSJunior/Indriver-analyzer/pull/68",
+    "notes": [
+      "Adiciona seletores roláveis para definir Valor/km e o raio da Região, com botões Cancelar e Salvar."
+    ]
+  },
+  {
+    "code": 16801,
+    "commitSha": "271cc881a291061ea3b2f4cfe0d268e6bef2b40b",
+    "pr": 67,
+    "source": "https://github.com/AmaroPSJunior/Indriver-analyzer/pull/67",
+    "notes": [
+      "Melhora o reconhecimento da tela dividida do Samsung para abrir a corrida original ao tocar no mapa, mesmo com a ordem das janelas invertida.",
+      "Revalida janelas e posição antes de abrir a corrida."
+    ]
+  },
+  {
+    "code": 16701,
+    "commitSha": "e57e96676563bd578c41e816f42cf89f2d13b875",
+    "pr": 66,
+    "source": "https://github.com/AmaroPSJunior/Indriver-analyzer/pull/66",
+    "notes": [
+      "Permite abrir o detalhe da corrida original ao tocar na linha ou nas pontas da rota no mapa, sem aceitar a corrida.",
+      "Confere identidade e posição atual para evitar abrir uma oferta incorreta."
+    ]
+  },
+  {
+    "code": 16601,
+    "commitSha": "923210a3d6e6e3cf71fa306cc891522b6d69e411",
+    "pr": 65,
+    "source": "https://github.com/AmaroPSJunior/Indriver-analyzer/pull/65",
+    "notes": [
+      "Prioriza o descarte por Valor/km usando o valor original exibido no inDrive, quando comprovado, antes das outras análises.",
+      "Mantém a proteção de alto lucro e validações para evitar excluir a oferta errada."
+    ]
+  },
+  {
+    "code": 16501,
+    "commitSha": "438dd495f751b8c4a2680750438d1e13cc821fec",
+    "pr": 64,
+    "source": "https://github.com/AmaroPSJunior/Indriver-analyzer/pull/64",
+    "notes": [
+      "Reduz os intervalos de captura e de espera após o descarte por Valor/km para acelerar a leitura da lista.",
+      "Preserva as verificações de identidade da corrida, posição e proteção de alto lucro."
+    ]
+  }
+]

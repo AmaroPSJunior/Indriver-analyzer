@@ -35,6 +35,8 @@ import com.uberanalyzer.update.AppRelease
 import com.uberanalyzer.update.DownloadQueryGate
 import com.uberanalyzer.update.InstalledReleaseNotes
 import com.uberanalyzer.update.ReleaseClient
+import com.uberanalyzer.update.ReleaseHistoryClient
+import com.uberanalyzer.update.VersionHistory
 import com.uberanalyzer.update.ReleaseNotes
 import com.uberanalyzer.update.ReleasePolicy
 import com.uberanalyzer.update.UpdateRecoveryPolicy
@@ -59,8 +61,10 @@ class AppUpdateActivity : ThemedActivity() {
     }
     private val handler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
+    private val historyWorker = Executors.newSingleThreadExecutor()
     private val prefs by lazy { getSharedPreferences("app_update", MODE_PRIVATE) }
     private val notesPrefs by lazy { getSharedPreferences("installed_release_notes", MODE_PRIVATE) }
+    private val historyPrefs by lazy { getSharedPreferences("version_history", MODE_PRIVATE) }
     private val downloads by lazy { getSystemService(DOWNLOAD_SERVICE) as DownloadManager }
     private enum class Phase {
         CHECKING, CURRENT, AVAILABLE, DOWNLOADING, WAITING_DOWNLOAD, VALIDATING, READY,
@@ -79,6 +83,13 @@ class AppUpdateActivity : ThemedActivity() {
     private var candidate: AppRelease? = null
     private var installedLabel = ""
     private var installedNotes = ReleaseNotes.UNAVAILABLE
+    private var versionHistory: List<VersionHistory.Entry> = emptyList()
+    private var historyInstalledCode = -1L
+    private var historyBusy = false
+    private var historyAttemptAt = 0L
+    private var historyRenderKey: Pair<Boolean,List<VersionHistory.Entry>>? = null
+    private var shownPhase = Phase.CHECKING
+    private val legacyBackfill by lazy { readAssetText("update-notes/backfill.json", VersionHistory.MAX_DOCUMENT_CHARS) }
     private var lastAnnouncedQuarter = 0
     private lateinit var heading: TextView
     private lateinit var installedVersion: TextView
@@ -89,6 +100,8 @@ class AppUpdateActivity : ThemedActivity() {
     private lateinit var releaseNotesSection: LinearLayout
     private lateinit var releaseNotesVersion: TextView
     private lateinit var releaseNotesText: TextView
+    private lateinit var historySubtitle: TextView
+    private lateinit var historyEntries: LinearLayout
     private lateinit var progressRow: LinearLayout
     private lateinit var progress: ProgressBar
     private lateinit var percentLabel: TextView
@@ -291,7 +304,10 @@ class AppUpdateActivity : ThemedActivity() {
                 }
                 val release = candidate
                 if (release != null && downloadId == -1L) startDownload(release)
-                else resumeDownloadOrCheck()
+                else {
+                    checkVersionHistory(force = true)
+                    resumeDownloadOrCheck()
+                }
             }
         }
         cancel = button(false).apply {
@@ -309,6 +325,17 @@ class AppUpdateActivity : ThemedActivity() {
         }
         card.addView(status, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
         root.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        val historyCard=LinearLayout(this).apply {
+            orientation=LinearLayout.VERTICAL
+            setPadding(dp(16),dp(18),dp(16),dp(18))
+            background=UiDesign.rounded(this@AppUpdateActivity,cardColor,20)
+            addView(label("Histórico de versões",20f,palette.text,true).apply { markHeading(this) })
+            historySubtitle=label("",13f,palette.secondary)
+            addView(historySubtitle,LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(4) })
+            historyEntries=LinearLayout(this@AppUpdateActivity).apply { orientation=LinearLayout.VERTICAL }
+            addView(historyEntries,LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(10) })
+        }
+        root.addView(historyCard,LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(14) })
         setContentView(ScrollView(this).apply {
             isFillViewport = true
             addView(root)
@@ -322,24 +349,62 @@ class AppUpdateActivity : ThemedActivity() {
         val info = packageManager.getPackageInfo(packageName, 0)
         installedLabel = versionLabel(info.versionName ?: code(info).toString())
         refreshInstalledNotes(code(info))
+        loadVersionHistory(code(info))
     }
 
     private fun refreshInstalledNotes(installed: Long = installedCode()) {
         val cached = InstalledReleaseNotes.fromCache(installed, notesPrefs.getString("notes-$installed", null))
-        val bundled = runCatching {
-            assets.open(InstalledReleaseNotes.assetPath(installed)).bufferedReader().use { reader ->
-                // CI produces at most 2,400 user-facing characters plus fixed boilerplate.
-                val chars = CharArray(4096)
-                var count = 0
-                while (count < chars.size) {
-                    val read = reader.read(chars, count, chars.size - count)
-                    if (read < 0) break
-                    count += read
-                }
-                if (count == chars.size || reader.read() != -1) null else String(chars, 0, count)
-            }
-        }.getOrNull()
+        val bundled = readAssetText(InstalledReleaseNotes.assetPath(installed), 4096)
         installedNotes = InstalledReleaseNotes.select(installed, cached, InstalledReleaseNotes.fromBundle(installed, bundled))
+    }
+
+    private fun readAssetText(path: String, maxChars: Int): String? = runCatching {
+        assets.open(path).bufferedReader().use { reader ->
+            val chars=CharArray(maxChars)
+            var count=0
+            while (count<chars.size) {
+                val read=reader.read(chars,count,chars.size-count)
+                if (read<0) break
+                count+=read
+            }
+            if (count==chars.size || reader.read()!=-1) null else String(chars,0,count)
+        }
+    }.getOrNull()
+
+    private fun loadVersionHistory(installed: Long) {
+        if (historyInstalledCode!=installed) {
+            historyInstalledCode=installed
+            historyAttemptAt=0L
+            historyRenderKey=null
+        }
+        val cached=VersionHistory.decode(installed,historyPrefs.getString("history-$installed",null))
+        val bundled=VersionHistory.decode(installed,readAssetText(VersionHistory.assetPath(installed),VersionHistory.MAX_DOCUMENT_CHARS))
+        versionHistory=VersionHistory.applyBackfill(VersionHistory.select(installed,
+            listOf(VersionHistory.Entry(installed,installedNotes)),cached,bundled),legacyBackfill)
+        installedNotes=versionHistory.firstOrNull { it.code==installed }?.notes ?: installedNotes
+    }
+
+    private fun checkVersionHistory(force: Boolean = false) {
+        val installed=installedCode()
+        val now=SystemClock.elapsedRealtime()
+        if (historyBusy || (!force && historyAttemptAt>0L && now-historyAttemptAt<60_000L)) return
+        historyBusy=true
+        historyAttemptAt=now
+        historyWorker.execute {
+            val result=runCatching { ReleaseHistoryClient.recent(installed) }.getOrNull()
+            handler.post {
+                if (isDestroyed || isFinishing) return@post
+                historyBusy=false
+                if (installedCode()!=installed || historyInstalledCode!=installed) return@post
+                if (result!=null) {
+                    versionHistory=VersionHistory.applyBackfill(
+                        VersionHistory.select(installed,result,versionHistory),legacyBackfill)
+                    installedNotes=versionHistory.firstOrNull { it.code==installed }?.notes ?: installedNotes
+                    historyPrefs.edit().clear().putString("history-$installed",VersionHistory.encode(installed,versionHistory)).apply()
+                    renderNotes(shownPhase)
+                }
+            }
+        }
     }
 
     private fun rememberOfficialRelease(release: AppRelease) {
@@ -351,7 +416,10 @@ class AppUpdateActivity : ThemedActivity() {
         val allowed = setOf("notes-$installed", "notes-${record.code}")
         notesPrefs.all.keys.filter { it !in allowed }.forEach { editor.remove(it) }
         editor.putString("notes-${record.code}", record.text).apply()
-        if (record.code == installed) refreshInstalledNotes(installed)
+        if (record.code == installed) {
+            refreshInstalledNotes(installed)
+            versionHistory=VersionHistory.select(installed,listOf(VersionHistory.Entry(installed,installedNotes)),versionHistory)
+        }
     }
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
@@ -384,7 +452,9 @@ class AppUpdateActivity : ThemedActivity() {
     override fun onResume() {
         super.onResume()
         refreshInstalledLabel()
+        renderNotes(shownPhase)
         resumed = true
+        checkVersionHistory()
         if (reconcileInstalledDownload() || reconcileExternalFlow() || resumePendingCancel() || reconcileRetryState()) return
         if (readyToInstall && UpdateRecoveryPolicy.isCurrentQuery(validatedId, downloadId)) {
             show(Phase.READY, "Arquivo verificado. Confirme a instalação no Android.", "Instalar atualização")
@@ -495,6 +565,7 @@ class AppUpdateActivity : ThemedActivity() {
         externalLauncher?.unregister()
         externalLauncher = null
         worker.shutdownNow()
+        historyWorker.shutdownNow()
         super.onDestroy()
     }
 
@@ -505,6 +576,7 @@ class AppUpdateActivity : ThemedActivity() {
         percent: Int? = null,
         waitTitle: String? = null
     ) {
+        shownPhase = phase
         val title = when (phase) {
             Phase.CHECKING -> "Verificando atualizações"
             Phase.CURRENT -> "Você está em dia"
@@ -530,22 +602,7 @@ class AppUpdateActivity : ThemedActivity() {
         sizeLabel.visibility = if (!tag.isNullOrBlank() && size > 0) View.VISIBLE else View.GONE
         val downloadSize = if (size > 0) android.text.format.Formatter.formatShortFileSize(this, size) else ""
         if (sizeLabel.text.toString() != downloadSize) sizeLabel.text = downloadSize
-        val showCandidateNotes = phase == Phase.AVAILABLE && candidate != null
-        val showInstalledNotes = !showCandidateNotes && candidate == null && downloadId == -1L &&
-            (phase == Phase.CURRENT || phase == Phase.CHECKING || phase == Phase.ERROR || phase == Phase.CANCELLED)
-        releaseNotesSection.visibility = if (showCandidateNotes || showInstalledNotes) View.VISIBLE else View.GONE
-        val notesVersion = when {
-            showCandidateNotes -> candidate?.tag?.let { "Versão ${versionLabel(it)}" }.orEmpty()
-            showInstalledNotes -> "Versão $installedLabel · instalada"
-            else -> ""
-        }
-        val notes = when {
-            showCandidateNotes -> candidate?.notes ?: ReleaseNotes.UNAVAILABLE
-            showInstalledNotes -> installedNotes
-            else -> ""
-        }
-        if (releaseNotesVersion.text.toString() != notesVersion) releaseNotesVersion.text = notesVersion
-        if (releaseNotesText.text.toString() != notes) releaseNotesText.text = notes
+        renderNotes(phase)
         val detail = if (phase == Phase.AVAILABLE) "Seus dados são mantidos." else message
         status.visibility = if (detail.isBlank()) View.GONE else View.VISIBLE
         if (status.text.toString() != detail) status.text = detail
@@ -584,6 +641,53 @@ class AppUpdateActivity : ThemedActivity() {
         action.isEnabled = !busy
         cancel.visibility = if (canCancel && downloadId != -1L && !isCancelRequested()) View.VISIBLE else View.GONE
         cancel.isEnabled = !busy && downloadId != -1L
+    }
+
+    private fun renderNotes(phase: Phase) {
+        val showCandidateNotes = phase == Phase.AVAILABLE && candidate != null
+        val showInstalledNotes = !showCandidateNotes && candidate == null && downloadId == -1L &&
+            (phase == Phase.CURRENT || phase == Phase.CHECKING || phase == Phase.ERROR || phase == Phase.CANCELLED)
+        releaseNotesSection.visibility = if (showCandidateNotes || showInstalledNotes) View.VISIBLE else View.GONE
+        val notesVersion = when {
+            showCandidateNotes -> candidate?.tag?.let { "Versão ${versionLabel(it)}" }.orEmpty()
+            showInstalledNotes -> "Versão $installedLabel · instalada"
+            else -> ""
+        }
+        val notes = when {
+            showCandidateNotes -> candidate?.notes ?: ReleaseNotes.UNAVAILABLE
+            showInstalledNotes -> installedNotes
+            else -> ""
+        }
+        if (releaseNotesVersion.text.toString() != notesVersion) releaseNotesVersion.text = notesVersion
+        if (releaseNotesText.text.toString() != notes) releaseNotesText.text = notes
+        renderVersionHistory(showInstalledNotes)
+    }
+
+    private fun renderVersionHistory(installedCardVisible: Boolean) {
+        val entries=VersionHistory.visibleRows(versionHistory,historyInstalledCode,installedCardVisible)
+        val key=installedCardVisible to entries
+        if (historyRenderKey==key) return
+        historyRenderKey=key
+        historySubtitle.text=if (installedCardVisible) "A versão instalada está acima · até 9 versões anteriores"
+            else "Até 10 versões, da instalada para trás"
+        historyEntries.removeAllViews()
+        if (entries.isEmpty()) {
+            historyEntries.addView(label("As versões anteriores ainda não estão disponíveis neste aparelho.",14f,palette.secondary))
+            return
+        }
+        entries.forEach { entry ->
+            val panel=LinearLayout(this).apply {
+                orientation=LinearLayout.VERTICAL
+                setPadding(dp(14),dp(12),dp(14),dp(12))
+                background=UiDesign.rounded(this@AppUpdateActivity,screenColor,14)
+                val suffix=if (entry.code==historyInstalledCode) " · instalada" else ""
+                addView(label("Versão 1.0.${entry.code}$suffix",15f,greenText,true).apply { markHeading(this) })
+                addView(label(entry.notes ?: ReleaseNotes.UNAVAILABLE,14f,palette.text).apply {
+                    setLineSpacing(dp(4).toFloat(),1f)
+                },LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(6) })
+            }
+            historyEntries.addView(panel,LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(8) })
+        }
     }
 
     private fun versionLabel(raw: String) = raw.removePrefix("v").removePrefix("V")

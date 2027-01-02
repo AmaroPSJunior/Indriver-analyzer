@@ -18,7 +18,7 @@ assert.match(screen, /notesPrefs\.edit\(\)/);
 assert.match(screen, /InstalledReleaseNotes\.select/, 'Selecionar notas exclusivamente da versão instalada');
 assert.match(screen, /rememberOfficialRelease\(release\)/, 'Consulta oficial atualiza cache de notas sem produzir candidato de download');
 assert.match(screen, /getSharedPreferences\("installed_release_notes", MODE_PRIVATE\)/, 'Cache separado do download');
-assert.match(screen, /assets\.open\(InstalledReleaseNotes\.assetPath/, 'Fallback offline usa notas embutidas da versão exata');
+assert.match(screen, /readAssetText\(InstalledReleaseNotes\.assetPath/, 'Fallback offline usa notas embutidas da versão exata');
 assert.match(workflow, /cp .*release-notes\.md.*update-notes/, 'APK oficial deve embarcar as notas da própria versão');
 assert.match(workflow, /unzip -p .*assets\/update-notes\/.*\| cmp/, 'Conferir asset dentro do APK oficial');
 assert.match(screen, /Phase\.CURRENT, Phase\.CANCELLED -> "Verificar novamente"/, 'Versão atual não oferece download');
