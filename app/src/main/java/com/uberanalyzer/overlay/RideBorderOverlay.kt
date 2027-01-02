@@ -163,10 +163,10 @@ object RideBorderOverlay {
         }
     }
 
-    internal fun invalidateChangedRanks(affected: Set<BorderProjectionLedger.Identity>) {
+    internal fun reconcileRanks(expected: List<BorderProjectionLedger.Identity?>, captureAt: Long) {
         onMain {
             val service=ledgerOwner ?: return@onMain
-            applySnapshot(service,ledger.invalidateChangedRanks(affected,SystemClock.elapsedRealtime()),0L,0L)
+            applySnapshot(service,ledger.reconcileRanks(expected,captureAt,SystemClock.elapsedRealtime()),0L,0L)
         }
     }
 

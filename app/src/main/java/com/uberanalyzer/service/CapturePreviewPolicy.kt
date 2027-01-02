@@ -131,6 +131,9 @@ internal class CapturePreviewDedup {
  * renewed; missing/ambiguous proof never extends a deadline. */
 internal object VisualPresenceRefresh {
     data class State(val expiresAt: Long,val fresh: Boolean)
+    fun mergeFull(incoming: State, previous: State?, now: Long): State =
+        if (previous!=null && previous.expiresAt>now && previous.expiresAt>incoming.expiresAt) previous else incoming
+
     fun merge(previous: State, proposed: State?, now: Long): State {
         if (proposed==null || previous.expiresAt<=now || proposed.expiresAt<previous.expiresAt) return previous
         if (!proposed.fresh) return previous.copy(fresh=false)

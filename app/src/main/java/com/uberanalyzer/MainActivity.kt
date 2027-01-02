@@ -183,6 +183,26 @@ class MainActivity : ThemedActivity() {
             val visualOnly = intent?.getBooleanExtra("capture_visual_only", false) == true
             val capturePreview = intent?.getBooleanExtra("capture_preview", false) == true
             val reconciled = intent?.getBooleanExtra("capture_visual_reconciled", false) == true
+            if (capture>0L) {
+                val scope=intent?.getStringExtra("capture_presence_scope") ?: return
+                val window=intent?.getStringExtra("capture_window_scope") ?: return
+                if (scope!=currentVisualPresenceScope() ||
+                    capture<latestCaptureAt || capture==latestCaptureAt && captureGen<latestCaptureGeneration) return
+                val changedScope=scope!=latestVisualScope || window!=latestVisualWindow
+                val delta=intent?.getBooleanExtra("capture_presence_only",false)==true ||
+                    intent?.getBooleanExtra("fare_prune_only",false)==true || intent?.getBooleanExtra("direction_partial",false)==true
+                if (changedScope) {
+                    if (delta) return
+                    latestVisualScope=scope
+                    latestVisualWindow=window
+                    latestVisualPresenceAt=0L
+                    latestCapturedRoutes=emptyList()
+                    directionPendingCandidates=emptyList()
+                    directionPendingTarget=null
+                    latestRoutesDirectionFilterAddress=null
+                    regionGestureCaptureAt=0L
+                }
+            }
             if (intent?.getBooleanExtra("fare_prune_only", false) == true) {
                 // This is a removal-only delta, not a new or an empty capture. Recheck
                 // current settings and generation before touching the previous projection.
@@ -329,6 +349,12 @@ class MainActivity : ThemedActivity() {
                 }
             }
 
+            if (capture>0L) {
+                val merged=mergeIncomingVisualPresence(routesList)
+                routesList.clear()
+                routesList.addAll(merged)
+            }
+
             if (capturePreview && routesList.isEmpty() && !reconciled) return
             if (directionPending) {
                 // Retain only prior confirmed identities present in this fresh capture and order.
@@ -352,6 +378,7 @@ class MainActivity : ThemedActivity() {
             }
             // A verified empty result clears stale routes; transient, unverified reads do not.
             if (routesList.isEmpty() && verifiedTarget == null && !confirmedEmpty && !visualOnly && !reconciled) return
+            if (directionPartial && (verifiedTarget==null || verifiedTarget!=directionPendingTarget)) return
             if (directionPartial && verifiedTarget != null && verifiedTarget == directionPendingTarget) {
                 // An individual direction lookup can finish before the others.
                 // Pending does not refute still-present previously verified routes.
@@ -365,7 +392,8 @@ class MainActivity : ThemedActivity() {
                         RideSelection.Identity(item.getString("pickup"),item.getString("dropoff"),item.getDouble("price"))
                     }
                 }.getOrDefault(emptyList())
-                val ordered = RideSelection.mergeDirectionProgress(directionPendingCandidates,preferred,prior,evaluated,::identity)
+                val liveCandidates=directionPendingCandidates.filter { it.visualExpiresAt>android.os.SystemClock.elapsedRealtime() }
+                val ordered = RideSelection.mergeDirectionProgress(liveCandidates,preferred,prior,evaluated,::identity)
                     .map { it.copy(visualConfirmed=true) }
                 routesList.clear()
                 routesList.addAll(ordered)
@@ -408,6 +436,24 @@ class MainActivity : ThemedActivity() {
     }
 
     private var latestVisualPresenceAt=0L
+    private var latestVisualScope:String?=null
+    private var latestVisualWindow:String?=null
+
+    private fun mergeIncomingVisualPresence(rows: List<RouteData>): List<RouteData> {
+        val now=android.os.SystemClock.elapsedRealtime()
+        fun key(row: RouteData)=Triple(RideSelection.normalize(row.pickup),RideSelection.normalize(row.dropoff),
+            kotlin.math.round(row.price*100).toLong())
+        return rows.map { row ->
+            if (rows.count { key(it)==key(row) }!=1) return@map row
+            val prior=listOf(latestCapturedRoutes,directionPendingCandidates).mapNotNull { list->
+                list.singleOrNull { key(it)==key(row) }
+            }.maxByOrNull { it.visualExpiresAt } ?: return@map row
+            val merged=com.uberanalyzer.service.VisualPresenceRefresh.mergeFull(
+                com.uberanalyzer.service.VisualPresenceRefresh.State(row.visualExpiresAt,row.visualFresh),
+                com.uberanalyzer.service.VisualPresenceRefresh.State(prior.visualExpiresAt,prior.visualFresh),now)
+            row.copy(visualExpiresAt=merged.expiresAt,visualFresh=merged.fresh)
+        }.filter {it.visualExpiresAt>now}
+    }
 
     private fun refreshVisualPresence(json: String?, capture: Long) {
         val proofs = runCatching {
@@ -471,14 +517,6 @@ class MainActivity : ThemedActivity() {
         if (retained.size == latestCapturedRoutes.size) return
         // A timed-out visual identity is not a confirmed deletion or fresh gesture proof.
         latestCapturePreview = true
-        val firstExpired=latestCapturedRoutes.indexOfFirst { it.visualExpiresAt<=now }
-        val possiblyChanged=latestCapturedRoutes.drop(firstExpired).map { row ->
-            com.uberanalyzer.overlay.BorderProjectionLedger.Identity(
-                RideSelection.normalize(row.pickup),RideSelection.normalize(row.dropoff),kotlin.math.round(row.price*100).toLong())
-        }.toSet()
-        // Unknown tail expiry can change following map ranks. Hide only the
-        // affected old-colored markers until fresh, consistent geometry/rank.
-        com.uberanalyzer.overlay.RideBorderOverlay.invalidateChangedRanks(possiblyChanged)
         if (retained.isEmpty()) regionLastOfferAt = 0L
         displayRoutesOnMap(retained, allowCached = false)
     }
@@ -2260,6 +2298,14 @@ class MainActivity : ThemedActivity() {
         if (evidence.isNotEmpty()) service.requestRegionDismiss(session, regionGestureCaptureAt, evidence)
     }
 
+    private fun reconcileVisibleRanks(routes: List<RouteData>) {
+        val identities=routes.map { row ->
+            com.uberanalyzer.overlay.BorderProjectionLedger.Identity(
+                RideSelection.normalize(row.pickup),RideSelection.normalize(row.dropoff),kotlin.math.round(row.price*100).toLong())
+        }
+        com.uberanalyzer.overlay.RideBorderOverlay.reconcileRanks(identities,latestCaptureAt)
+    }
+
     private fun displayRoutesOnMap(routes: List<RouteData>, allowCached: Boolean = true) {
         val configuredMaximum = settingsManager.getMaxRoutes()
         val directionEnabled = settingsManager.getDestinationDirectionFilterEnabled()
@@ -2299,6 +2345,7 @@ class MainActivity : ThemedActivity() {
             regionProof = null
             regionProofSelection = null
             regionVisibleProofIds = emptySet()
+            reconcileVisibleRanks(limited)
             currentActiveRoutes = limited.toMutableList()
             unverifiedRegionRoutes = emptySet()
             renderCardsUi(limited, notifyProfit = !latestCaptureVisualOnly && !latestCapturePreview && !fareProjectionPending, skipIfUnchanged = true)
@@ -2339,6 +2386,7 @@ class MainActivity : ThemedActivity() {
         fun renderRegionCards(confirmed: List<RouteData>, waiting: Boolean) {
             if (displayedRegionStatus == (confirmed to waiting)) return
             displayedRegionStatus = confirmed to waiting
+            reconcileVisibleRanks(confirmed)
             currentActiveRoutes = confirmed.toMutableList()
             unverifiedRegionRoutes = emptySet()
             renderCardsUi(confirmed, notifyProfit = confirmed.isNotEmpty() && !regionEverAnnounced && !latestCapturePreview, skipIfUnchanged = confirmed.isNotEmpty())
@@ -2473,6 +2521,7 @@ class MainActivity : ThemedActivity() {
         regionProof = null
         regionProofSelection = null
         regionVisibleProofIds = emptySet()
+        reconcileVisibleRanks(emptyList())
         currentActiveRoutes = mutableListOf()
         lastRenderedCards = null
         unverifiedRegionRoutes = emptySet()

@@ -97,9 +97,26 @@ class BorderProjectionLedgerTest {
         val a=row("A",0);val b=row("B",1);val c=row("C",2)
         ledger.replace(scope,listOf(a,b,c),1000,1050)
         ledger.replace(scope,listOf(a,c),8000,8050)
-        val pruned=ledger.invalidateChangedRanks(setOf(b.identity!!,c.identity!!),9001)
+        val pruned=ledger.reconcileRanks(listOf(a.identity,c.identity),1000,9001)
         assertEquals(listOf(a.identity),pruned.markers.map { it.evidence.identity })
+        assertEquals(listOf(a.identity),ledger.replace(scope,listOf(a,c),8000,9050).markers.map { it.evidence.identity })
         val reordered=ledger.replace(scope,listOf(a,c.copy(slot=1)),9100,9150)
         assertEquals(listOf(0,1),reordered.markers.map { it.slot })
+    }
+
+    @Test fun farePruneAndDirectionNegativeRemoveOnlyIncorrectCurrentRanks() {
+        val ledger=BorderProjectionLedger()
+        val a=row("A",0);val b=row("B",1);val c=row("C",2)
+        ledger.replace(scope,listOf(a,b,c),1000,1050)
+        // A is rejected asynchronously: B/C will use slots 0/1 immediately.
+        assertTrue(ledger.reconcileRanks(listOf(b.identity,c.identity),1000,1500).markers.isEmpty())
+        // A stale same-capture overlay must not restore the wrong ranks.
+        assertTrue(ledger.replace(scope,listOf(a,b,c),1000,1550).markers.isEmpty())
+        val correct=ledger.replace(scope,listOf(b.copy(slot=0),c.copy(slot=1)),1600,1650)
+        assertEquals(listOf(0,1),correct.markers.map { it.slot })
+        // A correct current overlay published before the map must be preserved.
+        assertEquals(correct.markers,ledger.reconcileRanks(listOf(b.identity,c.identity),1600,1700).markers)
+        // Region proof can exclude just the trailing slot without changing B's color.
+        assertEquals(listOf(b.identity),ledger.reconcileRanks(listOf(b.identity),1600,1750).markers.map { it.evidence.identity })
     }
 }

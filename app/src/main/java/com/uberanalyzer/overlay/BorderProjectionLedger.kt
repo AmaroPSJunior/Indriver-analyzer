@@ -17,17 +17,25 @@ internal class BorderProjectionLedger(private val ttlMs: Long = 4500L) {
     private var scope: Scope? = null
     private var latestObservationAt = 0L
     private var markers: List<Marker> = emptyList()
+    private var rankProofAt=0L
+    private var rankProjectionAt=0L
+    private var ranks: List<Identity?>?=null
 
     fun snapshot() = Snapshot(scope, markers.toList())
 
     fun replace(current: Scope, rows: List<Evidence>, observedAt: Long, now: Long): Snapshot {
         if (!fresh(observedAt, now)) return expire(now)
+        if (scope!=current) {
+            ranks=null
+            rankProofAt=0L
+            rankProjectionAt=0L
+        }
         scope = current
         latestObservationAt = observedAt
         markers = rows.mapNotNull { row ->
             val slot = row.slot ?: return@mapNotNull null
             if (slot < 0 || !row.box.valid() || !row.box.intersects(current.bounds)) null
-            else Marker(row, slot, observedAt + ttlMs)
+            else Marker(row, slot, observedAt + ttlMs).takeIf { matchesRank(it,observedAt) }
         }
         return expire(now)
     }
@@ -41,6 +49,9 @@ internal class BorderProjectionLedger(private val ttlMs: Long = 4500L) {
         if (scope != current) {
             latestObservationAt = observedAt
             scope = current
+            ranks=null
+            rankProofAt=0L
+            rankProjectionAt=0L
             markers = emptyList()
             return snapshot()
         }
@@ -62,7 +73,7 @@ internal class BorderProjectionLedger(private val ttlMs: Long = 4500L) {
             val sameRank = if (evidence.slot != null) evidence.slot == old.slot
                 else evidence.originalRow != null && evidence.originalRow == old.evidence.originalRow
             if (!sameRank) null
-            else Marker(evidence.copy(slot = old.slot), old.slot, observedAt + ttlMs)
+            else Marker(evidence.copy(slot = old.slot), old.slot, observedAt + ttlMs).takeIf { matchesRank(it,observedAt) }
         }
         // During an async filter, a departed preceding accepted slot can
         // change the colors of later survivors. Without the new map projection
@@ -83,9 +94,25 @@ internal class BorderProjectionLedger(private val ttlMs: Long = 4500L) {
         return snapshot()
     }
 
-    fun invalidateChangedRanks(affected: Set<Identity>, now: Long): Snapshot {
-        markers=markers.filter { it.evidence.identity !in affected }
-        latestObservationAt=maxOf(latestObservationAt,now)
+    private fun matchesRank(marker: Marker, observedAt: Long): Boolean {
+        val expected=ranks ?: return true
+        if (observedAt>rankProofAt) return true
+        val id=marker.evidence.identity ?: return false
+        return expected.count { it==id }==1 && expected.getOrNull(marker.slot)==id
+    }
+
+    /** UI may publish an independent fare/direction/region decision before
+     * the next original reading. Keep prior or newly correct geometry only if
+     * its actual painted slot agrees with the visible map. */
+    fun reconcileRanks(expected: List<Identity?>, projectionAt: Long, now: Long): Snapshot {
+        if (projectionAt<rankProjectionAt) return expire(now)
+        rankProjectionAt=projectionAt
+        rankProofAt=maxOf(projectionAt,latestObservationAt)
+        ranks=expected.toList()
+        markers=markers.filter { marker ->
+            val id=marker.evidence.identity
+            id!=null && expected.count { it==id }==1 && expected.getOrNull(marker.slot)==id
+        }
         return expire(now)
     }
 
@@ -97,6 +124,9 @@ internal class BorderProjectionLedger(private val ttlMs: Long = 4500L) {
 
     fun clear(at: Long): Snapshot {
         scope = null
+        ranks=null
+        rankProofAt=0L
+        rankProjectionAt=0L
         markers = emptyList()
         latestObservationAt = maxOf(latestObservationAt, at)
         return snapshot()

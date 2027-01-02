@@ -138,4 +138,19 @@ class RideVisualQueueTest {
         assertFalse(ui[RideVisualQueue.key(b)]!!.fresh)
         assertEquals(20000L,ui[RideVisualQueue.key(c)]!!.expiresAt)
     }
+
+    @Test fun olderOcrCannotShortenHeartbeatAndScopeChangeCannotRenewOldRows() {
+        val previous=VisualPresenceRefresh.State(12000,true)
+        val older=VisualPresenceRefresh.State(10000,false)
+        assertEquals(previous,VisualPresenceRefresh.mergeFull(older,previous,4000))
+        assertEquals(older,VisualPresenceRefresh.mergeFull(older,null,4000))
+        assertEquals(older,VisualPresenceRefresh.mergeFull(older,previous,12001))
+        val queue=RideVisualQueue<Pair<String,String>>()
+        queue.observe("window" to "filter-1",abc,true,1000)
+        val changed=queue.observe("window" to "filter-2",listOf(a),false,4000)
+        assertEquals(listOf("A"),changed.rows.map {it.id})
+        assertNull(changed.deadlines[RideVisualQueue.key(b)])
+        val newWindow=queue.observe("window-2" to "filter-2",listOf(c),false,5000)
+        assertTrue(newWindow.rows.isEmpty()) // no proved first slot in new window
+    }
 }
