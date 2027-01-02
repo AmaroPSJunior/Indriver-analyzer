@@ -20,7 +20,7 @@ assert.match(probe,/PositionedCardVisualProof\.reprove\(witnesses,fresh\.groups,
 assert.match(probe,/previewActionGate\.invalidate\(fresh\.at\)[\s\S]*?recentActionable=false[\s\S]*?publishCapturePreview/);
 assert.doesNotMatch(probe,/previewActionGate\.admit|performSwipeHideItem|processInDriverRides\(/);
 const publish=service.slice(service.indexOf('private fun publishCapturePreview('),service.indexOf('private fun normalizedDirectionKeys('));
-assert.match(publish,/RideBorderOverlay\.mergePartial\(this, visible, rides/);
+assert.match(publish,/RideBorderOverlay\.mergePartial\(this, visible, currentRows/);
 assert.doesNotMatch(publish,/RideBorderOverlay\.show\(/);
 const commit=service.slice(service.indexOf('private fun publishScan('),service.indexOf('private fun finishScan('));
 assert.match(commit,/if \(!currentPresenceConfirmed\)[\s\S]*?RideBorderOverlay\.mergePartial/);

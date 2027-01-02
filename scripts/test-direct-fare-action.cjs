@@ -25,7 +25,7 @@ assert.match(direct, /directFareCycle\.mayAttemptDirect\(\)/);
 assert.match(direct, /directFareCycle\.requireProjection\(\)/);
 assert.match(direct, /FareDismissEvidence\.completePrefix\(verified\)/);
 const publish = service.slice(service.indexOf('private fun publishScan('), service.indexOf('private fun finishScan('));
-assert.match(publish, /directFareCycle\.onProjection\(actionable && \(confirmedEmpty \|\| projected && canPublishProvisional\(settings\)\)\)/);
+assert.match(publish, /directFareCycle\.onProjection\(canAct && \(confirmedEmpty \|\| projected && canPublishProvisional\(settings\)\)\)/);
 assert.match(service, /sendEmptyProjection\(\)[\s\S]*?directFareCycle\.onProjection\(true\)/);
 assert.match(service, /directionFilterVerified = true,[\s\S]*?directFareCycle\.onProjection\(projected && recentActionable && !RegionDismissSession\.needsVisualScan/);
 console.log('Direct fare alternates with full projection; absent node badges back off: PASS');

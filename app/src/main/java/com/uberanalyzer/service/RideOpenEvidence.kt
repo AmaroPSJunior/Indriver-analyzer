@@ -46,6 +46,54 @@ internal object RideOpenEvidence {
         "confirmar oferta", "enviar oferta", "faca sua oferta", "digite sua oferta",
         "proposta enviada", "aguardando resposta do passageiro", "corrida em andamento", "cancelar corrida")
 
+    /** This classifier gates the roster, not just tap authorization. Empty
+     * text on another screen or a loading UI never becomes an empty list.
+     * A known bottom navigation needs corroborating labels, not a lone word. */
+    fun isListTabLabel(text:String):Boolean = RideSelection.normalize(text) in
+        setOf("pedidos de viagem","pedidos de corrida","minhas corridas","solicitacoes de viagem")
+    private fun loading(labels:List<String>)=labels.any{it=="carregando" || it=="aguarde" ||
+        it.startsWith("buscando corridas") || it.startsWith("buscando viagens") || it.startsWith("buscando solicitacoes")}
+    fun emptyMarker(lines:List<RideCardLayout.Line>,rides:List<InDriverRide>):Boolean=
+        !loading(lines.map{RideSelection.normalize(it.text)}) &&
+            CaptureEmptyPolicy.confirmed(lines.joinToString("\n"){it.text},rides.size)
+    fun screenContext(lines:List<RideCardLayout.Line>,rides:List<InDriverRide>,
+        listTabSelected:Boolean=false):LogicalListSession.Context {
+        val labels=lines.map{RideSelection.normalize(it.text)}
+        if(labels.any{label->detailLabels.any{" $label ".contains(" $it ")} })
+            return LogicalListSession.Context.DETAIL_OR_MODAL
+        fun header(label:String)=listHeaders.any{h->label==h || label.startsWith("$h ") &&
+            label.substringAfter("$h ").all(Char::isDigit)}
+        val navigation=labels.any(::isListTabLabel) &&
+            labels.count{it in setOf("demanda","desempenho","ganhos","perfil")}>=1
+        val loading=loading(labels)
+        val explicitEmpty=CaptureEmptyPolicy.confirmed(lines.joinToString("\n"){it.text},rides.size)
+        val emptyTop=lines.filter{CaptureEmptyPolicy.confirmed(it.text,0)}.minOfOrNull{it.top}
+        val headerBeforeEmpty=emptyTop!=null && lines.any{header(RideSelection.normalize(it.text)) && it.bottom<=emptyTop}
+        val selectedNavigation=listTabSelected && navigation
+        if(explicitEmpty && (headerBeforeEmpty || selectedNavigation) && !loading) return LogicalListSession.Context.EMPTY_LIST
+        if(loading) return LogicalListSession.Context.UNKNOWN
+        val cardFooter=selectedNavigation && RideCardLayout.group(lines).any{indices->
+            RideCardLayout.offerAgeFooter(indices.map(lines::get))!=null}
+        if(listContext(lines,rides) || cardFooter && rides.any{RideVisualQueue.key(it)!=null && RideVisualQueue.hasPosition(it)})
+            return LogicalListSession.Context.LIST
+        return LogicalListSession.Context.UNKNOWN
+    }
+
+    fun combinedContext(first:LogicalListSession.Context,second:LogicalListSession.Context,
+        firstAvailable:Boolean=true,secondAvailable:Boolean=true,
+        firstEmptyMarker:Boolean=false,secondEmptyMarker:Boolean=false):LogicalListSession.Context {
+        val modes=listOf(first,second)
+        return when {
+            LogicalListSession.Context.DETAIL_OR_MODAL in modes -> LogicalListSession.Context.DETAIL_OR_MODAL
+            LogicalListSession.Context.EMPTY_LIST in modes && LogicalListSession.Context.LIST in modes -> LogicalListSession.Context.UNKNOWN
+            LogicalListSession.Context.LIST in modes -> LogicalListSession.Context.LIST
+            first==LogicalListSession.Context.EMPTY_LIST && (second==LogicalListSession.Context.EMPTY_LIST || !secondAvailable || secondEmptyMarker) ->
+                LogicalListSession.Context.EMPTY_LIST
+            second==LogicalListSession.Context.EMPTY_LIST && (!firstAvailable || firstEmptyMarker) -> LogicalListSession.Context.EMPTY_LIST
+            else -> LogicalListSession.Context.UNKNOWN
+        }
+    }
+
     /** A price on a detail/proposal screen is not a list-card gesture target.
      * Require a recognized list header before the first fare, or two separate
      * complete textual offers in a consistent list layout. */

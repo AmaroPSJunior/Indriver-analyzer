@@ -1,0 +1,3 @@
+- Mantém no mapa as corridas já analisadas durante abertura de detalhes, mudanças temporárias da janela e retorno à lista.
+- Sinaliza individualmente as rotas cuja presença ainda não foi reconfirmada e restaura contornos somente com prova atual de cada cartão.
+- Separa lista realmente vazia de filtros ou leituras incompletas, evitando zerar a projeção sem evidência da mudança.
