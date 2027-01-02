@@ -1,0 +1,2 @@
+- O atualizador mostra as novidades da versão instalada mesmo quando não há uma atualização disponível, inclusive sem internet quando as notas estão salvas no aplicativo.
+- O histórico rolável reúne as novidades da versão instalada e de até nove versões anteriores, inclusive off-line.

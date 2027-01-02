@@ -73,11 +73,28 @@ jobs:
           node scripts/test-release-notes-ui.cjs
           node scripts/test-release-notes.cjs
 
-      - name: Generate curated release notes
-        run: node scripts/release-notes.cjs "$BUILD_NUMBER" > "$RUNNER_TEMP/release-notes.md"
+      - name: Generate curated release notes and version history
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node scripts/release-notes.cjs "$BUILD_NUMBER" > "$RUNNER_TEMP/release-notes.md"
+          mkdir -p app/src/main/assets/update-notes
+          cp "$RUNNER_TEMP/release-notes.md" "app/src/main/assets/update-notes/$BUILD_NUMBER.md"
+          curl --fail --silent --show-error --retry 3 --max-time 30 \
+            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/releases?per_page=100" > "$RUNNER_TEMP/history-releases.json"
+          node scripts/release-history.cjs "$BUILD_NUMBER" "$RUNNER_TEMP/release-notes.md" "$RUNNER_TEMP/history-releases.json" > "$RUNNER_TEMP/release-history.json"
+          node -e 'const h=require(process.argv[1]);if(h.releases.length !== 10) throw new Error("Histórico oficial incompleto")' "$RUNNER_TEMP/release-history.json"
+          cp "$RUNNER_TEMP/release-history.json" "app/src/main/assets/update-notes/$BUILD_NUMBER.history.json"
 
       - name: Build with Gradle
         run: gradle testDebugUnitTest assembleDebug -PbuildNumber="$BUILD_NUMBER"
+
+      - name: Verify embedded installed-version notes and history
+        run: |
+          unzip -p app/build/outputs/apk/debug/app-debug.apk "assets/update-notes/$BUILD_NUMBER.md" | cmp - "$RUNNER_TEMP/release-notes.md"
+          unzip -p app/build/outputs/apk/debug/app-debug.apk "assets/update-notes/$BUILD_NUMBER.history.json" | cmp - "$RUNNER_TEMP/release-history.json"
+          unzip -p app/build/outputs/apk/debug/app-debug.apk "assets/update-notes/backfill.json" | cmp - app/src/main/assets/update-notes/backfill.json
 
       - name: Verify APK signature and identity
         run: |
