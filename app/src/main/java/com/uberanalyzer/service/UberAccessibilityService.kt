@@ -1371,7 +1371,7 @@ class UberAccessibilityService : AccessibilityService() {
         val projection = visualQueue.observe(visualScope, if (positions) currentRows else emptyList(),
             complete = projectionComplete && canAct, observedAt = observedAt,
             confirmedEmpty = actualEmpty, sourceComplete = canAct && positions,tailCoverage=if(canAct) tailCoverage else null,
-            viewportChanged=viewportChanged)
+            viewportChanged=viewportChanged,completeCaptureId=capture.token.generation)
         if(projection.complete) {
             visualProjectionPositionEpoch=positionViewportEpoch
             stableViewportRows=projection.rows.toList()

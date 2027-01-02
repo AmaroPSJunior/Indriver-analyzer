@@ -145,13 +145,68 @@ class LogicalListSessionReplayTest {
         assertEquals(2,p.latest.confirmed.size)
         assertEquals(1L,p.session.epoch)
     }
+    private fun shifted(id:String,i:Int,delta:Int=40)=row(id,i).let{r->r.copy(
+        screenRowY=r.screenRowY!!+delta,screenPriceTop=r.screenPriceTop!!+delta,
+        screenPriceBottom=r.screenPriceBottom!!+delta,screenCardTop=r.screenCardTop!!+delta,
+        screenCardBottom=r.screenCardBottom!!+delta)}
+    @Test fun changedWholeRosterAfterRebindNeedsTwoDifferentCompleteCapturesNotOldCoordinates() {
+        val q=RideVisualQueue<Long>()
+        q.observe(1,rows,true,1000)
+        q.rebindPhysical(2000)
+        val current=listOf(shifted("C",0),shifted("D",1))
+        assertEquals(listOf("A","B"),q.observe(1,current,true,2100,sourceComplete=true,completeCaptureId=11).rows.map{it.id})
+        assertEquals(listOf("A","B"),q.observe(1,current,true,2600,sourceComplete=true,completeCaptureId=11).rows.map{it.id})
+        assertEquals(listOf("C","D"),q.observe(1,current,true,2700,sourceComplete=true,completeCaptureId=12).rows.map{it.id})
+        assertTrue(q.confirmCurrent(1,current,2700))
+    }
+    @Test fun changedSecondCardAfterRebindKeepsFirstAndDoesNotNeedOldPhysicalPosition() {
+        val q=RideVisualQueue<Long>()
+        q.observe(1,rows,true,1000)
+        q.rebindPhysical(2000)
+        val current=listOf(shifted("A",0),shifted("D",1))
+        val first=q.observe(1,current,true,2100,sourceComplete=true,completeCaptureId=11)
+        assertEquals(listOf("A","B"),first.rows.map{it.id})
+        assertEquals(setOf(RideVisualQueue.key(current[0])),first.present)
+        val second=q.observe(1,current,true,2600,sourceComplete=true,completeCaptureId=12)
+        assertEquals(listOf("A","D"),second.rows.map{it.id})
+        assertEquals(current.map{it.screenRowY},second.rows.map{it.screenRowY})
+    }
+    @Test fun partialReadsCannotReplaceRosterAndShorterProvedPrefixKeepsUnknownSuffix() {
+        val q=RideVisualQueue<Long>()
+        q.observe(1,rows+c,true,1000)
+        q.rebindPhysical(2000)
+        val current=listOf(shifted("A",0),shifted("D",1))
+        repeat(3){i->assertEquals(listOf("A","B","C"),q.observe(1,current,false,2100+i*500L,
+            sourceComplete=false).rows.map{it.id})}
+        q.observe(1,current,true,4000,sourceComplete=true,completeCaptureId=11)
+        val second=q.observe(1,current,true,4500,sourceComplete=true,completeCaptureId=12)
+        assertEquals(listOf("A","D","C"),second.rows.map{it.id})
+        assertEquals(setOf(RideVisualQueue.key(current[0]),RideVisualQueue.key(current[1])),second.present)
+        assertTrue(VisualPresenceRefresh.presenceUncertain(true,second.deadlines.getValue(RideVisualQueue.key(c)!!),4500))
+        assertFalse(q.confirmCurrent(1,current,4500))
+    }
+    @Test fun rebindShorterChangedRosterNeedsPositiveWholeCollectionToRemoveHistoricalTail() {
+        val q=RideVisualQueue<Long>()
+        q.observe(1,rows+c,true,1000)
+        q.rebindPhysical(2000)
+        val current=listOf(shifted("D",0),shifted("E",1))
+        val items=current.mapIndexed{i,r->RideVisualQueue.CollectionEvidence.Item(i,1,0,1,
+            RideVisualQueue.CollectionEvidence.Box(0,r.screenCardTop!!,400,r.screenCardBottom!!))}
+        val proof=RideVisualQueue.CollectionEvidence("synthetic:list",2,RideVisualQueue.CollectionEvidence.Box(0,0,400,700),items,false)
+        val lines=current.map{r->Line("R$ 30",20,r.screenPriceTop!!,80,r.screenPriceBottom!!)}
+        val coverage=RideVisualQueue.TailCoverage(0,700,lines,lines,10,proof)
+        q.observe(1,current,true,2100,sourceComplete=true,tailCoverage=coverage,completeCaptureId=10)
+        val final=q.observe(1,current,true,2600,sourceComplete=true,tailCoverage=coverage.copy(captureId=11),completeCaptureId=11)
+        assertEquals(listOf("D","E"),final.rows.map{it.id})
+        assertTrue(final.complete)
+    }
     @Test fun syntheticTimelineFromScopeTransitionsRetainsPreparedRouteLayers() {
         val p=Replay()
         val trace=JSONArray()
         fun emit(t:Long,reason:String) {
             val data=JSONArray()
             for(r in p.latest.rows){
-                val idx=listOf(a,b,c).indexOfFirst{RideVisualQueue.key(it)==RideVisualQueue.key(r)}
+                val idx=listOf(a,b,c,row("D",1)).indexOfFirst{RideVisualQueue.key(it)==RideVisualQueue.key(r)}
                 val lat=-23.4-idx*.01
                 data.put(JSONObject().put("pickup",r.pickupAddress).put("dropoff",r.dropoffAddress).put("price",r.price)
                     .put("pLat",lat).put("pLng",-46.4).put("dLat",lat-.005).put("dLng",-46.405))
@@ -168,7 +223,10 @@ class LogicalListSessionReplayTest {
             p.read(Physical(t.toInt()),unknown,emptyList(),false,t);emit(t,"transition")
             p.read(Physical(t.toInt()+1),list,rows,true,t+1000);emit(t+1000,"return")
         }
-        p.read(Physical(71001),LogicalListSession.Context.EMPTY_LIST,emptyList(),true,78000);emit(78000,"confirmed-list-empty")
+        val replacement=listOf(shifted("C",0),shifted("D",1))
+        p.read(Physical(76000),list,replacement,true,76000);emit(76000,"new-roster-pending")
+        p.read(Physical(76000),list,replacement,true,76500);emit(76500,"new-roster-confirmed")
+        p.read(Physical(76000),LogicalListSession.Context.EMPTY_LIST,emptyList(),true,78000);emit(78000,"confirmed-list-empty")
         println("LOGICAL_SESSION_TRACE:"+trace.toString())
     }
 }

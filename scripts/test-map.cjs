@@ -567,7 +567,8 @@ async function nativeLogicalSessionReplay() {
     context.updateMultiRouteMap('[]');
     delayRoute=[];
     const lineFor=lat=>[...activeOverlays].find(l=>l.kind==='line' && Math.abs((l.latlngs?.[0]?.[0]??0)-lat)<.000001);
-    const lats=[-23.4,-23.41], initial=[];
+    const lats=[-23.4,-23.41], replacementLats=[-23.42,-23.43], initial=[];
+    let replaced=false;
     for(const frame of trace) {
         context.updateMultiRouteMap(JSON.stringify(frame.map));
         context.setUncertainRidePresence(frame.map.slice(frame.physicalProved).map(r=>[r.pickup,r.dropoff,r.price]));
@@ -581,22 +582,32 @@ async function nativeLogicalSessionReplay() {
             lats.forEach(lat=>initial.push(lineFor(lat)));
             assert(initial.every(Boolean));
         }
-        if(frame.reason==='confirmed-list-empty') {
-            assert(lats.every(lat=>!lineFor(lat)));
+        if(frame.reason==='new-roster-confirmed') {
+            replaced=true;
+            assert(lats.every(lat=>!lineFor(lat)),'positively replaced old roster must retire');
+            assert.equal(delayRoute.length,4,'only two genuinely new routes need geometry');
+            delayRoute[2]({json:async()=>({routes:[{geometry:{coordinates:[[-46.4,replacementLats[0]],[-46.405,replacementLats[0]-.005]]}}]})});
+            await flush(); assert(lineFor(replacementLats[0])); assert(!lineFor(replacementLats[1]));
+            delayRoute[3]({json:async()=>({routes:[{geometry:{coordinates:[[-46.4,replacementLats[1]],[-46.405,replacementLats[1]-.005]]}}]})});
+            await flush(); assert(replacementLats.every(lat=>lineFor(lat)));
+            assert.equal(frame.confirmed,2);
+        } else if(frame.reason==='confirmed-list-empty') {
+            assert([...lats,...replacementLats].every(lat=>!lineFor(lat)));
             assert.equal(frame.confirmed,0);
         } else {
             assert.equal(frame.confirmed,2);
             lats.forEach((lat,i)=>assert.strictEqual(lineFor(lat),initial[i],frame.reason+' removed or rebuilt ride '+i));
         }
-        assert.equal(delayRoute.length,2,'physical/window lifecycle transition must not restart route requests');
+        assert.equal(delayRoute.length,replaced?4:2,'physical/window lifecycle transition must not restart route requests');
     }
     assert(trace.some(f=>f.reason==='detail'));
     assert(trace.some(f=>f.reason==='physical-resize-unknown'));
     assert(trace.some(f=>f.reason==='partial-return'));
+    assert(trace.some(f=>f.reason==='new-roster-pending') && replaced);
     context.setUncertainRidePresence([]);
     context.updateMultiRouteMap('[]');
     delayRoute=null;
-    console.log('Native synthetic logical session: modal/resize/unknown/return preserve prepared layers; explicit list empty removes them.');
+    console.log('Native synthetic logical session: modal/resize/unknown/return preserve prepared layers; two distinct current proofs replace genuinely new roster, and explicit list empty removes it.');
 }
 
 selectionTests().then(viewportTests).then(regionTests).then(strictGeometryTests).then(strictBatchTests).then(immediateRegionProjectionTests).then(independentRouteTests).then(nativeOfferAgeReplay).then(nativeSwipeIsolationReplay).then(nativeLogicalSessionReplay).catch(error => { console.error(error); process.exitCode = 1; });

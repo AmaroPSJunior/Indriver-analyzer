@@ -23,11 +23,15 @@ internal class RideVisualQueue<S>(private val ttlMs: Long = 5000L, private val c
         val firstProofAt:Long=seenAt)
     private var physicalRebindKeys=emptySet<Key>()
     private var physicalRebindAt=0L
+    private data class RebindCandidate(val rows:List<InDriverRide>,val at:Long,val captureId:Long,
+        val collectionId:String?)
+    private var rebindCandidate:RebindCandidate?=null
     /** A modal/window/resize invalidates stored physical proof, not identities.
      * Subsequent original card observations bind each current box individually. */
     fun rebindPhysical(at:Long) {
         physicalRebindAt=at
         physicalRebindKeys=entries.mapNotNull{key(it.ride)}.toSet()
+        rebindCandidate=null
         replacementCandidate=emptyList()
         tailCandidate=emptyList()
         tailRows=emptyList()
@@ -78,6 +82,7 @@ internal class RideVisualQueue<S>(private val ttlMs: Long = 5000L, private val c
         scope=null
         entries=emptyList()
         physicalRebindKeys=emptySet()
+        rebindCandidate=null
         latestRows=emptyList()
         replacementCandidate=emptyList()
         tailCandidate=emptyList()
@@ -176,7 +181,7 @@ internal class RideVisualQueue<S>(private val ttlMs: Long = 5000L, private val c
     fun observe(current: S, rows: List<InDriverRide>, complete: Boolean,
         observedAt: Long, confirmedEmpty: Boolean = false, sourceComplete: Boolean = false,
         observedMembership: Set<Key> = emptySet(), tailCoverage:TailCoverage? = null,
-        viewportChanged: Boolean = false): Snapshot {
+        viewportChanged: Boolean = false,completeCaptureId:Long=observedAt): Snapshot {
         if (observedAt<=0) return snapshot(emptySet(),false)
         if (observedAt<latestAt) {
             // A newer independent probe can repeat the same list while OCR
@@ -185,17 +190,18 @@ internal class RideVisualQueue<S>(private val ttlMs: Long = 5000L, private val c
             if (!complete || observedAt<lastMembershipAt || current!=scope || rows.size!=latestRows.size ||
                 rows.zip(latestRows).any { (a,b) -> key(a)!=key(b) || !samePosition(a,b) })
                 return snapshot(emptySet(),false)
-            return applyObservation(current, latestRows, complete, latestAt, confirmedEmpty, false, emptySet(),null,false)
+            return applyObservation(current, latestRows, complete, latestAt, confirmedEmpty, false, emptySet(),null,false,completeCaptureId)
         }
-        return applyObservation(current,rows,complete,observedAt,confirmedEmpty,sourceComplete,observedMembership,tailCoverage,viewportChanged)
+        return applyObservation(current,rows,complete,observedAt,confirmedEmpty,sourceComplete,observedMembership,tailCoverage,viewportChanged,completeCaptureId)
     }
 
     private fun applyObservation(current: S, rows: List<InDriverRide>, complete: Boolean,
-        observedAt: Long, confirmedEmpty: Boolean, sourceComplete: Boolean, observedMembership: Set<Key>, tailCoverage:TailCoverage?,viewportChanged:Boolean): Snapshot {
+        observedAt: Long, confirmedEmpty: Boolean, sourceComplete: Boolean, observedMembership: Set<Key>, tailCoverage:TailCoverage?,viewportChanged:Boolean,completeCaptureId:Long): Snapshot {
         if (current!=scope) {
             scope=current
             entries=emptyList()
             physicalRebindKeys=emptySet()
+            rebindCandidate=null
             replacementCandidate=emptyList()
             tailCandidate=emptyList()
             tailRows=emptyList()
@@ -219,6 +225,7 @@ internal class RideVisualQueue<S>(private val ttlMs: Long = 5000L, private val c
         if (confirmedEmpty && complete && rows.isEmpty()) {
             entries=emptyList()
             physicalRebindKeys=emptySet()
+            rebindCandidate=null
             replacementCandidate=emptyList()
             tailCandidate=emptyList()
             tailRows=emptyList()
@@ -228,6 +235,50 @@ internal class RideVisualQueue<S>(private val ttlMs: Long = 5000L, private val c
 
         val keys=rows.map(::key)
         val previous=entries.map { key(it.ride) }
+        // After rebind the OLD boxes have no evidentiary value. Two distinct
+        // current complete positioned reads can establish new occupied slots
+        // without requiring the previous physical coordinates. A shorter read
+        // cannot establish an empty tail unless current native collection
+        // structure positively covers the entire list.
+        val departed=entries.filter{it.confirmed && key(it.ride) !in keys}
+        val currentEndpoints=rows.flatMap{listOf(RideSelection.normalize(it.pickupAddress),RideSelection.normalize(it.dropoffAddress))}.toSet()
+        val departedEndpoints=departed.flatMap{listOf(RideSelection.normalize(it.ride.pickupAddress),
+            RideSelection.normalize(it.ride.dropoffAddress))}.toSet()-currentEndpoints
+        val coverageLines=tailCoverage?.let{it.ocr+it.nodes}.orEmpty()
+        val contradictory=coverageLines.any{line->val text=RideSelection.normalize(line.text)
+            text in departedEndpoints || text=="carregando" || text=="aguarde" || text.startsWith("buscando corridas") ||
+                text.startsWith("buscando viagens") || text.startsWith("buscando solicitacoes")}
+        val collectionId=tailCoverage?.collection?.takeIf{!contradictory && it.matches(rows) &&
+            tailCoverage.nodes.isNotEmpty() && it.bounds.top>=tailCoverage.top && it.bounds.bottom<=tailCoverage.bottom}?.resourceId
+        val currentComplete=sourceComplete && !contradictory && coherent(rows) && (complete || collectionId!=null)
+        val precedingRebind=rebindCandidate
+        val sameRebind=precedingRebind!=null && precedingRebind.rows.size==rows.size &&
+            rows.zip(precedingRebind.rows).all{(a,b)->key(a)==key(b) && samePosition(a,b)}
+        val twoCurrentRebindProofs=physicalRebindKeys.isNotEmpty() && currentComplete && sameRebind &&
+            precedingRebind!!.captureId!=completeCaptureId && observedAt-precedingRebind.at>=350L
+        val structuralClosure=twoCurrentRebindProofs && collectionId!=null &&
+            precedingRebind?.collectionId==collectionId
+        if(physicalRebindKeys.isNotEmpty() && currentComplete) {
+            if(!sameRebind || precedingRebind?.collectionId!=collectionId)
+                rebindCandidate=RebindCandidate(rows.toList(),observedAt,completeCaptureId,collectionId)
+        } else if(precedingRebind!=null && rows.any{row->
+                precedingRebind.rows.none{key(it)==key(row) && samePosition(it,row)}}) rebindCandidate=null
+        val rebindFull=twoCurrentRebindProofs && (rows.size>=entries.size || structuralClosure)
+        val rebindPrefix=twoCurrentRebindProofs && !rebindFull && rows.size<entries.size &&
+            rows.withIndex().all{(i,row)->val oldIndex=previous.indexOf(key(row));oldIndex<0 || oldIndex==i}
+        if(rebindPrefix) {
+            // Current prefix has positively proved its occupied slots. Keep
+            // the old unseen suffix as explicitly historical, not current.
+            val suffix=entries.drop(rows.size)
+            entries=rows.map{row->Entry(stableVisualRow(row,entries.singleOrNull{key(it.ride)==key(row)}),true,observedAt)}+suffix
+            physicalRebindKeys=physicalRebindKeys.intersect(suffix.mapNotNull{key(it.ride)}.toSet())
+            lastMembershipAt=observedAt
+            rebindCandidate=null
+            tailCandidate=emptyList()
+            tailRows=emptyList()
+            return snapshot(rows.indices.toSet(),false)
+        }
+
         // On devices with no complete accessibility tree, two separated
         // coherent original reads can prove a changed occupant (not just a
         // blank tail). The second read must reproduce the identity and box.
@@ -279,14 +330,15 @@ internal class RideVisualQueue<S>(private val ttlMs: Long = 5000L, private val c
             tailRows=emptyList()
         }
         if(tailConfirmed && witness?.kind?.startsWith("collection:")==true) accepted=true
-        if (viewportChanged && complete && coherent(rows)) accepted=true
-        if (accepted && departures.isNotEmpty() && !coversDepartures && !tailConfirmed && !viewportChanged) accepted=false
+        if (viewportChanged && complete && coherent(rows) || rebindFull) accepted=true
+        if (accepted && departures.isNotEmpty() && !coversDepartures && !tailConfirmed && !viewportChanged && !rebindFull) accepted=false
         if (accepted) {
             entries=rows.map { row->
                 val prior=entries.singleOrNull{key(it.ride)==key(row)}
                 Entry(stableVisualRow(row,prior),true,observedAt)
             }
             physicalRebindKeys=emptySet()
+            rebindCandidate=null
             lastMembershipAt=observedAt
             replacementCandidate=emptyList()
             tailCandidate=emptyList()

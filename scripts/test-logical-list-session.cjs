@@ -43,3 +43,7 @@ assert.match(monitor,/overlapWidth\*4L>=maxOf\(b.width\(\),before.bounds.width\(
 assert.match(service,/hints.selectedListTab=true/);
 assert.match(read('service/RideOpenEvidence.kt'),/listTabSelected && navigation/);
 assert.match(queue,/if\(k in physicalRebindKeys\) minOf\(deadline,physicalRebindAt\)/);
+
+assert.match(queue,/precedingRebind!!\.captureId!=completeCaptureId && observedAt-precedingRebind.at>=350L/);
+assert.match(definitive,/completeCaptureId=capture.token.generation/);
+assert.match(queue,/val rebindPrefix=twoCurrentRebindProofs/);
