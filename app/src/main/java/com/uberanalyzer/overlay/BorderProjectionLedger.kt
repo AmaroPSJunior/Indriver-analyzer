@@ -96,7 +96,7 @@ internal class BorderProjectionLedger(private val ttlMs: Long = 4500L) {
      * mentioned but unproved/moved identity explicitly loses its old box. */
     fun mergePartial(current: Scope, rows: List<Evidence>, expected: List<Identity?>?,
         mentioned: List<Identity>, observedAt: Long, invalidatedAt: Long, now: Long,
-        observedBoxes: List<Evidence> = rows): Snapshot {
+        observedBoxes: List<Evidence> = rows, graceDeadlineAt: Long = 0L): Snapshot {
         if (!fresh(observedAt, now) || observedAt<invalidatedAt) return expire(now)
         if (scope!=current) {
             markers=emptyList()
@@ -120,7 +120,12 @@ internal class BorderProjectionLedger(private val ttlMs: Long = 4500L) {
         val next=linkedMapOf<Int,Marker>()
         prior.forEach { old ->
             val identity=old.evidence.identity ?: return@forEach
-            if (old.expiresAt>now && old.expiresAt-ttlMs>=invalidatedAt &&
+            // A fixed, bounded recheck window is not a fresh proof.
+            // Retain only a previously positively positioned, uncontradicted
+            // marker until that window ends, with its original expiry.
+            val positionStillProved=old.expiresAt-ttlMs>=invalidatedAt
+            val awaitingFixedRecheck=graceDeadlineAt>now && invalidatedAt<graceDeadlineAt
+            if (old.expiresAt>now && (positionStillProved || awaitingFixedRecheck) &&
                 priorUnique[identity]?.size==1 && identity !in mentionedCounts &&
                 mentioned.none { it.pickup==identity.pickup && it.dropoff==identity.dropoff && it.cents!=identity.cents } &&
                 observedBoxes.none { it.identity!=identity && it.box.intersects(old.evidence.box) } &&
@@ -211,21 +216,26 @@ internal class OverlayPositionRecheck {
     companion object {
         // AccessibilityRecord initializes unspecified deltas to UNDEFINED (-1).
         // A one-pixel negative motion is indistinguishable, so recheck it.
+        const val GRACE_MS=500L
         fun hasReportedMovement(dx: Int, dy: Int): Boolean =
             dy != 0 && dy != -1 && dy != Int.MIN_VALUE && dy != Int.MAX_VALUE
     }
     private var requiredAt = 0L
+    private var fixedDeadlineAt=0L
     private var provenAt = 0L
     fun request(at: Long): Boolean {
         val schedule = requiredAt == 0L
+        if(schedule) fixedDeadlineAt=at+GRACE_MS
         requiredAt = maxOf(requiredAt, at)
         return schedule
     }
     fun proof(at: Long) { provenAt = maxOf(provenAt, at) }
     fun pending(): Boolean = requiredAt > 0L
+    fun graceDeadlineAt():Long = if(requiredAt>0L) fixedDeadlineAt else 0L
     fun takeRequiredAt(): Long {
         val at=requiredAt
         requiredAt=0L
+        fixedDeadlineAt=0L
         return at
     }
     /** The first deadline is fixed. One bounded current read may prove rows
@@ -239,7 +249,8 @@ internal class OverlayPositionRecheck {
     fun shouldClear(): Boolean {
         val at = requiredAt
         requiredAt = 0L
+        fixedDeadlineAt=0L
         return at > provenAt
     }
-    fun cancel() { requiredAt = 0L }
+    fun cancel() { requiredAt = 0L; fixedDeadlineAt=0L }
 }

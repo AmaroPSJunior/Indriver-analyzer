@@ -83,7 +83,7 @@ object RideBorderOverlay {
      * row, renew an omitted clock, or supply a gesture target. */
     fun mergePartial(service: AccessibilityService, rides: List<InDriverRide>, original: List<InDriverRide>,
         window: Rect, captureGeneration: Long, captureAt: Long, windowId: Int, filterKey: String,
-        invalidatedAt: Long, asyncFilter: Boolean) {
+        invalidatedAt: Long, asyncFilter: Boolean, graceDeadlineAt: Long = 0L) {
         onMain {
             selectOwner(service)
             val now=SystemClock.elapsedRealtime()
@@ -96,7 +96,7 @@ object RideBorderOverlay {
             }
             val rawBoxes=original.mapNotNull { evidence(it,null) }
             val ranks=if(asyncFilter) null else rides.map(::identity)
-            applySnapshot(service,ledger.mergePartial(scope,rows,ranks,mentioned,captureAt,invalidatedAt,now,rawBoxes),
+            applySnapshot(service,ledger.mergePartial(scope,rows,ranks,mentioned,captureAt,invalidatedAt,now,rawBoxes,graceDeadlineAt),
                 captureGeneration,captureAt)
         }
     }

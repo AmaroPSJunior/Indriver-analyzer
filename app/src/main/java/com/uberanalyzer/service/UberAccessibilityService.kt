@@ -317,21 +317,23 @@ class UberAccessibilityService : AccessibilityService() {
                         com.uberanalyzer.overlay.RideBorderOverlay.clear()
                     } else if (overlayPositionRecheck.request(now)) {
                         // A repeated event does not extend this safety deadline.
-                        scanHandler.postDelayed(overlayPositionDeadline, 500L)
+                        scanHandler.postDelayed(overlayPositionDeadline, com.uberanalyzer.overlay.OverlayPositionRecheck.GRACE_MS)
                     }
                 } else if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
                     val before = recentPhysicalWindow ?: visualProjectionWindow
                     if (before != null && findRideWindow(inDriveOnly = true, exactInDrive = true) != before) {
                         positionViewportEpoch++
                         nodeVisualProofs.clear()
+                        overlayPositionRecheck.cancel()
+                        scanHandler.removeCallbacks(overlayPositionDeadline)
                         com.uberanalyzer.overlay.RideBorderOverlay.clear()
                     } else if (overlayPositionRecheck.request(now)) {
-                        scanHandler.postDelayed(overlayPositionDeadline,500L)
+                        scanHandler.postDelayed(overlayPositionDeadline,com.uberanalyzer.overlay.OverlayPositionRecheck.GRACE_MS)
                     }
                 } else if (overlayPositionRecheck.request(now)) {
                     // Content changes can also reflow rows without reporting a
                     // scroll. Independently re-prove their current positions.
-                    scanHandler.postDelayed(overlayPositionDeadline,500L)
+                    scanHandler.postDelayed(overlayPositionDeadline,com.uberanalyzer.overlay.OverlayPositionRecheck.GRACE_MS)
                 }
             }
         }
@@ -711,7 +713,7 @@ class UberAccessibilityService : AccessibilityService() {
         val visible = if (asyncFilter) eligible else eligible.take(settings.getMaxRoutes())
         if (prefix.isNotEmpty()) overlayPositionRecheck.proof(observedAt)
         com.uberanalyzer.overlay.RideBorderOverlay.mergePartial(this, visible, rides, window.bounds, generation,
-            observedAt, window.id, overlayFilterScope(settings), positionInvalidatedAt, asyncFilter)
+            observedAt, window.id, overlayFilterScope(settings), positionInvalidatedAt, asyncFilter, overlayPositionRecheck.graceDeadlineAt())
     }
 
     /** This path deliberately does not update recentRides, gesture proofs, history,
@@ -735,7 +737,7 @@ class UberAccessibilityService : AccessibilityService() {
         val visible = visibleReadOnlyRows(projection.rows, settings)
         if (fromNodes) {
             com.uberanalyzer.overlay.RideBorderOverlay.mergePartial(this, visible, rides,
-                window.bounds, generation, observedAt, window.id, overlayFilterScope(settings), positionInvalidatedAt, direction || region)
+                window.bounds, generation, observedAt, window.id, overlayFilterScope(settings), positionInvalidatedAt, direction || region, overlayPositionRecheck.graceDeadlineAt())
         }
         // Membership is reconciled before comparing signatures or publishing.
         // A partial read never replaces a valid unrelated row.
@@ -1258,7 +1260,7 @@ class UberAccessibilityService : AccessibilityService() {
                 val asyncFilter=settings.getDestinationDirectionFilterEnabled() ||
                     RegionDismissSession.needsVisualScan || RegionDismissSession.active != null
                 com.uberanalyzer.overlay.RideBorderOverlay.mergePartial(this, visible, rides, window.bounds,
-                    capture.token.generation, observedAt, window.id, overlayFilterScope(settings), positionInvalidatedAt, asyncFilter)
+                    capture.token.generation, observedAt, window.id, overlayFilterScope(settings), positionInvalidatedAt, asyncFilter, overlayPositionRecheck.graceDeadlineAt())
             }
             sendReadOnlyProjection(projection, visible, settings, observedAt, capture.token.generation)
             startReadOnlyDirection(projection, settings)

@@ -16,7 +16,7 @@ const pending=service.slice(service.indexOf('private fun sendPendingDirectionPro
 assert.doesNotMatch(pending,/RideBorderOverlay\.clear\(\)/);
 assert.match(service,/if \(event\.eventType == AccessibilityEvent\.TYPE_VIEW_SCROLLED\) \{[\s\S]*?if \(moved\) \{[\s\S]*?RideBorderOverlay\.clear\(\)/);
 assert.match(service,/overlayPositionRecheck\.request\(now\)/);
-assert.match(service,/postDelayed\(overlayPositionDeadline, 500L\)/);
+assert.match(service,/postDelayed\(overlayPositionDeadline,\s*com\.uberanalyzer\.overlay\.OverlayPositionRecheck\.GRACE_MS\)/);
 const empty=service.slice(service.indexOf('private fun sendVisualEmptyProjection('),service.indexOf('private fun sendEmptyProjection('));
 assert.doesNotMatch(empty,/RideBorderOverlay\.clear\(\)/);
 assert.match(process,/if \(valueEligible\.isEmpty\(\)\)[\s\S]*?if \(!recentActionable\) \{[\s\S]*?retainOverlayForCurrentProof\([\s\S]*?sendVisualEmptyProjection\(\)/);

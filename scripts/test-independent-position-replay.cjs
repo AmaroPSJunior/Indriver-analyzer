@@ -25,6 +25,10 @@ const commit=service.slice(service.indexOf('private fun publishScan('),service.i
 assert.match(commit,/if \(!currentPresenceConfirmed\)[\s\S]*?RideBorderOverlay\.mergePartial/);
 assert.match(overlay,/ledger\.mergePartial\(/);
 assert.match(ledger,/old\.expiresAt-ttlMs>=invalidatedAt/);
+assert.match(ledger,/awaitingFixedRecheck=graceDeadlineAt>now && invalidatedAt<graceDeadlineAt/);
+assert.match(ledger,/old\.expiresAt>now && \(positionStillProved \|\| awaitingFixedRecheck\)/);
+assert.match(service,/positionInvalidatedAt, direction \|\| region, overlayPositionRecheck\.graceDeadlineAt\(\)/);
+assert.match(overlay,/ledger\.mergePartial\(scope,rows,ranks,mentioned,captureAt,invalidatedAt,now,rawBoxes,graceDeadlineAt\)/);
 assert.match(ledger,/identity !in mentionedCounts/);
 assert.match(queue,/currentPresence\.add\(index\)\s+if \(positionMatches\) currentBoxes\.add\(index\)/);
 assert.match(proof,/stableLines\(it\)==witness\.lines/);
@@ -34,3 +38,6 @@ assert.match(probe,/private fun reprovePositionDeadline\(requiredAt:Long\)[\s\S]
 assert.match(proof,/fresh\.count \{ containsIdentity/);
 assert.doesNotMatch(proof,/Log\.|SharedPreferences|File\(|sendBroadcast/);
 console.log('Independent same-window position replay wired through visual probe and partial commit; no gesture promotion.');
+assert.match(ledger,/const val GRACE_MS=500L/);
+assert.match(ledger,/if\(schedule\) fixedDeadlineAt=at\+GRACE_MS/);
+assert.match(ledger,/requiredAt=0L\s+fixedDeadlineAt=0L/);

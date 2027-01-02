@@ -136,10 +136,19 @@ class IndependentVisualReplayTest {
         ledger.mergePartial(scope,cEvidence,expected,listOf(identity(c)!!),1200,1100,1201)
         // The second event changes only B; original deadline remains t1600.
         assertFalse(check.request(1500))
+        assertEquals(1600L,check.graceDeadlineAt())
+        // Intermediate partial observation of ONLY B before the fixed deadline.
+        val prior=ledger.snapshot().markers
+        val movedB=b.copy(screenPriceLeft=60,screenPriceRight=120)
+        val intermediate=ledger.mergePartial(scope,emptyList(),expected,listOf(identity(b)!!),
+            1520,1500,1521,evidence(listOf(movedB)),check.graceDeadlineAt())
+        assertEquals(listOf(identity(a),identity(c)),intermediate.markers.map{it.evidence.identity})
+        assertEquals("omission must not renew either proof",prior.map{it.expiresAt},intermediate.markers.map{it.expiresAt})
         var reads=0
         val requiredAt=check.finishWithRevalidation{boundary->
             reads++
             assertEquals(1500L,boundary)
+            assertEquals(0L,check.graceDeadlineAt())
             // One positive fresh proof within the same fixed deadline.
             ledger.mergePartial(scope,evidence(listOf(a))+cEvidence,expected,listOf(identity(a)!!,identity(c)!!),
                 1600,boundary,1600)
@@ -151,5 +160,59 @@ class IndependentVisualReplayTest {
         assertTrue(check.request(1700))
         assertEquals(1700L,check.finishWithRevalidation{error("provider unavailable")})
         assertTrue(ledger.invalidateBefore(1700,2200).markers.isEmpty())
+    }
+
+    @Test fun fixedGraceCannotKeepContradictedExpiredRecoloredOrForeignBoxes() {
+        val expected=abc.map(::identity)
+        val ledger=BorderProjectionLedger()
+        val check=OverlayPositionRecheck()
+        ledger.replace(scope,evidence(abc),1000,1001)
+        check.request(1100)
+        // Replacement physically overlaps A: old A must disappear immediately.
+        val collision=b.copy(screenRowY=a.screenRowY,screenPriceTop=a.screenPriceTop,
+            screenPriceBottom=a.screenPriceBottom,screenPriceLeft=a.screenPriceLeft,screenPriceRight=a.screenPriceRight)
+        val collided=ledger.mergePartial(scope,emptyList(),expected,listOf(identity(b)!!),1200,1100,1201,
+            evidence(listOf(collision)),check.graceDeadlineAt())
+        assertEquals(listOf(identity(c)),collided.markers.map{it.evidence.identity})
+        assertEquals(5500L,collided.markers.single().expiresAt)
+        // Map changes color rank: not even grace can keep C's old rank.
+        val rankChanged=ledger.mergePartial(scope,emptyList(),listOf(identity(a),identity(c)),emptyList(),1250,1100,1251,
+            emptyList(),check.graceDeadlineAt())
+        assertTrue(rankChanged.markers.isEmpty())
+        ledger.replace(scope,evidence(abc),1260,1261)
+        val repriced=a.copy(price=a.price+1)
+        val priceChanged=ledger.mergePartial(scope,emptyList(),expected,listOf(identity(repriced)!!),1300,1290,1301,
+            evidence(listOf(repriced)),check.graceDeadlineAt())
+        assertEquals(listOf(identity(b),identity(c)),priceChanged.markers.map{it.evidence.identity})
+        // Window/filter mismatch and actual movement are never grace cases.
+        assertTrue(ledger.mergePartial(scope.copy(filterKey="other"),emptyList(),expected,emptyList(),1350,1340,1351,
+            emptyList(),check.graceDeadlineAt()).markers.isEmpty())
+        check.cancel();ledger.clear(1400)
+        assertEquals(0L,check.graceDeadlineAt())
+        assertTrue(ledger.mergePartial(scope,emptyList(),expected,emptyList(),1450,1400,1451,
+            emptyList(),check.graceDeadlineAt()).markers.isEmpty())
+        // Geometry TTL may expire before the fixed deadline.
+        val short=BorderProjectionLedger(150)
+        short.replace(scope,evidence(abc),1000,1001)
+        check.request(1100)
+        assertTrue(short.mergePartial(scope,emptyList(),expected,emptyList(),1170,1100,1171,
+            emptyList(),check.graceDeadlineAt()).markers.isEmpty())
+    }
+
+    @Test fun graceNeverExtendsPastFixedDeadlineEvenIfNewObservationOmitsAllRows() {
+        val ledger=BorderProjectionLedger()
+        val check=OverlayPositionRecheck()
+        val expected=abc.map(::identity)
+        val previous=ledger.replace(scope,evidence(abc),1000,1001).markers
+        check.request(1100);assertFalse(check.request(1590))
+        val within=ledger.mergePartial(scope,emptyList(),expected,emptyList(),1595,1590,1599,
+            emptyList(),check.graceDeadlineAt())
+        assertEquals(previous,within.markers)
+        val expired=ledger.mergePartial(scope,emptyList(),expected,emptyList(),1600,1590,1600,
+            emptyList(),check.graceDeadlineAt())
+        assertTrue(expired.markers.isEmpty())
+        assertEquals(1590L,check.finishWithRevalidation{error("no current proof")})
+        assertTrue(ledger.invalidateBefore(1590,1601).markers.isEmpty())
+        assertEquals(0L,check.graceDeadlineAt())
     }
 }
