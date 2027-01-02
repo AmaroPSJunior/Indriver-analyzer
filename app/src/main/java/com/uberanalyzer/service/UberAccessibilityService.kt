@@ -82,6 +82,10 @@ class UberAccessibilityService : AccessibilityService() {
     private var previewPublishedWindow: RegionWindow? = null
     private var previewPublishedFilter: String? = null
     private val visualQueue = RideVisualQueue<Pair<RegionWindow,String>>()
+    private val nodeVisualProofs = PositionedCardVisualProof<Pair<RegionWindow,String>>()
+    // Position evidence is independent of queue membership and gesture proof.
+    private var positionInvalidatedAt=0L
+    private var positionViewportEpoch=0L
     private var visualProjection: RideVisualQueue.Snapshot? = null
     private var visualProjectionWindow: RegionWindow? = null
     private var visualProjectionAt = 0L
@@ -90,7 +94,7 @@ class UberAccessibilityService : AccessibilityService() {
     private val previewRead = Runnable { performVisualProbe() }
     private val overlayPositionRecheck = com.uberanalyzer.overlay.OverlayPositionRecheck()
     private val overlayPositionDeadline = Runnable {
-        val requiredAt = overlayPositionRecheck.takeRequiredAt()
+        val requiredAt = overlayPositionRecheck.finishWithRevalidation(::reprovePositionDeadline)
         if (requiredAt > 0L) com.uberanalyzer.overlay.RideBorderOverlay.invalidateBefore(requiredAt)
     }
     @Volatile private var destroyed = false
@@ -290,7 +294,13 @@ class UberAccessibilityService : AccessibilityService() {
             recentFareProofKeys = null
             if (isExactInDrivePackage(pkg)) {
                 regionScreenRevision++
-                if (!recentActionable && recentVisualPositions) recentVisualPositions = false
+                positionInvalidatedAt=now
+                // An exact-app mutation revokes the old actionable snapshot.
+                // A later row-only visual witness cannot restore authority.
+                previewActionGate.invalidate(now)
+                recentActionable=false
+                recentVisualPositions=false
+                regionCapture=null
                 // Any scroll event invalidates gesture geometry. RecyclerView can
                 // also report a scroll during deletion without any displacement.
                 // Revalidate that case promptly instead of blanking the survivors.
@@ -300,17 +310,30 @@ class UberAccessibilityService : AccessibilityService() {
                         com.uberanalyzer.overlay.OverlayPositionRecheck.hasReportedMovement(
                             event.scrollDeltaX, event.scrollDeltaY)
                     if (moved) {
+                        positionViewportEpoch++
+                        nodeVisualProofs.clear()
                         overlayPositionRecheck.cancel()
                         scanHandler.removeCallbacks(overlayPositionDeadline)
                         com.uberanalyzer.overlay.RideBorderOverlay.clear()
                     } else if (overlayPositionRecheck.request(now)) {
                         // A repeated event does not extend this safety deadline.
-                        scanHandler.postDelayed(overlayPositionDeadline, 500L)
+                        scanHandler.postDelayed(overlayPositionDeadline, com.uberanalyzer.overlay.OverlayPositionRecheck.GRACE_MS)
                     }
                 } else if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-                    val before = recentPhysicalWindow
-                    if (before != null && findRideWindow(inDriveOnly = true, exactInDrive = true) != before)
+                    val before = recentPhysicalWindow ?: visualProjectionWindow
+                    if (before != null && findRideWindow(inDriveOnly = true, exactInDrive = true) != before) {
+                        positionViewportEpoch++
+                        nodeVisualProofs.clear()
+                        overlayPositionRecheck.cancel()
+                        scanHandler.removeCallbacks(overlayPositionDeadline)
                         com.uberanalyzer.overlay.RideBorderOverlay.clear()
+                    } else if (overlayPositionRecheck.request(now)) {
+                        scanHandler.postDelayed(overlayPositionDeadline,com.uberanalyzer.overlay.OverlayPositionRecheck.GRACE_MS)
+                    }
+                } else if (overlayPositionRecheck.request(now)) {
+                    // Content changes can also reflow rows without reporting a
+                    // scroll. Independently re-prove their current positions.
+                    scanHandler.postDelayed(overlayPositionDeadline,com.uberanalyzer.overlay.OverlayPositionRecheck.GRACE_MS)
                 }
             }
         }
@@ -509,6 +532,56 @@ class UberAccessibilityService : AccessibilityService() {
         scanHandler.postDelayed(previewRead, delay)
     }
 
+    private data class NodeVisualRead(
+        val window:RegionWindow,val filterScope:String,val at:Long,val epoch:Long,val revision:Long,val positionEpoch:Long,
+        val lines:List<MlKitScreenOcrEngine.OcrLine>,
+        val groups:List<List<com.uberanalyzer.parser.RideCardLayout.Line>>
+    ) {
+        val scope get()=window to filterScope
+    }
+
+    /** Capture on the original accessibility thread. A snapshot whose scope
+     * changes during the read proves nothing; it is retried, never interpreted
+     * as absence. Group matching is exact, not fuzzy OCR. */
+    private fun readNodeVisual(window:RegionWindow):NodeVisualRead? {
+        val settings=com.uberanalyzer.settings.SettingsManager(this)
+        val filter=overlayFilterScope(settings)
+        val epoch=dismissViewportEpoch
+        val revision=regionScreenRevision
+        val positionEpoch=positionViewportEpoch
+        if(findRideWindow(inDriveOnly=true,exactInDrive=true)!=window) return null
+        val lines=readPositionedAccessibilityLines(window)
+        val geometry=lines.mapNotNull { line -> line.boundingBox?.let {
+            com.uberanalyzer.parser.RideCardLayout.Line(line.text,it.left,it.top,it.right,it.bottom)
+        } }
+        val groups=runCatching { com.uberanalyzer.parser.RideCardLayout.group(geometry).map { cluster->cluster.map{geometry[it]} } }.getOrDefault(emptyList())
+        val at=android.os.SystemClock.elapsedRealtime()
+        if(epoch!=dismissViewportEpoch || revision!=regionScreenRevision || positionEpoch!=positionViewportEpoch ||
+            filter!=overlayFilterScope(settings) || findRideWindow(inDriveOnly=true,exactInDrive=true)!=window) return null
+        return NodeVisualRead(window,filter,at,epoch,revision,positionEpoch,lines,groups)
+    }
+
+    private fun nodeVisualStillCurrent(read:NodeVisualRead):Boolean =
+        read.epoch==dismissViewportEpoch && read.revision==regionScreenRevision &&
+            read.positionEpoch==positionViewportEpoch &&
+            read.filterScope==overlayFilterScope(com.uberanalyzer.settings.SettingsManager(this)) &&
+            findRideWindow(inDriveOnly=true,exactInDrive=true)==read.window
+
+    /** The first safety deadline never moves. Before it removes all older
+     * boxes, make one fresh original read for known individual witnesses.
+     * A newer event on another card is not itself proof of survivor movement. */
+    private fun reprovePositionDeadline(requiredAt:Long) {
+        if(destroyed || gesturePending || pendingSelection!=null || !CapturePreviewWatch.visible ||
+            !nodeVisualProofs.hasWitnesses()) return
+        val window=findRideWindow(inDriveOnly=true,exactInDrive=true) ?: return
+        val read=readNodeVisual(window) ?: return
+        if(read.at<requiredAt || !nodeVisualStillCurrent(read)) return
+        val proved=nodeVisualProofs.revalidate(read.scope,read.groups,read.at)
+        if(proved.isNotEmpty() && nodeVisualStillCurrent(read))
+            publishCapturePreview(proved,window,read.at,read.epoch,read.revision,maxOf(lastCommittedGeneration,1L),
+                currentCapture=true,fromNodes=true)
+    }
+
     private fun performVisualProbe() {
         previewQueued = false
         if (!previewRequested || destroyed || gesturePending || pendingSelection != null || !visibleAnalyzerAndRidePanes()) {
@@ -517,22 +590,67 @@ class UberAccessibilityService : AccessibilityService() {
         }
         previewRequested = false
         val window = findRideWindow(inDriveOnly = true, exactInDrive = true) ?: return
-        val at = android.os.SystemClock.elapsedRealtime()
-        val epoch = dismissViewportEpoch
-        val revision = regionScreenRevision
+        val read=readNodeVisual(window) ?: run { scheduleVisualProbe();return }
         val generation = maxOf(lastCommittedGeneration, 1L)
-        lastPreviewReadAt = at
-        val lines = readPositionedAccessibilityLines(window)
-        if (lines.none { RideParser.directFareLabel(it.text)?.price != null }) return
+        lastPreviewReadAt = read.at
+        // Re-prove stable cards directly from this original node sample,
+        // before asynchronous parsing of another card can hold up the overlay.
+        val proved=nodeVisualProofs.revalidate(read.scope,read.groups,read.at)
+        if(proved.isNotEmpty() && nodeVisualStillCurrent(read))
+            publishCapturePreview(proved,window,read.at,read.epoch,read.revision,generation,currentCapture=!destroyed,fromNodes=true)
+        if (read.lines.none { RideParser.directFareLabel(it.text)?.price != null }) return
         previewBusy = true
         previewExecutor.execute {
             val parsed = runCatching {
-                RideParser.parseInDriverSpatialLines(lines, includeAddresslessCards = true, includePassengerPhotos = false)
+                RideParser.parseInDriverSpatialLines(read.lines, includeAddresslessCards = true, includePassengerPhotos = false)
             }.getOrDefault(emptyList())
+            val witnesses=PositionedCardVisualProof.build(parsed,read.groups,read.at)
             scanHandler.post {
                 try {
-                    publishCapturePreview(parsed, window, at, epoch, revision, generation,
-                        currentCapture = !destroyed, fromNodes = true)
+                    if(destroyed || gesturePending || pendingSelection!=null) return@post
+                    if(nodeVisualStillCurrent(read)) {
+                        nodeVisualProofs.remember(read.scope,witnesses,read.at)
+                        publishCapturePreview(parsed,window,read.at,read.epoch,read.revision,generation,currentCapture=true,fromNodes=true)
+                    } else if(read.positionEpoch==positionViewportEpoch &&
+                        read.filterScope==overlayFilterScope(com.uberanalyzer.settings.SettingsManager(this))) {
+                        // A content revision may belong to only one card. Re-read
+                        // the original nodes; re-prove each exact surviving
+                        // cluster independently against THAT fresh observation.
+                        val fresh=readNodeVisual(window)
+                        if(fresh!=null && fresh.scope==read.scope && fresh.positionEpoch==read.positionEpoch &&
+                            nodeVisualStillCurrent(fresh)) {
+                            val revalidated=PositionedCardVisualProof.reprove(witnesses,fresh.groups,fresh.at)
+                            val cachedCurrent=nodeVisualProofs.revalidate(fresh.scope,fresh.groups,fresh.at)
+                            // Both sets refer to this SAME fresh original read.
+                            // Conflicting duplicate proofs are omitted, never
+                            // combined into a new identity or physical rank.
+                            val currentRows=(cachedCurrent+revalidated.map{it.row.copy(regionCaptureComplete=false,selectionPriceLabelVerified=false)})
+                                .groupBy{RideVisualQueue.key(it)}.mapNotNull{(key,rows)->
+                                    if(key==null) null else rows.first().takeIf{first->rows.all{row->
+                                        row.regionOriginalRowIndex==first.regionOriginalRowIndex &&
+                                            row.screenRowY==first.screenRowY && row.screenPriceLeft==first.screenPriceLeft &&
+                                            row.screenPriceRight==first.screenPriceRight && row.screenPriceTop==first.screenPriceTop &&
+                                            row.screenPriceBottom==first.screenPriceBottom
+                                    }}
+                                }.sortedBy{it.screenRowY}
+                            val acceptedKeys=currentRows.mapNotNull{RideVisualQueue.key(it)}.toSet()
+                            nodeVisualProofs.forget((cachedCurrent+revalidated.map{it.row}).mapNotNull{RideVisualQueue.key(it)}.toSet()-acceptedKeys)
+                            if(currentRows.isNotEmpty()) {
+                                // This is never an admitted action snapshot,
+                                // even if every surviving original cluster agrees.
+                                previewActionGate.invalidate(fresh.at)
+                                recentActionable=false
+                                recentFareActionable=false
+                                recentFareProofKeys=null
+                                recentVisualPositions=false
+                                regionCapture=null
+                                nodeVisualProofs.remember(fresh.scope,revalidated.filter{RideVisualQueue.key(it.row) in acceptedKeys},fresh.at)
+                                publishCapturePreview(currentRows,window,
+                                    fresh.at,fresh.epoch,fresh.revision,generation,currentCapture=true,fromNodes=true)
+                            }
+                        }
+                        scheduleVisualProbe()
+                    }
                 } finally {
                     previewBusy = false
                     if (previewRequested) scheduleVisualProbe()
@@ -594,8 +712,8 @@ class UberAccessibilityService : AccessibilityService() {
             settings.getProtectHighProfitRate().toDouble())
         val visible = if (asyncFilter) eligible else eligible.take(settings.getMaxRoutes())
         if (prefix.isNotEmpty()) overlayPositionRecheck.proof(observedAt)
-        com.uberanalyzer.overlay.RideBorderOverlay.retain(this, visible, window.bounds, generation,
-            observedAt, window.id, overlayFilterScope(settings), asyncFilter)
+        com.uberanalyzer.overlay.RideBorderOverlay.mergePartial(this, visible, rides, window.bounds, generation,
+            observedAt, window.id, overlayFilterScope(settings), positionInvalidatedAt, asyncFilter, overlayPositionRecheck.graceDeadlineAt())
     }
 
     /** This path deliberately does not update recentRides, gesture proofs, history,
@@ -613,13 +731,13 @@ class UberAccessibilityService : AccessibilityService() {
         // OCR previews can omit an entire card. Do not retire stationary
         // geometry before the independently positioned node read has run.
         retainOverlayForCurrentProof(rides, window, observedAt, generation, settings,
-            updateOverlay = fromNodes && (direction || region))
+            updateOverlay = false)
         val projection = visualQueue.observe(window to overlayFilterScope(settings), rides, complete = false, observedAt = observedAt)
         recordVisualProjection(projection, window, observedAt, generation, settings)
         val visible = visibleReadOnlyRows(projection.rows, settings)
-        if (fromNodes && !direction && !region) {
-            com.uberanalyzer.overlay.RideBorderOverlay.show(this, visible,
-                window.bounds, generation, observedAt, window.id, overlayFilterScope(settings))
+        if (fromNodes) {
+            com.uberanalyzer.overlay.RideBorderOverlay.mergePartial(this, visible, rides,
+                window.bounds, generation, observedAt, window.id, overlayFilterScope(settings), positionInvalidatedAt, direction || region, overlayPositionRecheck.graceDeadlineAt())
         }
         // Membership is reconciled before comparing signatures or publishing.
         // A partial read never replaces a valid unrelated row.
@@ -712,17 +830,8 @@ class UberAccessibilityService : AccessibilityService() {
         return json.toString()
     }
 
-    private fun visualProjectionJson(projection: RideVisualQueue.Snapshot, visible: List<InDriverRide>, observedAt: Long): String {
-        val confirmed = projection.confirmed.mapNotNull { RideVisualQueue.key(it) }.toSet()
-        val json = InDriverJsonFormatter.toJsonArray(visible)
-        visible.forEachIndexed { index, ride ->
-            val key = RideVisualQueue.key(ride)
-            json.getJSONObject(index).put("visual_confirmed", key != null && key in confirmed)
-                .put("visual_expires_at", key?.let { projection.deadlines[it] } ?: observedAt+5000L)
-                .put("visual_fresh", key != null && key in projection.present)
-        }
-        return json.toString()
-    }
+    private fun visualProjectionJson(projection: RideVisualQueue.Snapshot, visible: List<InDriverRide>, observedAt: Long): String =
+        VisualPresenceRefresh.projectionJson(projection,visible,observedAt)
 
     private fun Intent.putVisualScope(settings: com.uberanalyzer.settings.SettingsManager,
         window: RegionWindow?) {
@@ -894,7 +1003,7 @@ class UberAccessibilityService : AccessibilityService() {
         check(android.os.Looper.myLooper() == scanHandler.looper)
         if (!validateScanWindow(capture)) return
         if (selectionInvalidatedAt > capture.token.startedAt + 750L || capture.viewportEpoch != dismissViewportEpoch ||
-            latestNodePreviewAt > capture.token.startedAt) {
+            capture.screenRevision != regionScreenRevision || latestNodePreviewAt > capture.token.startedAt) {
             consecutiveStaleCaptures = (consecutiveStaleCaptures + 1).coerceAtMost(2)
             timing(capture, "stale_revision", capture.token.startedAt)
             recentActionable = false
@@ -938,8 +1047,8 @@ class UberAccessibilityService : AccessibilityService() {
                         positioned.all { isGestureReady(it) } &&
                         positioned.map { it.screenListIndex } == positioned.indices.toList() &&
                         positioned.zipWithNext().all { (a, b) -> a.screenRowY!! < b.screenRowY!! }
-                    if (complete && observedEpoch == dismissViewportEpoch &&
-                        RideSelection.isFresh(observedAt, now, selectionInvalidatedAt)) {
+                    if (complete && observedEpoch == dismissViewportEpoch && observedRevision == regionScreenRevision &&
+                        selectionInvalidatedAt<=observedAt && RideSelection.isFresh(observedAt, now, selectionInvalidatedAt)) {
                         // The newly observed node snapshot has its own geometry/time and proof.
                         val scan = RegionDismissSession.active?.let { active ->
                             findRegionWindow()?.let { RegionScan(observedAt, observedRevision, active, it) }
@@ -953,8 +1062,8 @@ class UberAccessibilityService : AccessibilityService() {
                         RideSelection.isFresh(observedAt, now, selectionInvalidatedAt) &&
                         tryFreshFareOnly(capture, staleRides, positioned, observedAt, observedEpoch)) {
                         // Current node evidence may discard a fare without waiting for unrelated cards/map/photos.
-                    } else if (observedEpoch == dismissViewportEpoch &&
-                        RideSelection.isFresh(observedAt, now, selectionInvalidatedAt) &&
+                    } else if (observedEpoch == dismissViewportEpoch && observedRevision == regionScreenRevision &&
+                        selectionInvalidatedAt<=observedAt && RideSelection.isFresh(observedAt, now, selectionInvalidatedAt) &&
                         publishFreshVisualPrefix(capture, staleRides, positioned, observedAt, observedEpoch)) {
                         // Fresh geometry corroborates a visible prefix, but not the entire gesture list.
                     } else {
@@ -1139,12 +1248,10 @@ class UberAccessibilityService : AccessibilityService() {
             previewPublishedWindow=window
             previewPublishedFilter=overlayFilterScope(settings)
             if (positions) {
-                if (settings.getDestinationDirectionFilterEnabled() || RegionDismissSession.needsVisualScan || RegionDismissSession.active != null) {
-                    retainOverlayForCurrentProof(rides, window, observedAt, capture.token.generation, settings)
-                } else {
-                    com.uberanalyzer.overlay.RideBorderOverlay.show(this, visible, window.bounds,
-                        capture.token.generation, observedAt, window.id, overlayFilterScope(settings))
-                }
+                val asyncFilter=settings.getDestinationDirectionFilterEnabled() ||
+                    RegionDismissSession.needsVisualScan || RegionDismissSession.active != null
+                com.uberanalyzer.overlay.RideBorderOverlay.mergePartial(this, visible, rides, window.bounds,
+                    capture.token.generation, observedAt, window.id, overlayFilterScope(settings), positionInvalidatedAt, asyncFilter, overlayPositionRecheck.graceDeadlineAt())
             }
             sendReadOnlyProjection(projection, visible, settings, observedAt, capture.token.generation)
             startReadOnlyDirection(projection, settings)

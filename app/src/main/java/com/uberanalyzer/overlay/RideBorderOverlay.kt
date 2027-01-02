@@ -78,6 +78,29 @@ object RideBorderOverlay {
         }
     }
 
+    /** Partial original observations are independent position proofs, not a
+     * complete replacement. Missing boxes cannot invalidate another current
+     * row, renew an omitted clock, or supply a gesture target. */
+    fun mergePartial(service: AccessibilityService, rides: List<InDriverRide>, original: List<InDriverRide>,
+        window: Rect, captureGeneration: Long, captureAt: Long, windowId: Int, filterKey: String,
+        invalidatedAt: Long, asyncFilter: Boolean, graceDeadlineAt: Long = 0L) {
+        onMain {
+            selectOwner(service)
+            val now=SystemClock.elapsedRealtime()
+            val scope=BorderProjectionLedger.Scope(windowId,box(window),filterKey)
+            val rows=rides.mapIndexedNotNull { index,ride->evidence(ride,if(asyncFilter) null else index) }
+            val mentioned=original.mapNotNull { ride ->
+                com.uberanalyzer.service.RideVisualQueue.key(ride)?.let {
+                    BorderProjectionLedger.Identity(it.pickup,it.dropoff,it.cents)
+                }
+            }
+            val rawBoxes=original.mapNotNull { evidence(it,null) }
+            val ranks=if(asyncFilter) null else rides.map(::identity)
+            applySnapshot(service,ledger.mergePartial(scope,rows,ranks,mentioned,captureAt,invalidatedAt,now,rawBoxes,graceDeadlineAt),
+                captureGeneration,captureAt)
+        }
+    }
+
     /** A current, independently verified original prefix can refresh a subset
      * before the whole projection is ready. Never create a border for an unconfirmed
      * map slot, and never recycle the window merely because another row disappeared. */
