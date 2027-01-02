@@ -830,17 +830,8 @@ class UberAccessibilityService : AccessibilityService() {
         return json.toString()
     }
 
-    private fun visualProjectionJson(projection: RideVisualQueue.Snapshot, visible: List<InDriverRide>, observedAt: Long): String {
-        val confirmed = projection.confirmed.mapNotNull { RideVisualQueue.key(it) }.toSet()
-        val json = InDriverJsonFormatter.toJsonArray(visible)
-        visible.forEachIndexed { index, ride ->
-            val key = RideVisualQueue.key(ride)
-            json.getJSONObject(index).put("visual_confirmed", key != null && key in confirmed)
-                .put("visual_expires_at", key?.let { projection.deadlines[it] } ?: observedAt+5000L)
-                .put("visual_fresh", key != null && key in projection.present)
-        }
-        return json.toString()
-    }
+    private fun visualProjectionJson(projection: RideVisualQueue.Snapshot, visible: List<InDriverRide>, observedAt: Long): String =
+        VisualPresenceRefresh.projectionJson(projection,visible,observedAt)
 
     private fun Intent.putVisualScope(settings: com.uberanalyzer.settings.SettingsManager,
         window: RegionWindow?) {

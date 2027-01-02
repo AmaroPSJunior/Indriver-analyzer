@@ -464,18 +464,12 @@ class MainActivity : ThemedActivity() {
         if (capture > now || now-capture >= 5000L || capture<latestVisualPresenceAt) return
         latestVisualPresenceAt=capture
         fun refresh(rows: List<RouteData>): List<RouteData> = rows.map { row ->
-            val matching=proofs.singleOrNull { item ->
-                RideSelection.normalize(item.optString("pickup_address"))==RideSelection.normalize(row.pickup) &&
-                RideSelection.normalize(item.optString("dropoff_address"))==RideSelection.normalize(row.dropoff) &&
-                kotlin.math.round(item.optDouble("price_brl",0.0)*100)==kotlin.math.round(row.price*100)
-            } ?: return@map row
-            val deadline=matching.optLong("visual_expires_at",0L)
-            val fresh=matching.optBoolean("visual_fresh",false)
+            val proposed=com.uberanalyzer.service.VisualPresenceRefresh.matchingProof(proofs,row.pickup,row.dropoff,row.price)
+                ?: return@map row
             // A heartbeat may only renew a uniquely matched live row. It cannot
             // introduce a route, change rank, or grant any gesture authorization.
             val merged=com.uberanalyzer.service.VisualPresenceRefresh.merge(
-                com.uberanalyzer.service.VisualPresenceRefresh.State(row.visualExpiresAt,row.visualFresh),
-                com.uberanalyzer.service.VisualPresenceRefresh.State(deadline,fresh),now)
+                com.uberanalyzer.service.VisualPresenceRefresh.State(row.visualExpiresAt,row.visualFresh),proposed,now)
             row.copy(visualExpiresAt=merged.expiresAt,visualFresh=merged.fresh)
         }
         directionPendingCandidates=refresh(directionPendingCandidates)

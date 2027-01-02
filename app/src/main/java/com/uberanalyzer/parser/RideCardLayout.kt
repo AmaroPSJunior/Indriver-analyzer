@@ -4,6 +4,30 @@ package com.uberanalyzer.parser
 object RideCardLayout {
     data class Line(val text: String, val left: Int, val top: Int, val right: Int, val bottom: Int)
 
+    private val offerAge=Regex("^(?:agora mesmo|[0-9]{1,3}\\s+(?:seg|min)\\.)$",RegexOption.IGNORE_CASE)
+
+    /** An isolated right-aligned offer age below both addresses is not ETA.
+     * Reject ambiguous body time, mixed labels, multiple candidates or an
+     * overlapping box. The text width is allowed to change at a fixed anchor,
+     * never the card's price/address geometry. */
+    fun offerAgeFooter(group:List<Line>):Line? {
+        val addresses=group.filter{RideAddressParser.isAddress(it.text)}
+        if(addresses.map{it.text.trim().lowercase(java.util.Locale.ROOT)}.distinct().size<2) return null
+        val candidates=group.filter { line->
+            if(!offerAge.matches(line.text.trim()) || line.right<=line.left || line.bottom<=line.top ||
+                line.top<addresses.maxOf{it.bottom}) return@filter false
+            val others=group.filter{it!==line && it.right>it.left && it.bottom>it.top}
+            if(others.isEmpty()) return@filter false
+            val cardLeft=others.minOf{it.left}
+            val cardRight=others.maxOf{it.right}
+            val height=line.bottom-line.top
+            line.left>=cardLeft+(cardRight-cardLeft)/2 &&
+                kotlin.math.abs(line.right-cardRight)<=height &&
+                others.none{it.left<line.right && it.right>line.left && it.top<line.bottom && it.bottom>line.top}
+        }
+        return candidates.singleOrNull()
+    }
+
     fun isCardEnd(text: String): Boolean = text.trim().lowercase(java.util.Locale.ROOT) in
         setOf("oferecer", "aceitar", "recusar", "sugerir seu preço", "sugerir seu preco")
 

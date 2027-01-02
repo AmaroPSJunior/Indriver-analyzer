@@ -130,6 +130,29 @@ internal class CapturePreviewDedup {
 /** Pure presence delta contract: only a non-expired known identity can be
  * renewed; missing/ambiguous proof never extends a deadline. */
 internal object VisualPresenceRefresh {
+    /** Same JSON contract used by the accessibility broadcast and the replay. */
+    fun projectionJson(projection:RideVisualQueue.Snapshot,visible:List<InDriverRide>,observedAt:Long):String {
+        val confirmed=projection.confirmed.mapNotNull{RideVisualQueue.key(it)}.toSet()
+        val json=com.uberanalyzer.model.InDriverJsonFormatter.toJsonArray(visible)
+        visible.forEachIndexed{index,ride->
+            val key=RideVisualQueue.key(ride)
+            json.getJSONObject(index).put("visual_confirmed",key!=null && key in confirmed)
+                .put("visual_expires_at",key?.let{projection.deadlines[it]} ?: observedAt+5000L)
+                .put("visual_fresh",key!=null && key in projection.present)
+        }
+        return json.toString()
+    }
+
+    /** Shared receiver's exact identity matching, including same-price offers. */
+    fun matchingProof(proofs:List<org.json.JSONObject>,pickup:String,dropoff:String,price:Double):State? {
+        val matching=proofs.singleOrNull{item->
+            RideSelection.normalize(item.optString("pickup_address"))==RideSelection.normalize(pickup) &&
+                RideSelection.normalize(item.optString("dropoff_address"))==RideSelection.normalize(dropoff) &&
+                kotlin.math.round(item.optDouble("price_brl",0.0)*100)==kotlin.math.round(price*100)
+        } ?: return null
+        return State(matching.optLong("visual_expires_at",0L),matching.optBoolean("visual_fresh",false))
+    }
+
     data class State(val expiresAt: Long,val fresh: Boolean)
     fun mergeFull(incoming: State, previous: State?, now: Long, preserveNewerPresence: Boolean = false): State =
         if (previous!=null && previous.expiresAt>now &&

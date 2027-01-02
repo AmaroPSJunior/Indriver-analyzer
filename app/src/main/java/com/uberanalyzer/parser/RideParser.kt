@@ -101,7 +101,27 @@ object RideParser {
         includePassengerPhotos: Boolean = true,
         photoRateFloor: Double? = null,
         onCoreReady: ((List<InDriverRide>) -> Unit)? = null
-    ): List<InDriverRide> {
+    ): List<InDriverRide> = parseSpatial(lines.map { line ->
+        SpatialLine(line.text, line.boundingBox?.let { SpatialRect(it.left,it.top,it.right,it.bottom) })
+    }, fullBitmap, includeAddresslessCards, includePassengerPhotos, photoRateFloor, onCoreReady)
+
+    /** Same spatial parser used by Android, with platform-independent geometry
+     * so the positioned-node recognition path can be replayed on the JVM. */
+    internal fun parsePositionedNodeLines(lines: List<RideCardLayout.Line>): List<InDriverRide> =
+        parseSpatial(lines.map { SpatialLine(it.text,SpatialRect(it.left,it.top,it.right,it.bottom)) },
+            null, true, false, null, null)
+
+    private data class SpatialRect(val left:Int,val top:Int,val right:Int,val bottom:Int) {
+        fun width()=right-left
+        fun height()=bottom-top
+        fun centerX()=(left+right) shr 1
+        fun centerY()=(top+bottom) shr 1
+    }
+    private data class SpatialLine(val text:String,val boundingBox:SpatialRect?)
+
+    private fun parseSpatial(lines:List<SpatialLine>, fullBitmap:android.graphics.Bitmap?,
+        includeAddresslessCards:Boolean,includePassengerPhotos:Boolean,photoRateFloor:Double?,
+        onCoreReady:((List<InDriverRide>)->Unit)?): List<InDriverRide> {
         if (lines.isEmpty()) return emptyList()
 
         val screenWidth = fullBitmap?.width ?: 1080
@@ -153,7 +173,7 @@ object RideParser {
             val cardRight = if (rights.isNotEmpty()) rights.maxOrNull()!! else screenWidth
             val cardBottom = if (bottoms.isNotEmpty()) bottoms.maxOrNull()!! else (cardTop + 200)
 
-            val cardBox = android.graphics.Rect(cardLeft, cardTop, cardRight, cardBottom)
+            val cardBox = SpatialRect(cardLeft, cardTop, cardRight, cardBottom)
 
             // BLUE REGION: Main price (R$ XX)
             val farePrices = extractRidePrices(fullBlockText)
@@ -186,8 +206,15 @@ object RideParser {
             val tripKm = if (parsedDistances.size >= 2) parsedDistances[1] else (if (parsedDistances.size == 1) parsedDistances[0] else 0.0)
             val totalKm = if (parsedDistances.size >= 2) pickupKm + tripKm else (if (parsedDistances.isNotEmpty()) parsedDistances[0] else 0.0)
 
-            // Duration
-            val mins = timeRegex.findAll(fullBlockText).mapNotNull { it.groupValues[1].toIntOrNull() }.toList()
+            // Only a geometrically proved right-hand offer-age footer is
+            // excluded from ETA; an ordinary duration in the card still counts.
+            val ageFooter = RideCardLayout.offerAgeFooter(cluster.mapNotNull { line->line.boundingBox?.let {
+                RideCardLayout.Line(line.text,it.left,it.top,it.right,it.bottom)
+            } })
+            val durationText = if(ageFooter==null) fullBlockText else cluster.filterNot { line->
+                line.text==ageFooter.text && line.boundingBox==SpatialRect(ageFooter.left,ageFooter.top,ageFooter.right,ageFooter.bottom)
+            }.joinToString(" | "){it.text}
+            val mins = timeRegex.findAll(durationText).mapNotNull { it.groupValues[1].toIntOrNull() }.toList()
             val timeMin = if (mins.isNotEmpty()) mins[0] else (totalKm * 2.5).toInt().coerceAtLeast(3)
 
             // Rating
@@ -459,8 +486,8 @@ object RideParser {
         ride.screenRowY
     )
 
-    private fun extractPassengerNameFromCluster(cluster: List<com.uberanalyzer.ocr.MlKitScreenOcrEngine.OcrLine>): String? {
-        val sorted = cluster.sortedWith(compareBy<com.uberanalyzer.ocr.MlKitScreenOcrEngine.OcrLine> { it.boundingBox?.top ?: 0 }.thenBy { it.boundingBox?.left ?: 0 })
+    private fun extractPassengerNameFromCluster(cluster: List<SpatialLine>): String? {
+        val sorted = cluster.sortedWith(compareBy<SpatialLine> { it.boundingBox?.top ?: 0 }.thenBy { it.boundingBox?.left ?: 0 })
         for (line in sorted) {
             val text = line.text.trim()
             val cleaned = cleanNameCandidate(text) ?: continue

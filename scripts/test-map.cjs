@@ -460,4 +460,50 @@ async function independentRouteTests() {
     console.log('Independent route tests passed: parallel completion, refresh, replacement, reorder, stale result and isolated failure.');
 }
 
-selectionTests().then(viewportTests).then(regionTests).then(strictGeometryTests).then(strictBatchTests).then(immediateRegionProjectionTests).then(independentRouteTests).catch(error => { console.error(error); process.exitCode = 1; });
+// The temporary Android CI job captures synthetic JSON emitted by the real
+// Kotlin parser / queue / presence contract replay. No production telemetry.
+async function nativeOfferAgeReplay() {
+    const fixturePath=process.env.OFFER_AGE_TRACE;
+    if(!fixturePath) return;
+    const trace=JSON.parse(fs.readFileSync(fixturePath,'utf8'));
+    const flush=()=>new Promise(resolve=>setImmediate(resolve));
+    context.setRegionFilter(false,null,0,false);
+    context.updateMultiRouteMap('[]');
+    delayRoute=[];
+    const lineFor=lat=>[...activeOverlays].find(l=>l.kind==='line' && Math.abs((l.latlngs?.[0]?.[0]??0)-lat)<.000001);
+    const endpoints=[-23.100,-23.110,-23.120,-23.130];
+    const resolved=new Set();
+    let oldA,oldC;
+    const response=lat=>({json:async()=>({routes:[{geometry:{coordinates:[[-46.10,lat],[-46.105,lat-.005]]}}]})});
+    for(const frame of trace){
+        context.updateMultiRouteMap(JSON.stringify(frame.map));
+        // A, B and C have separate delayed geocode + street-routing results.
+        for(const [i,at] of [3500,8500,5200,22000].entries()) {
+            if(frame.at>=at && delayRoute[i] && !resolved.has(i)){
+                delayRoute[i](response(endpoints[i])); resolved.add(i); await flush();
+            }
+        }
+        if(frame.at>=3500){
+            assert(lineFor(endpoints[0]),'native replay lost A at '+frame.at+' '+frame.reason);
+            if(oldA) assert.strictEqual(lineFor(endpoints[0]),oldA,'A geometry rebuilt at '+frame.at);
+            oldA=lineFor(endpoints[0]);
+        }
+        if(frame.at>=5200){
+            const next=lineFor(endpoints[2]);
+            if(frame.reason==='absence-deadline' && !frame.map.some(r=>r.pickup.includes('Lilas'))) {
+                assert(!next,'expired C must be absent from map'); oldC=null; continue;
+            }
+            assert(next,'native replay lost C at '+frame.at+' '+frame.reason);
+            // A confirmed reorder changes C color, not its geometry availability.
+            if(oldC && frame.reason!=='confirmed-reorder') assert.strictEqual(next,oldC,'C geometry rebuilt at '+frame.at);
+            oldC=next;
+        }
+        if(frame.at>=21000) assert(!lineFor(endpoints[1]),'removed B resurrected');
+    }
+    assert.equal(delayRoute.length,4,'age-only frames must not restart street-route requests');
+    assert.equal(resolved.size,4);
+    context.updateMultiRouteMap('[]'); delayRoute=null;
+    console.log('Native synthetic age replay: 33 seconds, two partial cycles, distinct same-price offers, parallel delayed routes and confirmed reorder.');
+}
+
+selectionTests().then(viewportTests).then(regionTests).then(strictGeometryTests).then(strictBatchTests).then(immediateRegionProjectionTests).then(independentRouteTests).then(nativeOfferAgeReplay).catch(error => { console.error(error); process.exitCode = 1; });

@@ -10,7 +10,7 @@ import com.uberanalyzer.parser.RideCardLayout
  * old row, fuzzy match or absent line is a proof. Never use for gesture/history.
  */
 internal class PositionedCardVisualProof<S>(private val ttlMs: Long=4500L) {
-    data class StableLine(val line:RideCardLayout.Line,val countdown:Boolean)
+    data class StableLine(val line:RideCardLayout.Line,val countdown:Boolean,val offerAge:Boolean=false)
     data class Witness(val row:InDriverRide,val lines:List<StableLine>,
         val fareText:String,val observedAt:Long)
     private var scope:S?=null
@@ -21,12 +21,18 @@ internal class PositionedCardVisualProof<S>(private val ttlMs: Long=4500L) {
         // Only an explicitly labelled countdown, never a standalone time,
         // fare, duration/ETA or address. The exact box and label stay in proof.
         private val countdown=Regex("^((?:expira em|oferta expira em|tempo restante da oferta)\\s+)(?:\\d{1,2}:\\d{2}|\\d{1,3}\\s*(?:s|segundos?))$",RegexOption.IGNORE_CASE)
-        private fun stableLines(group:List<RideCardLayout.Line>):List<StableLine> =
-            group.map{line->
+        private fun stableLines(group:List<RideCardLayout.Line>):List<StableLine> {
+            val footer=RideCardLayout.offerAgeFooter(group)
+            return group.map{line->
                 val tick=countdown.matchEntire(line.text.trim())
-                if(tick!=null) StableLine(line.copy(text=tick.groupValues[1]),true) else StableLine(line,false)
+                when {
+                    line===footer -> StableLine(line.copy(text="",left=line.right),false,true)
+                    tick!=null -> StableLine(line.copy(text=tick.groupValues[1]),true)
+                    else -> StableLine(line,false)
+                }
             }.sortedWith(compareBy<StableLine>{it.line.top}.thenBy{it.line.left}.thenBy{it.line.bottom}
-                .thenBy{it.line.right}.thenBy{it.line.text}.thenBy{it.countdown})
+                .thenBy{it.line.right}.thenBy{it.line.text}.thenBy{it.countdown}.thenBy{it.offerAge})
+        }
 
         private fun priceLine(row:InDriverRide, group:List<RideCardLayout.Line>) =
             group.singleOrNull { line -> line.left==row.screenPriceLeft && line.top==row.screenPriceTop &&

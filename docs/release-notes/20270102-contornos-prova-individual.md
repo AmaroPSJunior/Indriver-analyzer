@@ -1,2 +1,3 @@
 - Revalida cada contorno e a presença de cada corrida separadamente, sem apagar outras rotas e contornos já comprovados quando uma leitura parcial muda.
 - Uma mudança de posição ou leitura inconclusiva invalida apenas a evidência afetada; os gestos continuam exigindo uma leitura atual comprovada.
+- Mantém a presença das corridas que continuam comprovadas quando muda apenas o tempo de espera no rodapé da oferta; esse tempo não é contado como duração da viagem.

@@ -31,7 +31,7 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
           from xml.etree import ElementTree
-          for name,count in [("IndependentVisualReplayTest",9),("PositionedCardVisualProofTest",4)]:
+          for name,count in [("IndependentVisualReplayTest",9),("PositionedCardVisualProofTest",4),("OfferAgePipelineReplayTest",4)]:
               path=Path("app/build/test-results/testDebugUnitTest/TEST-com.uberanalyzer.service."+name+".xml")
               root=ElementTree.parse(path).getroot()
               cases=root.findall("testcase")
@@ -40,3 +40,18 @@ jobs:
                   assert not any(case.find(tag) is not None for tag in ("failure","error","skipped")),case.attrib["name"]
                   print("PASS",case.attrib["name"])
           PY
+      - name: Replay actual native synthetic age projection through production map JS
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          from xml.etree import ElementTree
+          report=Path("app/build/test-results/testDebugUnitTest/TEST-com.uberanalyzer.service.OfferAgePipelineReplayTest.xml")
+          root=ElementTree.parse(report).getroot()
+          lines=[line for node in root.iter("system-out") for line in (node.text or "").splitlines() if line.startswith("AGE_REPLAY_TRACE:")]
+          assert len(lines)==1,"expected exactly one native synthetic trace"
+          trace=json.loads(lines[0].split(":",1)[1])
+          assert len(trace)>=95 and trace[-1]["at"]-trace[0]["at"]>=33000
+          Path("/tmp/offer-age-synthetic-trace.json").write_text(json.dumps(trace))
+          PY
+          OFFER_AGE_TRACE=/tmp/offer-age-synthetic-trace.json node scripts/test-map.cjs
