@@ -558,4 +558,45 @@ async function nativeSwipeIsolationReplay() {
     delayRoute=null;
     console.log('Native synthetic swipe: all three drawn lines immutable through repeated clipped reads, return and equivalent OCR addresses; only real tail removal retires its own layer.');
 }
-selectionTests().then(viewportTests).then(regionTests).then(strictGeometryTests).then(strictBatchTests).then(immediateRegionProjectionTests).then(independentRouteTests).then(nativeOfferAgeReplay).then(nativeSwipeIsolationReplay).catch(error => { console.error(error); process.exitCode = 1; });
+
+async function nativeLogicalSessionReplay() {
+    if(!process.env.LOGICAL_SESSION_TRACE) return;
+    const trace=JSON.parse(fs.readFileSync(process.env.LOGICAL_SESSION_TRACE,'utf8'));
+    const flush=()=>new Promise(resolve=>setImmediate(resolve));
+    context.setRegionFilter(false,null,0,false);
+    context.updateMultiRouteMap('[]');
+    delayRoute=[];
+    const lineFor=lat=>[...activeOverlays].find(l=>l.kind==='line' && Math.abs((l.latlngs?.[0]?.[0]??0)-lat)<.000001);
+    const lats=[-23.4,-23.41], initial=[];
+    for(const frame of trace) {
+        context.updateMultiRouteMap(JSON.stringify(frame.map));
+        context.setUncertainRidePresence(frame.map.slice(frame.physicalProved).map(r=>[r.pickup,r.dropoff,r.price]));
+        if(frame.reason==='initial') {
+            assert.equal(delayRoute.length,2);
+            for(const [i,resolve] of delayRoute.entries()){
+                const lat=lats[i];
+                resolve({json:async()=>({routes:[{geometry:{coordinates:[[-46.4,lat],[-46.405,lat-.005]]}}]})});
+            }
+            await flush();
+            lats.forEach(lat=>initial.push(lineFor(lat)));
+            assert(initial.every(Boolean));
+        }
+        if(frame.reason==='confirmed-list-empty') {
+            assert(lats.every(lat=>!lineFor(lat)));
+            assert.equal(frame.confirmed,0);
+        } else {
+            assert.equal(frame.confirmed,2);
+            lats.forEach((lat,i)=>assert.strictEqual(lineFor(lat),initial[i],frame.reason+' removed or rebuilt ride '+i));
+        }
+        assert.equal(delayRoute.length,2,'physical/window lifecycle transition must not restart route requests');
+    }
+    assert(trace.some(f=>f.reason==='detail'));
+    assert(trace.some(f=>f.reason==='physical-resize-unknown'));
+    assert(trace.some(f=>f.reason==='partial-return'));
+    context.setUncertainRidePresence([]);
+    context.updateMultiRouteMap('[]');
+    delayRoute=null;
+    console.log('Native synthetic logical session: modal/resize/unknown/return preserve prepared layers; explicit list empty removes them.');
+}
+
+selectionTests().then(viewportTests).then(regionTests).then(strictGeometryTests).then(strictBatchTests).then(immediateRegionProjectionTests).then(independentRouteTests).then(nativeOfferAgeReplay).then(nativeSwipeIsolationReplay).then(nativeLogicalSessionReplay).catch(error => { console.error(error); process.exitCode = 1; });

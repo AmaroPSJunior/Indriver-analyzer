@@ -22,7 +22,7 @@ assert.match(preview,/regionCapture = null/);
 assert.match(preview,/CapturePreviewPolicy\.hasNewVisualEvidence/);
 assert.match(service,/previewDedup\.clear\(\)\s+consecutiveStaleCaptures/);
 const publish = service.slice(service.indexOf('private fun publishScan('),service.indexOf('private fun finishScan('));
-assert.ok(publish.indexOf('observedAt < lastPreviewObservedAt') < publish.indexOf('recentActionable = actionable'));
+assert.ok(publish.indexOf('observedAt < lastPreviewObservedAt') < publish.indexOf('recentActionable = canAct'));
 assert.match(publish,/!previewActionGate\.canProject\(observedAt\)/);
 for (let name of ['performSwipeHideItem','tryDismissRegion','showRegionProjection','requestHideRide','requestOpenRide']) {
   const start=service.indexOf('fun '+name+'(');

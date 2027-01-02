@@ -181,40 +181,58 @@ class MainActivity : ThemedActivity() {
 
     private val routeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if(!regionGestureVisible) return
+            val scopeReset=intent?.getBooleanExtra("capture_scope_reset",false)==true
+            val suspended=intent?.getBooleanExtra("capture_membership_suspended",false)==true
+            if(!regionGestureVisible && !scopeReset && !suspended) return
             val ridesJsonStr = intent?.getStringExtra("rides_json")
             val confirmedEmpty = intent?.getBooleanExtra("capture_empty_confirmed", false) == true
+            val filterEmpty=intent?.getBooleanExtra("capture_filter_empty",false)==true
             val capture = intent?.getLongExtra("capture_at", 0L) ?: 0L
             val captureGen = intent?.getLongExtra("capture_generation", 0L) ?: 0L
             val visualOnly = intent?.getBooleanExtra("capture_visual_only", false) == true
             val capturePreview = intent?.getBooleanExtra("capture_preview", false) == true
             val reconciled = intent?.getBooleanExtra("capture_visual_reconciled", false) == true
+            // Notifications are not an original list capture; they cannot
+            // overwrite a live or temporarily suspended split-screen roster.
+            if(capture<=0L && (latestListSession!=null || isInMultiWindowMode)) return
             if (capture>0L) {
                 val scope=intent?.getStringExtra("capture_presence_scope") ?: return
                 val window=intent?.getStringExtra("capture_window_scope") ?: return
-                if (scope!=currentVisualPresenceScope() ||
-                    capture<latestCaptureAt || capture==latestCaptureAt && captureGen<latestCaptureGeneration) return
-                if(intent?.getBooleanExtra("capture_scope_reset",false)==true) {
-                    if(scope==latestVisualScope && window==latestVisualWindow) {
+                val session=intent?.getStringExtra("capture_list_session") ?: return
+                if(capture<latestCaptureAt || capture==latestCaptureAt && captureGen<latestCaptureGeneration) return
+                if(scopeReset || suspended) {
+                    if(session==latestListSession) {
                         latestCaptureAt=capture
                         latestCaptureGeneration=captureGen
-                        clearVisibleMembership()
+                        if(scopeReset) clearVisibleMembership() else suspendVisibleMembership(capture)
                     }
                     return
                 }
-                val changedScope=!FareProjectionPrune.Scope(scope,window).matches(latestVisualScope,latestVisualWindow)
+                if(scope!=currentVisualPresenceScope()) return
+                val changedSession=session!=latestListSession
+                val changedFilter=scope!=latestVisualScope
+                val changedPhysical=window!=latestVisualWindow
                 val delta=intent?.getBooleanExtra("capture_presence_only",false)==true ||
                     intent?.getBooleanExtra("fare_prune_only",false)==true || intent?.getBooleanExtra("direction_partial",false)==true
-                if (changedScope) {
-                    if (delta) return
+                if(changedSession || changedFilter || changedPhysical) {
+                    if(delta) return
+                    latestListSession=session
                     latestVisualScope=scope
                     latestVisualWindow=window
                     latestVisualPresenceAt=0L
-                    latestCapturedRoutes=emptyList()
-                    directionPendingCandidates=emptyList()
-                    directionPendingTarget=null
-                    latestRoutesDirectionFilterAddress=null
                     regionGestureCaptureAt=0L
+                    if(changedSession) {
+                        latestCapturedRoutes=emptyList()
+                        directionPendingCandidates=emptyList()
+                        directionPendingTarget=null
+                        latestRoutesDirectionFilterAddress=null
+                    } else if(changedFilter) {
+                        // Filter output is reevaluated from the same roster.
+                        // Keep stable visual identities for the next result.
+                        directionPendingCandidates=emptyList()
+                        directionPendingTarget=null
+                        latestRoutesDirectionFilterAddress=null
+                    }
                 }
             }
             if (intent?.getBooleanExtra("fare_prune_only", false) == true) {
@@ -391,7 +409,7 @@ class MainActivity : ThemedActivity() {
                 return
             }
             // A verified empty result clears stale routes; transient, unverified reads do not.
-            if (routesList.isEmpty() && verifiedTarget == null && !confirmedEmpty && !visualOnly && !reconciled) return
+            if (routesList.isEmpty() && verifiedTarget == null && !confirmedEmpty && !filterEmpty && !visualOnly && !reconciled) return
             if (directionPartial && (verifiedTarget==null || verifiedTarget!=directionPendingTarget)) return
             if (directionPartial && verifiedTarget != null && verifiedTarget == directionPendingTarget) {
                 // An individual direction lookup can finish before the others.
@@ -424,7 +442,8 @@ class MainActivity : ThemedActivity() {
 
             regionGestureCaptureAt = if (visualOnly || directionPartial || capturePreview) 0L else intent?.getLongExtra("region_capture_at", 0L) ?: 0L
             regionLastOfferAt = if (visualOnly || routesList.isEmpty()) 0L else android.os.SystemClock.elapsedRealtime()
-            displayRoutesOnMap(routesList, allowCached = verifiedTarget == null && !confirmedEmpty && !visualOnly && !capturePreview)
+            displayRoutesOnMap(routesList, allowCached = verifiedTarget == null && !confirmedEmpty && !filterEmpty && !visualOnly && !capturePreview,
+                authoritativeEmpty=confirmedEmpty || filterEmpty || directionFilterVerified && !directionProjectionPending)
             scheduleCapturePreviewExpiry(capture)
             if (visualOnly && capture > 0L) {
                 // This corroborated display is provisional, not a confirmed empty screen or a gesture proof.
@@ -452,6 +471,7 @@ class MainActivity : ThemedActivity() {
     private var latestVisualPresenceAt=0L
     private var latestVisualScope:String?=null
     private var latestVisualWindow:String?=null
+    private var latestListSession:String?=null
 
     private fun mergeIncomingVisualPresence(rows: List<RouteData>,capture: Long): List<RouteData> {
         val now=android.os.SystemClock.elapsedRealtime()
@@ -536,10 +556,29 @@ class MainActivity : ThemedActivity() {
         }
     }
 
+    /** Activity/modal transitions revoke interaction, but cannot prove a
+     * confirmed ride disappeared from the original list. Preserve its map
+     * geometry and signal historical presence until current capture returns. */
+    private fun suspendVisibleMembership(at:Long=android.os.SystemClock.elapsedRealtime()) {
+        latestCaptureAt=maxOf(latestCaptureAt,at)
+        latestCapturePreview=true
+        latestCaptureVisualOnly=false
+        regionGestureCaptureAt=0L
+        regionLastOfferAt=0L
+        fun historical(rows:List<RouteData>)=rows.map{row->
+            row.copy(visualFresh=false,visualExpiresAt=if(row.visualConfirmed) minOf(row.visualExpiresAt,at) else row.visualExpiresAt)}
+        latestCapturedRoutes=historical(latestCapturedRoutes)
+        directionPendingCandidates=historical(directionPendingCandidates)
+        refreshActiveRouteStatus()
+        updateReadingHealth()
+        scheduleCapturePreviewExpiry(latestCaptureAt)
+    }
+
     private fun clearVisibleMembership() {
         latestCaptureAt=maxOf(latestCaptureAt,android.os.SystemClock.elapsedRealtime())
         latestVisualScope=null
         latestVisualWindow=null
+        latestListSession=null
         latestVisualPresenceAt=0L
         directionPendingCandidates=emptyList()
         directionPendingTarget=null
@@ -551,7 +590,7 @@ class MainActivity : ThemedActivity() {
         regionGestureCaptureAt=0L
         regionLastOfferAt=0L
         capturePreviewExpiry.begin()
-        if(::webView.isInitialized) displayRoutesOnMap(emptyList(),allowCached=false)
+        if(::webView.isInitialized) displayRoutesOnMap(emptyList(),allowCached=false,authoritativeEmpty=true)
         else latestCapturedRoutes=emptyList()
         updateReadingHealth()
     }
@@ -728,19 +767,21 @@ class MainActivity : ThemedActivity() {
         super.onStart()
         regionGestureVisible = true
         syncRegionDismissSession()
+        if(isInMultiWindowMode) UberAccessibilityService.instance?.requestImmediateInDriverScan()
     }
 
     override fun onStop() {
         regionGestureVisible = false
         syncRegionDismissSession()
-        clearVisibleMembership()
+        suspendVisibleMembership()
         super.onStop()
     }
 
     override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: android.content.res.Configuration) {
         super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
         syncRegionDismissSession(isInMultiWindowMode)
-        if(!isInMultiWindowMode) clearVisibleMembership()
+        if(!isInMultiWindowMode) suspendVisibleMembership()
+        else UberAccessibilityService.instance?.requestImmediateInDriverScan()
     }
 
     private fun syncRegionDismissSession(split: Boolean = isInMultiWindowMode) {
@@ -2398,7 +2439,7 @@ class MainActivity : ThemedActivity() {
         com.uberanalyzer.overlay.RideBorderOverlay.reconcileRanks(identities,latestCaptureAt)
     }
 
-    private fun displayRoutesOnMap(routes: List<RouteData>, allowCached: Boolean = true) {
+    private fun displayRoutesOnMap(routes: List<RouteData>, allowCached: Boolean = true, authoritativeEmpty:Boolean=false) {
         val configuredMaximum = settingsManager.getMaxRoutes()
         val directionEnabled = settingsManager.getDestinationDirectionFilterEnabled()
         val suppressProvisional = latestCaptureVisualOnly && (directionEnabled || regionCommitted != null)
@@ -2427,7 +2468,7 @@ class MainActivity : ThemedActivity() {
             lastMapInputs = null
             lastRegionProjectionInputs = null
             pendingRoutes = null
-            renderNoActiveRoutesState(showingAddressFilterResults = directionEnabled)
+            renderNoActiveRoutesState(showingAddressFilterResults = directionEnabled,authoritativeEmpty=authoritativeEmpty)
             updateReadingHealth()
             return
         }
@@ -2483,7 +2524,7 @@ class MainActivity : ThemedActivity() {
             val confirmed=verified.map(::latestRouteState)
             if (displayedRegionStatus == (confirmed to waiting)) return
             displayedRegionStatus = confirmed to waiting
-            reconcileVisibleRanks(confirmed)
+            if(confirmed.isNotEmpty() || !waiting) reconcileVisibleRanks(confirmed)
             currentActiveRoutes = confirmed.toMutableList()
             unverifiedRegionRoutes = emptySet()
             renderCardsUi(confirmed, notifyProfit = confirmed.isNotEmpty() && !regionEverAnnounced && !latestCapturePreview, skipIfUnchanged = confirmed.isNotEmpty())
@@ -2614,11 +2655,11 @@ class MainActivity : ThemedActivity() {
             routes.map { RideSelection.Identity(it.pickup, it.dropoff, it.price) })
     }
 
-    private fun renderNoActiveRoutesState(showingAddressFilterResults: Boolean) {
+    private fun renderNoActiveRoutesState(showingAddressFilterResults: Boolean,authoritativeEmpty:Boolean) {
         regionProof = null
         regionProofSelection = null
         regionVisibleProofIds = emptySet()
-        reconcileVisibleRanks(emptyList())
+        if(authoritativeEmpty) reconcileVisibleRanks(emptyList())
         currentActiveRoutes = mutableListOf()
         lastRenderedCards = null
         unverifiedRegionRoutes = emptySet()
